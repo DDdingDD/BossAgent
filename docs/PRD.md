@@ -1,7 +1,7 @@
 # BossAgent 需求文档（PRD）
 
-> **版本** v0.2（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
-> **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
+> **版本** v0.3（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
+> **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
 
 ---
 
@@ -18,7 +18,7 @@
 - [8. 里程碑与范围](#8-里程碑与范围)
 - [9. 风险与对策](#9-风险与对策)
 - [10. 开放问题](#10-开放问题)
-- [附录 A：BossFlow / BossKit 复用清单](#附录-abossflow--bosskit-复用清单)
+- [附录 A：BossFlow / BossKit / mcp-boss-zp 复用清单](#附录-abossflow--bosskit--mcp-boss-zp-复用清单)
 - [附录 B：术语表](#附录-b术语表)
 
 ---
@@ -28,12 +28,12 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.2（草案） |
+| 文档版本 | v0.3（草案） |
 | 日期 | 2026-12-02 |
 | 状态 | 待评审 |
 | 作者 | dxy |
-| 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型 |
+| 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/windows.md` |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11 |
 
 ### 0.1 目的与范围
 
@@ -257,7 +257,7 @@ flowchart LR
 | F-02-04 | 进度与日志 | 实时进度（关键词 i/n、城市 j/m、已采集 / 新增数）、日志流（SSE/WS 推送）、停止按钮 | P0 |
 | F-02-05 | 断点续采 | 中断时保存 partial 快照；下次启动可选择"继续处理未入库岗位" | P1 |
 | F-02-06 | 去重与更新 | 以 `公司 + 职位 + 城市` 哈希为键；已存在仅刷新 `last_seen`；新岗位标记 `is_new` | P0 |
-| F-02-07 | 详情补全 | 对新岗位批量抓取 JD 全文（BOSS 详情接口 + DOM 兜底）；仅保存详情完整的岗位 | P0 |
+| F-02-07 | 详情补全 | 对新岗位批量抓取 JD 全文（BOSS 详情接口 + DOM 兜底，DOM 文本需把 BOSS 混淆字体（私有区码位 U+E030–U+E039）还原为数字）；仅保存详情完整的岗位 | P0 |
 | F-02-08 | 规则粗评分 | 基于技能词命中、经验 / 学历门槛、薪资，输出 1–5 分 + 理由 + 置信度 + 等级（优先查看 / 可以看看 / 低相关 / 存在明显门槛）；不依赖 LLM | P0 |
 | F-02-09 | 在招状态巡检 | 手动 / 定期检查岗位"招聘中 / 已关闭" | P2 |
 | F-02-10 | 筛选项元数据 | 从 BOSS 公共接口拉取职位类型 / 行业等选项，缓存 12h，失败回退内置表 | P1 |
@@ -457,20 +457,21 @@ flowchart LR
 - 作为用户，我希望对方回复后 Agent 能帮我理解并起草下一条，但**每一条**都由我确认。
 - 作为用户，我希望沟通到合适时机，一键通过页面原生动作交换微信，而不是手敲微信号。
 
-**参考**：BossKit `chat greet / send / history / inbox / exchange-wechat`（见附录 A.2）。
+**参考**：BossKit `chat greet / send / history / inbox / exchange-wechat`（附录 A.2）；mcp-boss-zp 页面原生打招呼流程与"推荐 → 确认 → 逐个沟通"交互（附录 A.3）。
 
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
 | F-10-01 | 会话读取 | 读取单个岗位的最近对话（≤ 20 条，纯文本，联系方式脱敏）；无参数时检查最近 3 个已缓存岗位的会话，显式查询最多 5 个 | P0 |
-| F-10-02 | 发送默认招呼 | 对一个已缓存岗位发送平台默认招呼（不附带自定义文本、不附带简历）；需确认 | P0 |
+| F-10-02 | 发送默认招呼 | **页面原生通道优先**（借鉴 mcp-boss-zp）：在岗位页定位目标岗位并真实点击卡片 → 等待右侧详情面板加载完成 → 校验面板 `jobId` 与目标一致 → 按钮文案为"继续沟通 / 已沟通"则跳过并返回 `already_greeted` → 真实指针点击"立即沟通" → 若弹出招呼语弹窗则按平台默认文本发送 → 通过会话历史核验会话已创建；浏览器通道不可用时回退 BossKit 无浏览器 `greet`；需确认 | P0 |
 | F-10-03 | 发送单条消息 | 仅限已存在会话的岗位；纯文本 1–200 字、单行；本地拒绝 URL、裸域名、Markdown 链接、手机号样例文本；需确认 | P0 |
 | F-10-04 | Agent 起草 | Agent 基于 JD、已确认档案、对话历史起草消息，**先展示全文供用户编辑**，用户确认后才发送；一条消息只问一个具体问题 | P0 |
 | F-10-05 | 发送结果核验 | 以平台权威历史中"精确发送方 + 目标 + 文本"判定：`already_sent` / `message_verified` / `rejected` / `unverified`；不以 MQTT PUBACK 当作送达证明；`unverified` 时提示用户去 App 核对，**不自动重发** | P0 |
-| F-10-06 | 克制策略 | 单目标串行：同一时刻只有一个岗位处于沟通中；两次发送最小间隔（默认 ≥ 60 s，可配置）；每日新招呼上限（默认 10，可配置）；出现验证页 / 限流 / API code 7 / 身份不匹配立即停止并提示 | P0 |
+| F-10-06 | 克制策略 | 单目标串行：同一时刻只有一个岗位处于沟通中；两次发送最小间隔（默认 ≥ 60 s，可配置）；每日新招呼上限（默认 10，可配置）；出现验证页 / 限流 / API code 7 / 身份不匹配立即停止并提示。Agent 可一次推荐 2–3 个岗位供用户勾选，但执行仍逐个岗位、逐个确认、按间隔进行 | P0 |
 | F-10-07 | 换微信 | 通过本机 ChromeDriver 点击页面原生"换微信"并在弹层中点"确定"；以聊天中交换卡片数量增加作为成功核验；状态 `already_exchanged` / `exchange_verified`；不发送手机号 / 文本 / 简历，不输出微信号；需确认 | P0 |
 | F-10-08 | 沟通面板 | 岗位详情内嵌对话视图（时间、方向、送达状态）；"让 Agent 起草""发送默认招呼""换微信"按钮；全部操作留痕 | P1 |
 | F-10-09 | 沟通记录 | 对话持久化到本地（`conversations` / `chat_messages`），与岗位、定制简历、面试关联 | P0 |
 | F-10-10 | 熔断 | 任意验证页 / 限流 / 发送失败后，本次会话内禁用发送类工具，直到用户在设置中手动解除 | P1 |
+| F-10-11 | 页面交互规范 | 附加到已登录 Chrome 优先（`debuggerAddress` / 工作区 `user-data-dir`）；不覆盖 UA，视口固定 1440×900 以保证布局一致；ChromeDriver 启动参数 `excludeSwitches: ["enable-automation"]`、`useAutomationExtension: false`、`--disable-blink-features=AutomationControlled`，使页面环境与用户日常浏览器一致；点击用 WebDriver Actions 模拟真实指针移动与点击，DOM `click()` 仅作兜底；等待以 MutationObserver 事件驱动（超时 8–15 s）而非纯轮询；落在 `/web/user` 或 `/passport/zp/verify` 视为未登录 / 需验证并停止；页面或会话失联最多重建一次；页面动作共用互斥锁 | P0 |
 
 **交互细节**
 - 入口：岗位详情抽屉"与 HR 沟通" → 右侧上下文面板固定岗位并打开沟通视图；或对话中"帮我给这个岗位的 HR 发条消息"。
@@ -480,6 +481,8 @@ flowchart LR
 - 沟通进行中，顶部任务状态显示"沟通中：字节跳动 · 后端开发（用户监督）"。
 - Agent 在一轮沟通中不主动发第二条消息；对方未回复时只提醒"等待回复"，不催促、不追加。
 - 对话内容展示前脱敏（电话、URL、微信号样式）；Agent 不得复述或记录被脱敏的内容。
+- 打招呼推荐流程（借鉴 mcp-boss-zp `recommend-and-greet`）：用户说"挑几个最值得打招呼的岗位" → Agent 展示 2–3 个（公司、职位、薪资、理由）→ 用户勾选 → Agent 逐个弹出确认卡片（每个岗位一张）→ 按间隔执行 → 逐个回报核验结果；用户可随时中断剩余项。
+- 打招呼与换微信默认以可见浏览器窗口执行（非 headless），用户能看到真实点击；卡片提供"在浏览器中查看"按钮。
 
 **验收标准**
 - AC-10-1：未经用户确认，没有任何消息被发出（测试：拒绝后平台历史与本地均无新增）。
@@ -490,6 +493,8 @@ flowchart LR
 - AC-10-6：换微信成功后聊天中出现新的交换卡片；已交换过的岗位再次操作返回 `already_exchanged`，不重复点击。
 - AC-10-7：ChromeDriver 不可用 / 版本不匹配 / 落在验证页时，给出明确错误且不做任何点击。
 - AC-10-8：所有发送与换微信操作写入审计日志（目标、文本哈希、核验结果，不含 Cookie）。
+- AC-10-9：岗位已沟通过（按钮文案"继续沟通 / 已沟通"或已存在会话）时，打招呼返回 `already_greeted` 且不点击。
+- AC-10-10：右侧详情面板尚未加载完成、或加载的岗位与目标不一致时，拒绝点击（`jobId` 对齐校验生效）。
 
 **异常与边界**
 - Cookie 失效或触发验证页 → 停止发送类操作，提示重新登录；不尝试绕过。
@@ -604,7 +609,7 @@ flowchart LR
 | `save_tailored_resume` | 保存定制简历 | `job_id`, `suggestion_id`, `content_md`, `expected_revision?` | 服务端校验同上；写入文件 + 记录 |
 | `create_interview` | 创建面试会话 | `job_id`, `mode`, `difficulty`, `question_target`, `plan_json` | 返回 `session_id`；之后 Agent 在对话中主持 |
 | `finish_interview` | 结束并保存报告 | `session_id`, `report_json` | 校验报告结构（维度、逐题、缺口） |
-| `send_greeting` | 对单个已缓存岗位发送平台默认招呼 | `job_id` | 不附带文本 / 简历；每日上限；返回核验状态 |
+| `send_greeting` | 对单个已缓存岗位发起平台默认招呼（页面原生"立即沟通"优先，回退无浏览器通道） | `job_id` | 已沟通过返回 `already_greeted`；以会话历史核验；每日上限 |
 | `send_message` | 向已存在会话的岗位发送一条纯文本 | `job_id`, `text` | 1–200 字单行；本地拒绝 URL / 链接 / 电话样式；最小间隔；凭证与全文绑定；返回核验状态 |
 | `exchange_wechat` | 通过本机 ChromeDriver 点击页面原生"换微信" | `job_id` | 不发送任何内容；以交换卡片核验；返回 `exchange_verified` / `already_exchanged` |
 
@@ -618,7 +623,7 @@ flowchart LR
 | `resume-match` | 用户上传简历后 / 要画像 / 要匹配分析 | ① `get_resume` 读文本 → ② 抽取档案项 → `upsert_profile_items` → 提示用户到 UI 确认 → ③ 确认后 `get_profile` 生成求职画像 → ④ 可选 `update_project_config`（确认）→ ⑤ `search_jobs` 取岗位 → 分批 ≤ 20 输出匹配分析 → ⑥ `set_candidate_status`（确认） | 抽取项必须带 `source_quote`；画像只用 confirmed 项；缺失事实 ≠ 不具备 |
 | `tailor-resume` | 用户要针对岗位改简历 | ① 固定岗位 `get_job` → ② JD 拆解（硬性 / 优先 / 加分）→ ③ `get_profile` 逐条核对 → ④ 输出建议清单（绑定档案项、风险级别）→ ⑤ 用户审阅后 `save_resume_suggestions`（确认）→ ⑥ 生成定制简历 `save_tailored_resume`（确认）→ ⑦ 汇报文件路径与待确认项 | `needs_confirmation` 不得进正文；不声称已投递 |
 | `mock-interview` | 用户要模拟面试 | ① `get_job` + `get_profile` → ② 生成方案 `create_interview`（确认）→ ③ 以面试官身份一题一问，追问 ≤ 2 → ④ 用户结束 → 生成报告 → `finish_interview`（确认）→ ⑤ 汇报并给出可转入简历建议 | 不编造用户经历；评估引用须来自会话或 confirmed 档案；提示不直接给答案 |
-| `hr-communication` | 用户要与某个岗位的 HR 沟通 / 打招呼 / 换微信 | ① `get_job` + `get_conversation` 读岗位与已有对话 → ② 无会话且用户要求：`send_greeting`（确认）→ ③ 起草一条 ≤ 200 字纯文本、只问一个具体问题，展示全文供编辑 → ④ `send_message`（确认；用户改过文本需重新预览确认）→ ⑤ 回传核验状态，`unverified` 如实告知 → ⑥ 用户要求且时机合适：`exchange_wechat`（确认） | 一次一个岗位、一条一确认；不批量、不模板群发、不自动回复、不催促；文本不含 URL / 联系方式；未核验不声称"已送达"；验证页 / 限流立即停止 |
+| `hr-communication` | 用户要与某个岗位的 HR 沟通 / 打招呼 / 换微信 | ① `get_job` + `get_conversation` 读岗位与已有对话 → ② 无会话且用户要求：`send_greeting`（确认；用户从 Agent 推荐的 2–3 个岗位中勾选后逐个确认、按间隔执行）→ ③ 起草一条 ≤ 200 字纯文本、只问一个具体问题，展示全文供编辑 → ④ `send_message`（确认；用户改过文本需重新预览确认）→ ⑤ 回传核验状态，`unverified` 如实告知 → ⑥ 用户要求且时机合适：`exchange_wechat`（确认） | 一次一个岗位、一条一确认；不批量、不模板群发、不自动回复、不催促；文本不含 URL / 联系方式；未核验不声称"已送达"；验证页 / 限流立即停止 |
 
 **共用规则**（每个 SKILL.md 末尾）
 1. 所有写入先预览后确认；用户沉默 / 模糊 = 不执行。
@@ -919,9 +924,9 @@ flowchart TB
   PI -->|"LLM API"| LLM
   CRAWL_MGR <-->|"stdin / stdout JSONL"| PY
   PY -->|"CDP 自动化"| BOSS
-  BE -->|"MQTT over WebSocket 沟通（仅用户逐条确认后）"| BOSS
+  BE -->|"MQTT over WebSocket 发消息（仅用户逐条确认后）"| BOSS
   BE --> CD
-  CD -->|"点击页面原生「换微信」"| BOSS
+  CD -->|"点击页面原生「立即沟通」「换微信」"| BOSS
 ```
 
 ### 6.2 技术选型
@@ -934,7 +939,7 @@ flowchart TB
 | 数据库 | rusqlite（bundled）+ refinery | 单库、迁移 |
 | MCP | rmcp（`transport-streamable-http-server`）+ schemars | 官方 Rust SDK，Tower 服务直接挂 axum；工具参数 Schema 自动生成 |
 | 平台消息通道 | Rust：`tokio-tungstenite`（MQTT over WebSocket），复用 BossKit 报文构造与权威历史核验 | 不经浏览器；回退方案为 BossKit `scripts/zhipin_transport.py`（paho-mqtt） |
-| 页面原生动作 | Rust：`reqwest` 调本机 ChromeDriver（WebDriver HTTP） | 复用 BossKit `zhipin_browser.rs`；仅允许 127.0.0.1 |
+| 页面原生动作 | Rust：`reqwest` 调本机 ChromeDriver（WebDriver HTTP，Actions 真实指针） | 复用 BossKit `zhipin_browser.rs` 流程与 mcp-boss-zp 的对齐校验 / 事件驱动等待；仅允许 127.0.0.1 |
 | 序列化 / 校验 | serde / serde_json | JSONL 协议与 API |
 | 爬虫 | Python 3.10+：DrissionPage | 复用 BossFlow；仅采集与登录 |
 | OCR（P1） | Python：PyMuPDF + RapidOCR(ONNX) | 复用 BossFlow 流水线，随 sidecar 打包 |
@@ -980,10 +985,11 @@ Python → Rust：
 |---|---|---|
 | 读取会话 | 复用 BossKit `zhipin_direct.rs` / `scripts/zhipin_transport.py` 的历史与收件箱解析：按岗位的会话标识拉取最近 ≤ 20 条，输出前脱敏（电话、URL、微信号样式） | 只读；无参数最多 3 个岗位，显式最多 5 个 |
 | 发送消息 | 复用 BossKit `zhipin_http.rs` 的 MQTT over WebSocket 报文构造（CONNECT / QoS 1 PUBLISH，`Sec-WebSocket-Protocol: mqtt`），Rust 原生实现；发送后拉取权威历史做精确核验 | 单目标、逐条确认、最小间隔、每日上限；PUBACK 不等于送达 |
-| 换微信 | 复用 BossKit `zhipin_browser.rs`：Rust 通过 WebDriver HTTP 操作本机 ChromeDriver → 注入 Cookie 或以 `debuggerAddress` 附加到已登录 Chrome → 打开 `/web/geek/chat` → 按职位 / 公司定位会话 → 点击"换微信" → 在弹层点"确定" → 校验交换卡片数增加 | Driver 地址仅限 127.0.0.1；每步等待 ≤ 15 s（250 ms 轮询）；验证页 / 按钮禁用 / 未找到会话均停止，不重试点击 |
+| 打招呼（页面原生，默认） | 借鉴 mcp-boss-zp `GreetJob`：WebDriver Actions 真实点击岗位卡片 → 等待右侧详情面板出现"立即沟通"（MutationObserver 事件驱动）→ 校验面板 `jobId` 与目标对齐 → 文案为"继续沟通 / 已沟通"则跳过 → 真实指针点击 → 弹窗按默认文本发送 → 以会话历史核验会话已建立 | 一次一个岗位；浏览器通道不可用时回退 MQTT `greet`；未登录页 / 验证页停止 |
+| 换微信 | 复用 BossKit `zhipin_browser.rs` 流程：Rust 通过 WebDriver HTTP 操作本机 ChromeDriver → 附加到已登录 Chrome 或以工作区 `.chrome_profile` 启动 → 打开 `/web/geek/chat` → 按职位 / 公司定位会话并校验对齐 → 点击"换微信" → 在弹层点"确定" → 校验交换卡片数增加；点击与等待方式遵循 F-10-11（真实指针、事件驱动等待） | Driver 地址仅限 127.0.0.1；每步等待 ≤ 15 s；验证页 / 按钮禁用 / 未找到会话均停止，不重试点击 |
 | ChromeDriver 来源 | 设置页填写路径，或自动检测 PATH 与常见目录；大版本需与 Chrome 一致 | 不随包分发（见开放问题 8） |
 
-与采集的关系：采集用 Python sidecar（DrissionPage / CDP），沟通与换微信用 Rust 直连，两条通道互不依赖。若采集用的 Chrome 正在运行（带远程调试端口），换微信优先通过 `debuggerAddress` 附加到该已登录实例，避免 Cookie 注入触发二次验证；否则以工作区 `.chrome_profile` 作为 `user-data-dir` 启动新会话。
+与采集的关系：采集用 Python sidecar（DrissionPage / CDP）；发消息用 Rust 直连 MQTT；打招呼与换微信走页面通道（ChromeDriver）。若采集用的 Chrome 正在运行（带远程调试端口），页面动作优先通过 `debuggerAddress` 附加到该已登录实例，避免 Cookie 注入触发二次验证；否则以工作区 `.chrome_profile` 作为 `user-data-dir` 启动新会话。页面动作共用一把互斥锁，一次只执行一个；默认非 headless，用户可在浏览器中看到真实点击。
 
 ### 6.6 简历解析
 
@@ -1051,6 +1057,7 @@ Python → Rust：
 | BOSS 反爬升级 / 接口或页面变更 | 采集失效 | sidecar 隔离，变更只需改 Python；保留 BossFlow 的随机节奏与指纹策略；接口变更时快速修 sidecar，不涉及 Rust |
 | 沟通写操作触发风控 / 封号 | 账号受限 | 单目标 + 逐条确认 + 最小间隔 + 每日上限；不批量、不模板群发；验证页 / 限流 / code 7 熔断；文档与 UI 明示风险 |
 | ChromeDriver 与 Chrome 版本不匹配 / 聊天页结构变更 | 换微信失败 | 环境检测；复用 BossKit 多选择器兜底；失败即停止不重试点击；以交换卡片核验而非假定成功 |
+| 页面自动化环境与日常浏览器不一致（自动化开关、UA / 视口被改写、纯 DOM 合成点击） | 风控可疑 | 附加到已登录 Chrome 优先；按 F-10-11 配置启动参数，不改写 UA / 视口；真实指针点击；点击间隔人类化；可见窗口执行 |
 | Pi RPC 协议随版本变化 | 桥接失效 | 锁定 Pi 版本；桥接层做字段适配；升级前跑协议冒烟测试 |
 | 用户模型能力差异（长上下文 / 顺序 / 不支持图片） | 匹配 / 面试质量波动 | 任务分步（画像 → 分批匹配）；面试方案先于提问；扫描件走 OCR 而非依赖多模态 |
 | 三语言栈（Rust / Python / TS）维护成本 | 认知负担 | 明确边界：Python 只做采集与 OCR；TS 只做 UI 与桌面壳；Rust 做其余；协议以 JSONL 契约固定并有测试 |
@@ -1073,11 +1080,11 @@ Python → Rust：
 7. 是否需要"面试官人设"可选（温和 / 压力 / 大厂风格）？
 8. ChromeDriver 的获取方式：要求用户自装并匹配 Chrome 版本，还是通过 Selenium Manager 自动下载？
 9. 沟通克制策略的默认值：最小间隔 60 s、每日新招呼 10 是否合适？
-10. 是否开放自定义打招呼文本？（BOSS 默认招呼不含自定义文本；自定义文本需先有会话再走 `send_message`）
+10. 是否开放自定义招呼语？页面通道点击"立即沟通"后 BOSS 可能弹出招呼语编辑弹窗（legacy 接口曾有 `showGreeting` 标志）：默认按平台默认文本发送；若提供自定义文本，仅在弹窗出现时填入，否则不补发
 
 ---
 
-## 附录 A：BossFlow / BossKit 复用清单
+## 附录 A：BossFlow / BossKit / mcp-boss-zp 复用清单
 
 ### A.1 BossFlow（Python + React + Electron）
 
@@ -1117,6 +1124,17 @@ Python → Rust：
 | 沟通边界 Skill | `.agents/skills/resume-application/SKILL.md` | **改造** | 改写为 `hr-communication`，保留"一次一目标、一条一确认、先读后发、不催促" |
 | CLI（clap）、账户别名体系、招聘者命令、campaign / watch / preset | `src/main.rs`、`src/auth.rs`、`src/campaign.rs` 等 | **不复用** | BossAgent 以方向工作区与 Electron UI 承载 |
 
+### A.3 mcp-boss-zp（Go + rod CDP + MCP）
+
+| 模块 | mcp-boss-zp 位置 | 处理方式 | 说明 |
+|---|---|---|---|
+| 页面原生打招呼流程（点击卡片 → 等待详情面板"立即沟通" → `jobId` 对齐校验 → "继续沟通 / 已沟通"识别 → 真实指针点击，DOM click 兜底） | `internal/boss/client.go`（`GreetJob`）、`internal/boss/scripts/boss.js`（`waitForChatButton`，MutationObserver 事件驱动等待） | **改造（Rust + WebDriver Actions 复刻流程）** | 作为 `send_greeting` 默认通道；补上会话历史核验（原项目点击后不核验，且自标"测试中"） |
+| 浏览器环境一致性（附加现有 Chrome、`NoDefaultDevice` 不覆盖 UA / 视口、`AutomationControlled`、固定 1440×900） | `internal/browser/browser.go` | **借鉴** | 写入 F-10-11 页面交互规范 |
+| "推荐 2–3 个岗位 → 用户确认 → 逐个沟通"提示词 | `internal/mcp/server.go`（`recommend-and-greet`） | **借鉴** | 融入 `hr-communication` skill 与 3.9 交互 |
+| 混淆字体解码（私有区码位 U+E030–U+E039 → 数字） | `internal/boss/scripts/boss.js`（`decodeBossSalary`） | **借鉴** | 采集 DOM 兜底时使用（3.2 F-02-07） |
+| 私有接口打招呼（`/wapi/zpgeek/friend/add.json`） | `legacy/src/api/greetBoss.ts` | **不复用** | 原项目已弃用；BossAgent 走页面原生或 BossKit 通道 |
+| 读取当前页面可见职位（`get_current_jobs`） | `internal/boss/client.go`（`GetVisibleJobs`） | **不复用** | BossAgent 以本地岗位库为准 |
+
 ---
 
 ## 附录 B：术语表
@@ -1141,3 +1159,4 @@ Python → Rust：
 | MQTT over WebSocket | BOSS 网页端聊天通道；BossKit 以此实现无浏览器发送 |
 | 送达核验 | 以权威历史中的精确发送方 + 目标 + 文本判定 `message_verified` / `already_sent` / `rejected` / `unverified` |
 | 换微信 | BOSS 页面原生"换微信"动作，双方确认后交换微信号 |
+| 页面原生通道 | 通过 ChromeDriver 在已登录 Chrome 上点击 BOSS 页面按钮（立即沟通 / 换微信）的方式，与无浏览器 MQTT 通道相对 |
