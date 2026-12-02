@@ -1,6 +1,6 @@
 # BossAgent 需求文档（PRD）
 
-> **版本** v0.4（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
+> **版本** v0.5（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
 > **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
 
 ---
@@ -28,16 +28,16 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.4（草案） |
+| 文档版本 | v0.5（草案） |
 | 日期 | 2026-12-02 |
 | 状态 | 待评审 |
 | 作者 | dxy |
 | 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径 |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明 |
 
 ### 0.1 目的与范围
 
-本文档定义 BossAgent **v1** 的产品范围、功能需求、Agent 能力规格、数据模型与架构约束，作为后续技术方案设计与开发排期的依据。本文档不包含详细技术设计（接口签名、模块类图、迁移脚本等留待技术方案文档）。
+本文档定义 BossAgent **v1** 的产品范围、功能需求、Agent 能力规格、数据模型与架构约束，作为后续技术方案设计与开发排期的依据。本文档不包含详细技术设计（接口签名、模块类图、迁移脚本等见《软件架构文档》`ARCHITECTURE.md`）。两者冲突时：需求以本文档为准，实现以架构文档为准，并补 ADR。
 
 ### 0.2 读者
 
@@ -269,7 +269,7 @@ flowchart LR
 **交互细节**
 - 登录：点击"登录 BOSS"→ 系统通知"将在 Chrome 中打开 BOSS 直聘，请完成登录后回到此窗口点击【已登录】"；后端通过 sidecar 检测登录态成功后自动关闭对话框并更新状态。
 - 采集：进度条 + 日志面板（2000 行环形缓冲）；"停止"→ 优雅停止并保留已入库岗位；（P1）同时保存 partial 快照供断点续采。
-- 节奏：沿用 BossFlow 的随机延迟（请求间 0.8–1.8s、关键词 / 城市随机顺序、详情批次间停顿）；出现安全验证时暂停并提示用户在浏览器中处理，**不自动绕过**。
+- 节奏：沿用 BossFlow 的随机延迟（请求间 0.8–1.8s、关键词 / 城市随机顺序、详情批次间停顿）；不沿用 BossFlow 的随机 UA 与窗口随机化（采集 Chrome 与页面动作共用同一登录身份，须与 F-10-11 的指纹一致性要求一致）；出现安全验证时暂停并提示用户在浏览器中处理，**不自动绕过**。
 - 新增标记：`is_new=1` 表示"新入库且尚未处理"；查看详情、加入候选或完成 Agent 匹配分析后清零，再次采集不重置。"昨天新增"等时间语义必须按 `first_seen_at` 过滤，不依赖 `is_new`。
 
 **验收标准**
@@ -555,16 +555,16 @@ flowchart LR
 
 | 组件 | 说明 |
 |---|---|
-| 启动命令 | `pi --mode rpc --session-dir <工作区>/agent/sessions -e <资源目录>/pi-extensions/bossagent.ts`，cwd = 当前方向工作区 |
+| 启动命令 | `node <npm 全局目录>/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc --session-dir <工作区>/agent/sessions --session <最近会话文件路径> -e <资源目录>/pi-extensions/bossagent.ts --tools "mcp__bossagent__*" --approve --model <provider>/<modelId>`，cwd = 当前方向工作区。Windows 下 npm 全局安装只提供 `pi.cmd` / `pi.ps1` 垫片，后端不经垫片、直接以 `node` 运行包内入口，并读取包目录 `package.json` 的版本用于环境检测 |
 | 环境变量 | `BOSSAGENT_PORT`、`BOSSAGENT_AGENT_TOKEN`（MCP Bearer）、`BOSSAGENT_PROJECT_ID` |
-| 项目 MCP 配置 | 工作区 `.pi/mcp.json`（由 Rust 创建方向时生成），指向 `http://127.0.0.1:${BOSSAGENT_PORT}/mcp`，`Authorization: Bearer ${BOSSAGENT_AGENT_TOKEN}` |
-| 工具暴露 | 服务级 `exposure: "deferred"`；高频读工具通过 `toolExposure` 提升为 `direct`（`search_jobs`、`get_job`、`get_profile`、`get_project`、`list_candidates`） |
-| 项目信任 | Pi 仅在项目受信任后读取 `.pi/mcp.json`；随包扩展在 `project_trust` 事件中仅对 BossAgent 工作区目录返回 `{trusted:"yes", remember:true}` |
+| 项目 MCP 配置 | 工作区 `.pi/mcp.json`（由 Rust 创建方向时生成、每次启动 Pi 前校验），指向 `http://127.0.0.1:${BOSSAGENT_PORT}/mcp`，`Authorization: Bearer ${BOSSAGENT_AGENT_TOKEN}`（Pi 支持在 headers 中引用环境变量，磁盘文件不含令牌明文），`exposure: "direct"` |
+| 工具暴露 | 全部 30 个工具均为 `direct`。原因：`--tools "mcp__bossagent__*"` 会同时注销内置的 `tool_search`，而 `deferred` 工具必须经 `tool_search` 才可达，二者组合会使 `deferred` 工具永远不可调用；工具数量有限，全量 `direct` 的上下文开销可接受 |
+| 项目信任 | RPC 模式下 Pi 默认对项目"询问"信任，会跳过未受信任工作区的 `.pi/mcp.json`；BossAgent 以启动参数 `--approve` 授予进程级信任（不写用户 `~/.pi/agent/trust.json`）。`project_trust` 与 `resources_discover` 均为**扩展钩子**而非 RPC 事件，随包扩展不处理 `project_trust`；启动后 Rust 以 `get_state` 校验工具数并在 UI 显示 |
 | 上下文文件 | 工作区 `AGENTS.md`（由 Rust 渲染）：角色、工具使用规范、当前方向、确认流程；档案摘要不静态写入，Agent 需调用 `get_profile` |
 | Skills | 资源目录 `skills/`，随包扩展在 `resources_discover` 中返回 `skillPaths`，无需复制到每个工作区 |
-| 内置工具 | 通过 `--tools` 仅启用 MCP 工具（`mcp__bossagent__*`）；不启用 bash / powershell / edit / write，避免 Agent 绕过数据层直接改文件 |
-| 平台写操作通道 | 消息发送：Rust 原生 MQTT over WebSocket（`wss://ws.zhipin.com/chatws`，复用 BossKit 报文构造与历史核验）；换微信：Rust 调用本机 ChromeDriver（WebDriver HTTP，仅 127.0.0.1）。两者均不经 Pi 内置工具，只能经 MCP 写工具 + 逐条确认（见 3.9、6.5） |
-| 会话 | 每个方向独立 `--session-dir`；`agent_sessions` 表记录方向 ↔ Pi 会话映射；首条消息后 `set_session_name`。跨方向切换必须重启 Pi 并重新注入方向上下文，`switch_session` 只处理同一方向内的会话切换 |
+| 内置工具 | 通过 `--tools "mcp__bossagent__*"` 仅启用 MCP 工具（该写法会注销包括 `tool_search` 在内的全部内置工具）；不启用 bash / powershell / edit / write，避免 Agent 绕过数据层直接改文件。注意 `--tools` 不是安全边界，仅是减少误操作的配置 |
+| 平台写操作通道 | 消息发送：Rust 原生 MQTT over WebSocket（`wss://ws.zhipin.com/chatws`），报文构造按 BossKit 的招聘者侧实现移植为 Rust，发送后经 HTTPS 拉取权威历史核验；BossKit 的求职者侧 greet / send / history 实际经其 Python helper（paho-mqtt + 挑战求解）完成，BossAgent **不内置挑战求解**，平台要求挑战（API code 37）时按风控处理并熔断。所需 Cookie（`wt2` / `__zp_stoken__` / `bst`）由 sidecar 从已登录的 Chrome 实例导出（Windows 下 Chrome Cookie 为 DPAPI + AES-GCM 加密，Rust 不直接解密），仅驻留后端内存、不落盘。换微信：Rust 调用本机 ChromeDriver（WebDriver HTTP，仅 127.0.0.1）。两者均不经 Pi 内置工具，只能经 MCP 写工具 + 逐条确认，或经 UI 发起并走同一确认层（见 3.9、6.5） |
+| 会话 | 每个方向独立 `--session-dir`（会话文件平铺为 `*.jsonl`，首行头部含 `id` / `cwd` / `timestamp`）。Pi RPC **没有会话列表命令**，`agent_sessions` 表由 Rust 扫描 `--session-dir` 派生（可重建索引）；启动时以 `--session <最近会话文件路径>` 恢复，首条消息后 `set_session_name`；删除会话由后端删除文件并同步索引。跨方向切换必须重启 Pi 并重新注入方向上下文，`switch_session` 只处理同一方向内的会话切换 |
 
 **RPC 命令（Rust → Pi）**
 
@@ -573,7 +573,7 @@ flowchart LR
 | `prompt` | 发送用户消息（含确认同意、快捷动作文案） |
 | `steer` / `follow_up` | 流式过程中插入引导 / 排队后续 |
 | `abort` | 停止生成 |
-| `get_state` / `get_messages` / `get_session_stats` | 恢复 UI 状态、渲染历史 |
+| `get_state` / `get_messages` / `get_session_stats` | 恢复 UI 状态、渲染历史；`get_state` 返回当前 `sessionFile` / `sessionId` / `sessionName` / `isStreaming`，是就绪判定与空闲判定（配合 `agent_settled` 事件）的依据 |
 | `set_model` / `get_available_models` | 模型选择 |
 | `get_commands` | 斜杠菜单 |
 | `switch_session` / `new_session` / `set_session_name` | 会话管理 |
@@ -685,7 +685,7 @@ flowchart LR
 
 ### 4.7 Pi 会话管理
 
-- 每个方向独立 `--session-dir`；`agent_sessions(id, project_id, pi_session_id, title, created_at, updated_at)`。
+- 每个方向独立 `--session-dir`；`agent_sessions(id, project_id, pi_session_id, title, created_at, updated_at)`。Pi RPC 没有会话列表命令，该表由 Rust 扫描会话目录的文件头派生，是可随时重建的索引而非事实源。
 - 首条消息后以消息前 20 字 `set_session_name`。
 - 同一方向内切换会话使用 `switch_session`。跨方向切换时：停止当前生成 → 持久化状态并退出当前 Pi → 以新方向的 cwd、`--session-dir`、`BOSSAGENT_PROJECT_ID` 和默认模型启动 Pi → 恢复该方向最近会话，无则 `new_session`。
 - 重启应用 → 若已有当前方向，自动拉起该方向的 Pi 并恢复最近会话（`get_messages` 渲染历史）；尚无方向时等待用户完成首次方向创建。
@@ -914,7 +914,7 @@ flowchart TB
   BROWSER_LOCK["全局浏览器互斥锁<br/>登录 · 采集 · 页面写操作"]
   DB[("SQLite<br/>bossagent.db")]
   FS[("方向工作区文件")]
-  PI["pi --mode rpc<br/>Node ≥ 22.19<br/>MCP 客户端 · Skills"]
+  PI["Pi 1.6.x（node cli.js --mode rpc）<br/>Node ≥ 22.19<br/>MCP 客户端 · Skills"]
   PY["python crawler worker<br/>DrissionPage + Chrome"]
   BOSS["BOSS 直聘 web / wapi"]
   LLM["用户配置的模型提供商<br/>Pi models.json"]
@@ -987,33 +987,33 @@ Python → Rust：
 ```json
 {"seq":1,"type":"log","level":"info","message":"开始采集：Rust × 上海"}
 {"seq":2,"type":"progress","keyword":"Rust","keyword_index":1,"keyword_total":2,"city":"上海","city_index":1,"city_total":1,"collected":12,"added":8}
-{"seq":3,"type":"jobs_batch","items":[{"title":"...","company":"...","city":"...","salary":"15K-25K·14薪","exp":"...","edu":"...","desc":"...","url":"...","security_id":"...","skills":["..."],...}]}
+{"seq":3,"type":"jobs_batch","items":[{"boss_job_id":"...","title":"...","company":"...","city":"...","salary":"15K-25K·14薪","exp":"...","edu":"...","desc":"...","url":"...","security_id":"...","skills":["..."],...}]}
 {"seq":4,"type":"login_state","state":"ok"}
 {"seq":5,"type":"done","stats":{"collected":56,"added":41,"detail_fetched":41}}
 {"seq":6,"type":"error","code":"COOKIE_EXPIRED","message":"..."}
 ```
 
-约定：`jobs_batch` 中的岗位已完成清洗（薪资解析、分类、平台身份与相似分组键），Rust 负责按 `project_id + boss_job_id` `upsert`、粗评分与落库；`crawl_partial.json` 由 sidecar 写在工作区，Rust 可下发 `process_partial`。
+约定：`jobs_batch` 中的岗位已完成清洗（薪资解析、分类、平台身份与相似分组键），Rust 负责按 `project_id + boss_job_id` `upsert`、粗评分与落库；`crawl_partial.json` 由 sidecar 写在工作区，Rust 可下发 `process_partial`。每个岗位条目**必须显式携带 `boss_job_id`**（BossFlow 内部对应 `encryptJobId`，其输出原本不含该字段，改造时须补齐），Rust 对缺失 `boss_job_id` 的条目拒绝入库并记日志；`id` 由 Rust 生成并在 `done` / `error` 中原样回显，`seq` 由 sidecar 递增。
 
 ### 6.4 Pi RPC 桥接
 
 - Rust 内置 RPC 客户端：按行读取 stdout（仅以 LF 分隔），`id` 关联命令与响应；事件经 WebSocket `/ws/agent` 原样转发（附 `project_id`）。
-- 启动顺序：拉起 Pi → `get_state` 确认就绪 → `get_available_models` → 恢复会话 → UI 可用。
+- 启动顺序：拉起 Pi（以 `--session <最近会话文件路径>` 启动即完成会话恢复，无会话则不带该参数）→ `get_state` 确认就绪 → `get_available_models` → `get_messages` 渲染历史 → UI 可用。
 - 关闭：关闭 stdin → 等待退出（最多 5s）→ 超时 kill。
 - 崩溃：非零退出 → 记录 stderr 尾部 → UI 提示重启。
-- 面试捕获：会话 `active` 时，`message_end` 中 role 为 assistant / user 的消息写入 `interview_messages`，`question_no` 由 Rust 根据面试官提问消息递增（或由扩展在 `tool_result` 标注）。
+- 面试捕获：`mock-interview` skill 要求 Agent 在正文输出可见标记（`【第N题】` `【追问】` `【提示】` `【点评】`）；随包扩展在 `message_end` 解析标记并以 `appendEntry` 写入会话自定义条目，Rust 根据 `entry_appended` 事件与用户回复驱动面试状态机，写入 `interview_messages`；解析失败时回退为把整条消息记为一次回答。详见《软件架构文档》ADR-006。
 
 ### 6.5 平台写操作通道（沟通与换微信）
 
 | 通道 | 实现 | 关键约束 |
 |---|---|---|
-| 读取会话 | 复用 BossKit `zhipin_direct.rs` / `scripts/zhipin_transport.py` 的历史与收件箱解析：按岗位的会话标识拉取最近 ≤ 20 条，输出前脱敏（电话、URL、微信号样式） | 只读；无参数最多 3 个岗位，显式最多 5 个 |
-| 发送消息 | 复用 BossKit `zhipin_http.rs` 的 MQTT over WebSocket 报文构造（CONNECT / QoS 1 PUBLISH，`Sec-WebSocket-Protocol: mqtt`），Rust 原生实现；发送后拉取权威历史做精确核验 | 单目标、逐条确认、最小间隔、每日上限；PUBACK 不等于送达 |
-| 打招呼（页面原生，默认） | 借鉴 mcp-boss-zp `GreetJob`：获取全局浏览器锁 → WebDriver Actions 真实点击岗位卡片 → 等待右侧详情面板出现"立即沟通"（MutationObserver 事件驱动）→ 校验面板 `jobId` 与目标 `boss_job_id` 对齐 → 文案为"继续沟通 / 已沟通"则跳过 → 真实指针点击 → 弹窗按默认文本发送 → 以会话历史核验会话已建立 | 一次一个岗位；锁被采集 / 登录占用时返回 409，不点击、不自动排队；浏览器通道不可用时回退 MQTT `greet`；未登录页 / 验证页停止并熔断 |
+| 读取会话 | 参考 BossKit `zhipin_direct.rs` 的历史与收件箱解析逻辑（BossKit 求职者侧实际经其 Python helper 读取，BossAgent 改为 Rust 以 reqwest 经 HTTPS 直接拉取）：按岗位的会话标识拉取最近 ≤ 20 条，输出前脱敏（电话、URL、微信号样式） | 只读；无参数最多 3 个岗位，显式最多 5 个 |
+| 发送消息 | 以 Rust 移植 BossKit `zhipin_http.rs`（招聘者侧）的 MQTT over WebSocket 报文构造（CONNECT / QoS 1 PUBLISH，`Sec-WebSocket-Protocol: mqtt`）；所需 Cookie 由 sidecar 从已登录 Chrome 导出、仅驻留内存；发送后经 HTTPS 拉取权威历史做精确核验 | 单目标、逐条确认、最小间隔、每日上限；PUBACK 不等于送达；不内置挑战求解，平台要求挑战（API code 37）按风控处理并熔断 |
+| 打招呼（页面原生，默认） | 借鉴 mcp-boss-zp `GreetJob`，但定位方式改为按 `boss_job_id`：获取全局浏览器锁 → 以 `a[href*='/job_detail/<boss_job_id>']` 定位岗位卡片并滚动到可见 → WebDriver Actions 真实指针点击 → 等待右侧详情面板出现"立即沟通"（MutationObserver 事件驱动）→ 校验面板 `jobId` 与目标 `boss_job_id` 对齐 → 文案为"继续沟通 / 已沟通"则跳过 → 真实指针点击 → 弹窗按默认文本发送 → 以会话历史核验会话已建立；不依赖卡片序号 | 一次一个岗位；锁被采集 / 登录占用时返回 409，不点击、不自动排队；浏览器通道不可用时回退 MQTT `greet`；未登录页 / 验证页停止并熔断 |
 | 换微信 | 复用 BossKit `zhipin_browser.rs` 流程：获取全局浏览器锁 → Rust 通过 WebDriver HTTP 操作本机 ChromeDriver → 附加到已登录 Chrome 或以工作区 `.chrome_profile` 启动 → 打开 `/web/geek/chat` → 按职位 / 公司定位会话并校验目标 `boss_job_id` 对齐 → 点击"换微信" → 在弹层点"确定" → 校验交换卡片数增加；点击与等待方式遵循 F-10-11 | Driver 地址仅限 127.0.0.1；每步等待 ≤ 15 s；锁冲突返回 409；验证页 / 按钮禁用 / 未找到会话均停止，不重试点击 |
 | ChromeDriver 来源 | 设置页填写路径，或自动检测 PATH 与常见目录；大版本需与 Chrome 一致 | 不随包分发（见开放问题 8） |
 
-与采集的关系：MQTT 消息发送和采集使用独立网络通道，但所有涉及 Chrome 的操作共用**全局浏览器互斥锁**，覆盖登录、采集、页面原生打招呼与换微信。采集运行时，页面动作返回 409，不自动排队；页面动作运行时禁止启动采集。若采集用的 Chrome 正在运行且当前持有浏览器锁，只有同一次已获锁的浏览器任务可继续操作；页面动作不得中途接管采集页面。采集完全结束或停止并释放锁后，页面动作才可通过 `debuggerAddress` 附加到该已登录实例；否则以工作区 `.chrome_profile` 作为 `user-data-dir` 启动新会话。默认非 headless，用户可在浏览器中看到真实点击。
+与采集的关系：MQTT 消息发送和采集使用独立网络通道，但所有涉及 Chrome 的操作共用**全局浏览器互斥锁**，覆盖登录、采集、页面原生打招呼与换微信。采集运行时，页面动作返回 409，不自动排队；页面动作运行时禁止启动采集。若采集用的 Chrome 正在运行且当前持有浏览器锁，只有同一次已获锁的浏览器任务可继续操作；页面动作不得中途接管采集页面。采集完全结束或停止并释放锁后，页面动作才可通过 `debuggerAddress` 附加到该已登录实例；否则以工作区 `.chrome_profile` 作为 `user-data-dir` 启动新会话。默认非 headless，用户可在浏览器中看到真实点击。采集 Chrome 与页面动作共用同一登录身份，因此 sidecar 不随机化 UA / 窗口大小，采集实例与页面动作实例的浏览器指纹保持一致（与 F-10-11 一致）。无论平台写操作由 Agent（MCP 工具）还是用户在 UI 上发起，都经过同一服务层与同一确认层（预览 → 确认卡片 → 执行），校验规则完全一致。
 
 ### 6.6 简历解析
 
@@ -1089,7 +1089,9 @@ Python → Rust：
 | Node / Pi 未安装或版本过低 | 无法使用 | 启动检测 + 引导安装；Pi 扩展与协议按最低版本开发 |
 | Electron 与 Rust sidecar 的进程 / 端口 / 令牌管理 | 启动失败、残留进程 | 复用 BossFlow 已验证的 main.mjs 模式；健康检查超时明确报错 |
 | 简历隐私 | 用户顾虑 | 本地存储；首次配置模型时明示档案、JD、对话可能发送给所选模型提供商，以及 BOSS 必要通信范围；不声称本地存储等于本地推理；审计日志不含敏感内容 |
-| 项目信任 / MCP 配置未被 Pi 读取 | 工具不可用 | 随包扩展处理 `project_trust`；启动时 `get_state` 校验工具数并在 UI 显示 |
+| 项目信任 / MCP 配置未被 Pi 读取 | 工具不可用 | 以 `--approve` 启动 Pi 授予进程级信任；`.pi/mcp.json` 由 Rust 生成并在每次启动前校验；启动时 `get_state` 校验工具数并在 UI 显示 |
+| Windows Chrome Cookie 加密（DPAPI + AES-GCM） | Rust 无法直接读取登录态供 MQTT 使用 | 由 sidecar 从已登录 Chrome 实例导出所需 Cookie，仅驻留后端内存、不落盘明文；导出失败按登录态失效处理并引导重新登录 |
+| MQTT 报文移植后平台校验不通过 | 无法经 MQTT 发送 | M4 首周做可行性验证；备选通道为经 WebDriver 在页面输入框发送；两者共用同一确认 / 节流 / 熔断层 |
 | 模拟面试中 Agent 跳题 / 不按流程 | 体验差 | skill 严格约束；Rust 自动记录；UI 横幅显示 n/N；允许用户"下一题"纠偏 |
 
 ---
@@ -1115,10 +1117,10 @@ Python → Rust：
 
 | 模块 | BossFlow 位置 | 处理方式 | 说明 |
 |---|---|---|---|
-| BOSS 采集核心（wapi 拦截、滚动采集、详情补全、断点续采） | `crawler/boss.py` | **直接复用（Python sidecar）** | 新增 `worker.py` 入口与 JSONL 协议；去掉直接落库，改为回传 |
-| 岗位清洗（薪资解析、分类、平台身份与相似分组键） | `crawler/pipeline.py` | **直接复用** | 输出清洗后岗位数组；保留 `boss_job_id` 唯一身份，相似分组键不参与平台身份去重 |
-| 登录状态检测（读取 Chrome Cookie 过期时间） | `backend/services/login_state_service.py` | **改造** | 由 sidecar 执行并上报 `login_state` 事件 |
-| 反爬节奏与指纹策略 | `crawler/boss.py` 常量与 `_build_options` | **直接复用** | 保留 |
+| BOSS 采集核心（wapi 拦截、滚动采集、详情补全、断点续采） | `crawler/boss.py` | **直接复用（Python sidecar）** | 新增 `worker.py` 入口与 JSONL 协议；去掉直接落库，改为回传；输出显式包含 `boss_job_id`（源自内部 `encryptJobId`） |
+| 岗位清洗（薪资解析、分类、平台身份与相似分组键） | `crawler/pipeline.py` | **直接复用** | 输出清洗后岗位数组，每条显式携带 `boss_job_id`；保留 `boss_job_id` 唯一身份，相似分组键不参与平台身份去重 |
+| 登录状态检测（读取 Chrome Cookie 过期时间） | `backend/services/login_state_service.py` | **改造** | 由 sidecar 执行并上报 `login_state` 事件；同时导出 MQTT 所需 Cookie（`cookies` 事件） |
+| 反爬节奏与指纹策略 | `crawler/boss.py` 常量与 `_build_options` | **改造** | 保留随机延迟、随机顺序与 `AutomationControlled`；**去掉随机 UA 与窗口随机化**（与 F-10-11 指纹一致性冲突） |
 | 筛选项元数据拉取与缓存 | `backend/services/search_filter_service.py` | **改造（Rust）** | 12h 缓存 + 内置回退 |
 | 粗评分 v2（技能覆盖 / 经验学历门槛 / 薪资） | `backend/services/evaluation_service.py` | **改造（Rust 重写规则）** | 档案项替代 cv.md 作为技能来源 |
 | 串行任务管理器与日志环 | `backend/services/task_service.py` | **改造（Rust）** | 单任务、409、日志环形缓冲 |
@@ -1142,9 +1144,9 @@ Python → Rust：
 
 | 模块 | BossKit 位置 | 处理方式 | 说明 |
 |---|---|---|---|
-| MQTT over WebSocket 消息发送与权威历史核验 | `src/zhipin_http.rs`（`publish_mqtt`、`mqtt_connect_packet`、`mqtt_publish_packet`；already_sent / message_verified / rejected / unverified） | **直接复用（Rust）** | 迁入 BossAgent 后端；加确认、限流、熔断 |
+| MQTT over WebSocket 消息发送与权威历史核验 | `src/zhipin_http.rs`（`publish_mqtt`、`mqtt_connect_packet`、`mqtt_publish_packet`；already_sent / message_verified / rejected / unverified） | **改造（Rust 移植报文构造）** | 报文构造迁入 BossAgent 后端并改用 `tokio-tungstenite + rustls`；注意 BossKit 该实现服务于招聘者侧，求职者侧 greet / send / history 实际经 `scripts/zhipin_transport.py`（paho-mqtt + iv8 挑战求解），BossAgent 不移植 Python helper 与 iv8，平台要求挑战时按熔断处理；加确认、限流、熔断；Cookie 由 sidecar 导出 |
 | 纯文本消息校验 | `src/zhipin_direct.rs`（`normalize_message`：1–200 字、单行、拒绝 URL / 裸域名 / Markdown 链接 / 电话样式） | **直接复用** | 服务端强制 |
-| 会话历史 / 收件箱解析与脱敏 | `src/zhipin_direct.rs`、`scripts/zhipin_transport.py`（paho-mqtt + iv8） | **改造** | Rust 原生实现为主，Python helper 作为回退 |
+| 会话历史 / 收件箱解析与脱敏 | `src/zhipin_direct.rs`、`scripts/zhipin_transport.py`（paho-mqtt + iv8） | **改造** | 解析与脱敏逻辑移植为 Rust，历史经 reqwest HTTPS 拉取；不引入 Python helper 作为回退 |
 | ChromeDriver 换微信 | `src/zhipin_browser.rs`（Cookie 注入 / `debuggerAddress` 附加、定位会话、点击"换微信"、弹层"确定"、交换卡片计数核验、仅本机地址校验） | **直接复用（Rust）** | 增加环境检测与设置项 |
 | 沟通边界 Skill | `.agents/skills/resume-application/SKILL.md` | **改造** | 改写为 `hr-communication`，保留"一次一目标、一条一确认、先读后发、不催促" |
 | CLI（clap）、账户别名体系、招聘者命令、campaign / watch / preset | `src/main.rs`、`src/auth.rs`、`src/campaign.rs` 等 | **不复用** | BossAgent 以方向工作区与 Electron UI 承载 |
@@ -1153,7 +1155,7 @@ Python → Rust：
 
 | 模块 | mcp-boss-zp 位置 | 处理方式 | 说明 |
 |---|---|---|---|
-| 页面原生打招呼流程（点击卡片 → 等待详情面板"立即沟通" → `jobId` 对齐校验 → "继续沟通 / 已沟通"识别 → 真实指针点击，DOM click 兜底） | `internal/boss/client.go`（`GreetJob`）、`internal/boss/scripts/boss.js`（`waitForChatButton`，MutationObserver 事件驱动等待） | **改造（Rust + WebDriver Actions 复刻流程）** | 作为 `send_greeting` 默认通道；补上会话历史核验（原项目点击后不核验，且自标"测试中"） |
+| 页面原生打招呼流程（点击卡片 → 等待详情面板"立即沟通" → `jobId` 对齐校验 → "继续沟通 / 已沟通"识别 → 真实指针点击，DOM click 兜底） | `internal/boss/client.go`（`GreetJob`）、`internal/boss/scripts/boss.js`（`waitForChatButton`，MutationObserver 事件驱动等待） | **改造（Rust + WebDriver Actions 复刻流程）** | 作为 `send_greeting` 默认通道；定位改为按 `boss_job_id`（原项目按卡片序号，列表刷新后可能点错）；补上会话历史核验（原项目点击后不核验，且自标"测试中"） |
 | 浏览器环境一致性（附加现有 Chrome、`NoDefaultDevice` 不覆盖 UA、不注入设备视口、新会话窗口初始大小 1440×900、`AutomationControlled`） | `internal/browser/browser.go` | **借鉴** | 写入 F-10-11 页面交互规范；附加现有 Chrome 时保持原窗口与视口 |
 | "推荐 2–3 个岗位 → 用户确认 → 逐个沟通"提示词 | `internal/mcp/server.go`（`recommend-and-greet`） | **借鉴** | 融入 `hr-communication` skill 与 3.9 交互 |
 | 混淆字体解码（私有区码位 U+E030–U+E039 → 数字） | `internal/boss/scripts/boss.js`（`decodeBossSalary`） | **借鉴** | 采集 DOM 兜底时使用（3.2 F-02-07） |
