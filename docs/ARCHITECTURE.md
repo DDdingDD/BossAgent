@@ -1,7 +1,7 @@
 # BossAgent 软件架构文档
 
-> **版本** v0.1（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
-> **依据** 《BossAgent 需求文档（PRD）》v0.5 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
+> **版本** v0.2（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
+> **依据** 《BossAgent 需求文档（PRD）》v0.6 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
 
 ---
 
@@ -62,7 +62,7 @@
 
 ### 0.4 与 PRD 的关系
 
-PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档时核对了 Pi 1.6.0 随包文档与三个参考项目源码，发现 PRD v0.4 §4.1 / §6.3 / §6.5 若干条目与实际能力不符，已在 **PRD v0.5** 中修正（见 PRD §0 变更记录）；本文档 §15 的 ADR-002 ~ ADR-005、ADR-011、ADR-012 记录了这些偏差的背景、候选与决定。两者后续若再冲突：需求以 PRD 为准，实现以本文档为准，并补 ADR。
+PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档时核对了 Pi 1.6.0 随包文档与三个参考项目源码，发现 PRD v0.4 §4.1 / §6.3 / §6.5 若干条目与实际能力不符，已在 **PRD v0.5** 中修正（见 PRD §0 变更记录）；本文档 §15 的 ADR-002 ~ ADR-005、ADR-011、ADR-012 记录了这些偏差的背景、候选与决定。v0.2 评审修订进一步把用户批准、统一账号、平台写预占、建议审阅与任务恢复落实为服务端强制契约，并同步 **PRD v0.6**（ADR-016 ~ ADR-020）。两者后续若再冲突：需求以 PRD 为准，实现以本文档为准，并补 ADR。
 
 ---
 
@@ -75,7 +75,7 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 | 编号 | 质量属性 | 场景 | 设计回应 | 验证 |
 |---|---|---|---|---|
 | QA-1 | 本地优先 / 隐私 | 除 BOSS 与用户选择的模型提供商外断网，应用仍可浏览岗位库、简历、面试记录 | 全部业务数据在本机 SQLite + 工作区文件；后端不依赖任何云服务 | 断网冒烟 |
-| QA-2 | 人在回路 | Agent 调用任何写工具，用户拒绝时数据库无变化 | 两阶段确认层在 MCP 入口统一拦截（§8.5、§9.4） | AC-04-2、AC-10-1 |
+| QA-2 | 人在回路 | Agent 未经 UI 的 REST approve 直接重放，或用户拒绝后重放，数据库与平台均无变化 | MCP 票据状态机 + 运行时令牌保护的 approve / reject（§8.5、§9.4） | AC-04-2、AC-10-1 |
 | QA-3 | 方向隔离 | 在 A 方向会话中调用任何工具只返回 / 只能写 A 方向数据 | `project_id` 自 Pi 进程环境 → MCP 方向作用域 → 服务层 → SQL 强制条件（§6.4、§10.2） | AC-01-3 |
 | QA-4 | 事实可追溯 | 保存的定制简历 100% 事实块绑定 confirmed 证据，否则拒绝保存 | 共享 `evidence` 模块在 MCP 与 REST 两条路径上强制校验（§10.6） | AC-07-1 ~ AC-07-6 |
 | QA-5 | 账号安全 | 平台写操作 100% 逐条确认、账号级全局限频、触发风控即持久化熔断 | 节流 + 熔断 + 全局浏览器锁 + 预览/执行双校验（§8.3、§8.4、§11.6） | AC-10-4、AC-10-11、AC-10-12 |
@@ -99,7 +99,7 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 | PRD 原则 | 技术原则 |
 |---|---|
 | 本地优先 | 单机进程拓扑；仅监听 `127.0.0.1`；无远程依赖；Cookie 仅驻留内存 |
-| 人在回路 | **所有写入经确认层**：MCP 写工具 → `mcp::confirm`（预览 → 用户同意 → 重放）；REST 写 → 运行时令牌 + 用户显式 UI 动作；平台写 → 额外节流 / 熔断 / 浏览器锁 / 全文绑定 |
+| 人在回路 | **所有写入经确认层**：MCP 写工具 → `mcp::confirm`（预览 → UI REST approve → 重放）；reject 立即撤销票据；REST 写 → 运行时令牌 + 用户显式 UI 动作；平台写 → 额外执行器 / 保守预占 / 节流 / 熔断 / 浏览器锁 / 全文绑定 |
 | 事实约束 | **所有事实经证据模块**：`evidence::validate_suggestion_items` 与 `evidence::validate_content_blocks` 是 MCP 与 REST 的唯一校验入口，不得复制 |
 | 方向隔离 | **`project_id` 自进程环境向下传递**：Pi env → MCP token 作用域 → 服务层上下文 → SQL 条件；写操作禁止从请求参数读取 `project_id` |
 | Agent 原生 | 后端只做数据、规则、流程；Agent 没有工具就无法改业务数据（`--tools` 仅 MCP） |
@@ -111,20 +111,25 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 | ADR | 决定 | 影响章节 |
 |---|---|---|
 | ADR-001 | Rust 后端为单 crate 多模块（`lib.rs` + 薄 `main.rs`），v1 不拆 workspace | §5.1 |
-| ADR-002 | 30 个 MCP 工具全部 `exposure:"direct"`；以 `--tools "mcp__bossagent__*"` 限制为仅 MCP 工具 | §6.2 |
+| ADR-002 | 31 个 MCP 工具全部 `exposure:"direct"`；以 `--tools "mcp__bossagent__*"` 限制为仅 MCP 工具 | §6.2 |
 | ADR-003 | Windows 下以 `node <pi>/dist/bundle/cli.js` 直接启动 Pi，不经 `pi.cmd` 垫片 | §6.1 |
 | ADR-004 | 以 `--approve` 实现项目信任，不在扩展中处理 `project_trust`、不写用户 `trust.json` | §6.3 |
 | ADR-005 | 会话列表由 Rust 扫描 `--session-dir` 派生，`agent_sessions` 为可重建索引 | §6.7 |
 | ADR-006 | 面试问答捕获 = skill 可见标记 + 扩展解析 + Rust 状态机 | §6.6、§7.10 |
 | ADR-007 | 浏览器锁在任务内部获取；页面写用 `try_acquire`，冲突即 409 | §8.3 |
-| ADR-008 | 确认票据内存态；仅熔断 / 节流状态持久化 | §8.5 |
+| ADR-008 | 确认票据内存态，服务端强制 pending / approved / rejected / consumed；UI REST approve / reject | §8.5 |
 | ADR-009 | 渲染进程令牌由主进程 `webRequest` 注入（REST + WS）并校验 `Origin` / `Host` | §11.2 |
 | ADR-010 | 每方向独立 MCP token，token 本身即 `project_id` 作用域 | §6.4、§9.4 |
 | ADR-011 | MQTT：Rust 移植报文构造 + reqwest 历史；Cookie 由 sidecar 导出；API code 37 不求解、按熔断处理 | §7.12、§9.6、§11.5 |
 | ADR-012 | 页面动作按 `boss_job_id` 定位；`execute/async` 事件驱动等待；sidecar 不随机化 UA | §9.7、§4.4 |
 | ADR-013 | 粗评分在入库时与档案确认后各执行一次 | §7.6 |
 | ADR-014 | `V1__baseline.sql` 一次落地 PRD §5.2 全部表 | §10.4 |
-| ADR-015 | UI 发起的平台写走 REST `preview` / `execute`，与 MCP 共用服务层、确认票据、节流与熔断 | §9.2、§11.6 |
+| ADR-015 | UI 发起的平台写走 REST `preview` / `execute`，与 MCP 共用确认状态与全局平台写执行器 | §9.2、§11.6 |
+| ADR-016 | 全方向统一 BOSS 账号；Cookie 按方向分桶；节流 / 熔断全账号共享 | §7.5、§11.5 |
+| ADR-017 | 平台写经全局执行器串行；持久化保守预占与 attempted 崩溃对账 | §8.4、§10.2 |
+| ADR-018 | 新增建议读取工具与 `suggestion_item_id`，服务端强制 approved + safe | §7.9、§10.6 |
+| ADR-019 | 独立 `/ws/tasks` 全局任务事件与孤儿任务启动对账 | §8.2、§9.3 |
+| ADR-020 | Pi 新建会话与 health 使用各自权威完成信号 | §6.7、§14.1 |
 
 ---
 
@@ -259,7 +264,7 @@ C4 L2。在 PRD §6.1 的基础上标注端口、令牌与协议。
 flowchart TB
   MAIN["Electron 主进程<br/>desktop/main.mjs"]
   UI["Electron 渲染进程<br/>React · 五个页面"]
-  BE["Rust 后端 bossagent-backend.exe<br/>axum · /api · /ws/agent · /mcp"]
+  BE["Rust 后端 bossagent-backend.exe<br/>axum · /api · /ws/agent · /ws/tasks · /mcp"]
   PI["pi --mode rpc<br/>node dist/bundle/cli.js"]
   PY["python crawler worker<br/>DrissionPage"]
   CD["ChromeDriver<br/>127.0.0.1:9515"]
@@ -269,9 +274,9 @@ flowchart TB
   BOSS["BOSS 直聘<br/>web · wapi · MQTT"]
   LLM["模型提供商"]
 
-  MAIN -->|"spawn + env：PORT · RUNTIME_TOKEN · AGENT_TOKEN · HOME"| BE
+  MAIN -->|"spawn + env：PORT · RUNTIME_TOKEN · HOME"| BE
   MAIN -->|"webRequest 注入 X-BossAgent-Token"| UI
-  UI -->|"REST /api · WS /ws/agent · SSE 任务日志"| BE
+  UI -->|"REST /api · WS /ws/agent · WS /ws/tasks · SSE 任务日志"| BE
   BE -->|"JSONL stdin/stdout"| PI
   PI -->|"HTTP /mcp · Bearer 方向 token"| BE
   PI -->|"HTTPS"| LLM
@@ -302,9 +307,10 @@ flowchart TB
 
 | 从 | 到 | 协议 | 地址 / 载体 | 鉴权 | 内容 |
 |---|---|---|---|---|---|
-| 主进程 | Rust | spawn + env | `BOSSAGENT_HOME`、`BOSSAGENT_PORT`、`BOSSAGENT_RUNTIME_TOKEN`、`BOSSAGENT_AGENT_TOKEN`、`BOSSAGENT_RESOURCE_DIR` | 环境变量仅子进程可见 | 启动参数 |
+| 主进程 | Rust | spawn + env | `BOSSAGENT_HOME`、`BOSSAGENT_PORT`、`BOSSAGENT_RUNTIME_TOKEN`、`BOSSAGENT_RESOURCE_DIR` | 环境变量仅子进程可见 | 启动参数 |
 | 渲染进程 | Rust | REST | `http://127.0.0.1:<port>/api/*` | `X-BossAgent-Token`（主进程注入）+ `Origin` / `Host` 校验 | JSON |
-| 渲染进程 | Rust | WebSocket | `ws://127.0.0.1:<port>/ws/agent` | 同上（升级请求同样经 `webRequest` 注入） | 事件流 |
+| 渲染进程 | Rust | WebSocket | `ws://127.0.0.1:<port>/ws/agent` | 同上（升级请求同样经 `webRequest` 注入） | 方向 Agent 事件流 |
+| 渲染进程 | Rust | WebSocket | `ws://127.0.0.1:<port>/ws/tasks` | 同上 | 全局任务事件流 |
 | 渲染进程 | Rust | SSE | `GET /api/tasks/:id/logs/stream` | 同上 | 日志增量 |
 | Rust | Pi | JSONL RPC | stdin / stdout | — | 命令 / 响应 / 事件 |
 | Pi | Rust | MCP Streamable HTTP | `http://127.0.0.1:<port>/mcp` | `Authorization: Bearer <方向作用域 token>` | 工具调用 |
@@ -350,13 +356,13 @@ C4 L3。
 | `main` | 装配与关闭 | — | PRD §6.8 |
 | `config` | 环境变量、`Paths{home, db, projects_dir, logs, resource_dir}`、`Settings` 门面 | `EnvConfig`、`Paths` | F-09-05 |
 | `error` | 统一错误：`code` + HTTP 状态 + 中文消息 + `details`；REST / MCP / WS 三种渲染 | `AppError`、`ErrorCode` | PRD §4.5 |
-| `state` | `AppState`：db、bus、queue、lock、pi、confirm、throttle、breaker、cookies、browser 实例 | `AppState` | — |
-| `bus` | 按方向广播的事件总线：`seq` 递增、每方向环形缓冲 2000 条、滞后则要求快照 | `EventBus`、`Envelope` | F-02-04、F-04-01 |
+| `state` | `AppState`：db、bus、queue、lock、pi、confirm、platform_write、throttle、breaker、cookies、browser 实例 | `AppState` | — |
+| `bus` | Agent 事件按方向广播；任务事件使用独立全局序号与缓冲；滞后均要求快照 | `EventBus`、`TaskEventBus`、`Envelope` | F-02-04、F-04-01 |
 | `api::auth` | 运行时令牌中间件（REST / WS / SSE）、`Origin` / `Host` 校验、`McpScope` 提取器 | `AuthLayer`、`McpScope` | PRD §4.5 |
-| `api::rest::*` | 按资源分文件：`health`、`projects`、`jobs`、`tasks`、`profile`、`resumes`、`interviews`、`sessions`、`agent`、`conversations`、`settings`、`audit`；`JobFilter` 与 MCP 共用 | `JobFilter`、DTO | F-01 ~ F-10 的 REST 面 |
-| `api::ws` | `/ws/agent`：订阅、按 `project_id` 过滤、背压、快照补偿 | `WsSession` | F-04-01 / 02 / 03 |
+| `api::rest::*` | 按资源分文件：`health`、`projects`、`jobs`、`tasks`、`profile`、`resumes`、`interviews`、`sessions`、`agent`、`confirmations`、`conversations`、`settings`、`audit`；`JobFilter` 与 MCP 共用 | `JobFilter`、DTO | F-01 ~ F-10 的 REST 面 |
+| `api::ws` | `/ws/agent`：方向 Agent 事件；`/ws/tasks`：全局任务事件；背压与快照补偿 | `WsSession`、`TaskWsSession` | F-02-04、F-04-01 / 02 / 03 |
 | `mcp` | rmcp `ServerHandler` + `#[tool_router]`；`context`（scope 注入）、`confirm`（`ConfirmationStore`）、`envelope`（`ToolOk` / `ToolErr` → `CallToolResult`） | `BossAgentMcp`、`ConfirmationStore`、`Ticket` | PRD §4.2、§4.5 |
-| `mcp::tools::{projects,jobs,collection,profile,resumes,interviews,messaging}` | 30 个工具，按组分文件；读工具 `readOnlyHint`，平台写工具 `destructiveHint` | `ToolRegistry` | PRD §4.2 |
+| `mcp::tools::{projects,jobs,collection,profile,resumes,interviews,messaging}` | 31 个工具，按组分文件；读工具 `readOnlyHint`，平台写工具 `destructiveHint` | `ToolRegistry` | PRD §4.2 |
 | `agent::pi_proc` | 定位 Pi 入口、拼装参数、spawn、stderr 尾部环形、退出监听、关闭序列 | `PiProcess`、`PiArgs` | PRD §4.1、F-04-11 |
 | `agent::rpc_client` | LF 分帧、`id` 关联、类型化命令、超时 | `PiRpcClient`、`PiCommand` | PRD §6.4 |
 | `agent::events` | 原始事件路由：总线 / 面试捕获 / 会话索引 / 进程状态 | `PiEventRouter` | PRD §4.6 |
@@ -368,18 +374,18 @@ C4 L3。
 | `tasks::collection` | 采集任务体：持锁 → 下发 `collect` → 消费 `jobs_batch`（校验 `boss_job_id` → upsert → 粗评分）→ `done` / `stop` | `CollectionJob` | F-02-* |
 | `tasks::login` | 登录任务体：持锁 → `login` → 等 `login_state` → 收 `cookies` → 释放 | `LoginJob` | F-02-01 |
 | `tasks::ocr` | P1：PDF 渲染 → OCR → 文本回传 | `OcrJob` | F-03-02 |
-| `browser_lock` | 全局互斥锁：`acquire` / `try_acquire` / TTL / Owner；RAII `LockGuard` | `BrowserLock`、`LockOwner` | PRD §3.0、F-10-06 / 11 |
+| `browser_lock` | 全局互斥锁：全部 `try_acquire`、忙即 409；登录租约续期；RAII `LockGuard` | `BrowserLock`、`LockOwner` | PRD §3.0、F-10-06 / 11 |
 | `browser::instance` | 登记由本应用启动的 Chrome（端口、pid、归属方向） | `BrowserInstance` | §4.4 |
 | `browser::webdriver` | 原始 W3C WebDriver 客户端：仅本机地址、`execute/async`、Actions、会话重建一次 | `WebDriverClient` | F-10-11 |
 | `browser::scripts` | 注入脚本：`findCardByJobId`、`waitForChatButton`、`waitForDetailPanel`、`countExchangeCards`、`isVerifyPage` | — | F-10-02 / 07 |
 | `browser::greet` | 页面原生打招呼流程（PRD §6.5） | `greet_flow` | F-10-02 |
 | `browser::wechat` | 换微信流程（复用 BossKit `zhipin_browser.rs` 步骤） | `exchange_flow` | F-10-07 |
-| `zhipin::cookies` | 内存 Cookie 罐：接收 sidecar `cookies` 事件；提供 `wt2` / token / 全量 Cookie 头；不落盘 | `CookieJar` | PRD §4.5 |
+| `zhipin::cookies` | `project_id → CookieBucket` 内存分桶；绑定统一 BOSS 账号，提供 `wt2` / token / 全量 Cookie 头；不跨方向取值、不落盘 | `CookieJar`、`CookieBucket` | PRD §4.5、ADR-016 |
 | `zhipin::protocol` | 聊天报文的手写 varint protobuf 编码（移植 BossKit `encode_protocol`） | — | F-10-03 |
 | `zhipin::mqtt` | MQTT 3.1.1 CONNECT / PUBLISH(QoS1) 报文与 CONNACK / PUBACK 等待（移植 BossKit） | `MqttPublisher` | F-10-03 |
 | `zhipin::history` | 会话定位（按 `encryptJobId`）、历史拉取、精确核验、收件箱 | `HistoryClient`、`DeliveryState` | F-10-01 / 05 |
 | `zhipin::mask` | 脱敏：`<phone>` / `<copy>`、≥7 位数字、邮箱、URL / 裸域名、`@` 句柄；发送前本地拒绝规则（移植 BossKit `normalize_message`） | `mask_text`、`validate_outgoing` | F-10-03、PRD §3.9 |
-| `zhipin::throttle` | 账号级最小间隔 + 每日新招呼上限，跨方向合并，持久化计数 | `Throttle` | F-10-06 |
+| `zhipin::throttle` | 账号级最小尝试间隔 + 每日新招呼尝试上限，跨方向合并，持久化预占 | `Throttle` | F-10-06 |
 | `zhipin::breaker` | 持久化熔断：`send` / `page_write` 两路，触发 / 解除 / 查询 | `CircuitBreaker` | F-10-10 |
 | `zhipin::filters` | 筛选项元数据：12h 缓存 + 内置回退表 | `FilterMeta` | F-02-10 |
 | `jobs` | 按 `(project_id, boss_job_id)` upsert、可变字段刷新、`is_new` / `live_status`；筛选 / 排序 / cursor；薪资解析、`similarity_key`、`safe_name` | `JobService`、`JobFilter` | F-02-06、F-06-* |
@@ -390,6 +396,7 @@ C4 L3。
 | `interviews` | 会话生命周期、`plan_json`；捕获状态机；报告结构校验 + Markdown | `InterviewService`、`InterviewCapture` | F-08-* |
 | `evidence` | `EvidenceLookup` trait；`validate_suggestion_items`、`validate_content_blocks`、`build_evidence_snapshot`；MCP 与 REST 共用 | `EvidenceError` | PRD §4.5、AC-07-* |
 | `conversations` | `conversations` / `chat_messages` 持久化、`delivery_state`、`wechat_exchange_state` | `ConversationService` | F-10-08 / 09 |
+| `messaging` | REST / MCP 共用平台写入口；全局 `PlatformWriteExecutor` 串行执行最终检查、保守预占、平台 I/O、核验与审计 | `PlatformWriteExecutor`、`WriteAttempt` | F-10-02 ~ 07、ADR-017 |
 | `storage::db` | 打开 / PRAGMA / 迁移；`Db{Mutex<Connection>}` 单写者 | `Db` | PRD §5.1 |
 | `storage::repos::*` | 每个聚合一个 repo 文件；所有查询强制 `project_id` | — | PRD §5.1 |
 | `audit` | `audit_log` 表 + `logs/agent-audit.log` JSONL；脱敏 | `AuditService` | PRD §4.5、F-09-06 |
@@ -413,9 +420,10 @@ agent::*  ──▶ bus（只路由事件与转发命令，不依赖业务 servi
 1. `api` 与 `mcp` 是仅有的两个入口层；只能调用 services，不得直接写 SQL。
 2. `evidence` 被 `mcp::tools::resumes` 与 `api::rest::{suggestions,tailored}` 共同依赖；禁止在任一侧复制校验逻辑（AC-07-1 ~ 6 的单一实现点）。
 3. `zhipin::*` 与 `browser::*` 不依赖 `storage`；它们只接收 Cookie / 参数并返回结果，由 `tasks` 或 `mcp::tools::messaging` 负责落库与审计。
-4. `browser_lock` 是 `AppState` 中的全局单例；`tasks::*` 用 `acquire`，`browser::*` 用 `try_acquire`。
+4. `browser_lock` 是 `AppState` 中的全局单例；`tasks::*` 与 `browser::*` 全部使用 `try_acquire`，忙即 409，不等待。
 5. `agent::*` 不依赖业务 services；它只做事件路由与命令转发，面试捕获通过 `interviews::capture` 暴露的纯函数。
-6. 所有 repos 方法的第一个上下文参数携带 `project_id`；跨方向引用一律返回 `EvidenceError::CrossProject` / `NotFound`。
+6. REST 与 MCP 的平台写只能调用 `messaging::PlatformWriteExecutor`；禁止分别实现节流、额度预占或发送流程。
+7. 所有 repos 方法的第一个上下文参数携带 `project_id`；跨方向引用一律返回 `EvidenceError::CrossProject` / `NotFound`。
 
 ### 5.3 Electron 主进程
 
@@ -525,11 +533,11 @@ node "<npm 全局目录>/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 
 ### 6.2 工具暴露策略
 
-`.pi/mcp.json` 中 `bossagent` 服务设 `exposure: "direct"`，不配置 `toolExposure`；30 个工具全部直接声明（ADR-002）。
+`.pi/mcp.json` 中 `bossagent` 服务设 `exposure: "direct"`，不配置 `toolExposure`；31 个工具全部直接声明（ADR-002）。
 
 **为什么不用 `deferred`**：Pi 的 `--tools` 是白名单并**替换**默认工具集；一旦列表含 `mcp__` 前缀条目，MCP 工具也按该列表过滤。`--tools "mcp__bossagent__*"` 的结果是只有 `mcp__bossagent__*` 被声明，`read / bash / edit / write / grep / find / ls` 与内置扩展工具 `tool_search` 全部不声明。而 `deferred` 暴露依赖 `tool_search` 在下一轮模型调用前加载工具——`tool_search` 被注销后，`deferred` 工具永远不可达。若未来需要节省上下文，可改为 `--tools "tool_search,mcp__bossagent__*"` + `deferred`，但需承担"弱模型不主动调用 `tool_search`"的体验风险，并作为设置项而非默认。
 
-**代价**：30 个工具声明约 10–15k token，由供应商前缀缓存摊销；Pi 首个 `prompt` 对 `direct` 服务最多等待 10 s 建立 MCP 连接，Rust 在 `Ready` 前已监听 `/mcp`，因此不触发等待。
+**代价**：31 个工具声明约 10–15k token，由供应商前缀缓存摊销；Pi 首个 `prompt` 对 `direct` 服务最多等待 10 s 建立 MCP 连接，Rust 在 `Ready` 前已监听 `/mcp`，因此不触发等待。
 
 **工具命名**：Pi 以 `mcp__<server>__<tool>` 命名；服务名 `bossagent`；本文件与 PRD 中工具名省略前缀。
 
@@ -549,7 +557,7 @@ node "<npm 全局目录>/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
   "mcpServers": {
     "bossagent": {
       "type": "http",
-      "url": "http://127.0.0.1:${BOSSAGENT_PORT}/mcp",
+      "url": "http://127.0.0.1:43127/mcp",
       "headers": { "Authorization": "Bearer ${BOSSAGENT_AGENT_TOKEN}" },
       "exposure": "direct",
       "timeout": 120
@@ -558,11 +566,11 @@ node "<npm 全局目录>/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 }
 ```
 
-Pi 支持 `headers` 值中的 `${ENV_VAR}` 替换，因此 token 不落盘到工作区文件。
+`url` 中的端口由 Rust 渲染为本次监听的字面量端口（示例为 `43127`）；**Pi 不展开 `url` 中的 `${ENV_VAR}`，禁止保留端口占位符**。Pi 仅对 `headers` 值做 `${ENV_VAR}` 替换，因此 token 不落盘到工作区文件。
 
-**方向作用域**（ADR-010）：Rust 在每次启动 Pi 前生成方向作用域 token（`randomBytes(32)`，内存 map `token → McpScope{project_id, issued_at, pi_pid}`），通过 env 注入；跨方向切换时旧 token 立即失效。MCP 层从 `Authorization: Bearer` 解析出 `McpScope`，所有工具的 `project_id` 来自 scope，**不从工具参数读取**。
+**方向作用域**（ADR-010）：Rust 在每次启动 Pi 前生成方向作用域 token（`randomBytes(32)`，内存 map `token → McpScope{project_id, issued_at, pi_pid}`），通过 env 注入；跨方向切换时旧 token 立即失效。对 **Pi 方向 token**，MCP 层从 `Authorization: Bearer` 解析出 `McpScope`，所有工具的 `project_id` 来自 scope，**不从工具参数读取**。
 
-外部客户端（Claude Code / Codex，F-09-04 P1）使用设置页提供的稳定 token：无方向作用域，只能调用读工具且必须显式传 `project_id`；不能调用写工具。
+外部客户端（Claude Code / Codex，F-09-04 P1）使用设置页提供的稳定 token：无方向作用域，只能调用读工具。除 `list_projects` 外，读工具公共 schema 的可选 `project_id` 仅供外部 token 使用且此时必填；Pi 方向 token 传入该参数即拒绝，外部 token 缺失该参数或调用写工具同样拒绝。鉴权层校验外部 token 的 `project_id` 后构造请求级只读 `McpScope`，服务层仍只读取 scope 中的方向，不直接信任工具参数。
 
 ### 6.5 RPC 客户端
 
@@ -612,8 +620,9 @@ Pi stdout ──▶ agent::rpc_client（分帧）──▶ PiEventRouter
 
 1. `mock-interview` skill 要求面试官每条消息以可见标记开头：`【第N题】`、`【追问】`、`【提示】`、`【点评】`；无标记的 assistant 消息记为 `summary`。
 2. 随包扩展在 `message_end` 钩子中解析标记，`pi.appendEntry("bossagent.interview_turn", {kind, question_no})`；Rust 从 `entry_appended` 读取。
-3. `question_no` 由 Rust 按 `question` 递增；用户消息：由 UI 快捷动作发起的提示 / 跳过 / 结束由 REST 标注 `kind`，其余用户消息记为 `answer`；确认同意消息（含凭证）忽略。
-4. AC-08-1 的"题目数"按不同 `question_no` 且 `kind=question` 计数。
+3. Rust 只为 `(project_id, pi_session_id)` 与当前 Pi 进程完全匹配且 `status=active` 的面试处理自定义条目；其他方向、旧 Pi 会话及 completed / aborted 等非 active 面试产生的条目一律忽略。`question_no` 由 Rust 按 `question` 递增；用户消息：由 UI 快捷动作发起的提示 / 跳过 / 结束由 REST 标注 `kind`，其余用户消息记为 `answer`；确认同意消息（含凭证）忽略。
+4. 每个 Pi 会话最多一个 active 面试，由数据库部分唯一索引强制；重复 `create_interview` 返回 `INTERVIEW_ACTIVE`，不得复用或覆盖旧会话。
+5. AC-08-1 的"题目数"按不同 `question_no` 且 `kind=question` 计数。
 
 ### 6.7 会话存储与索引
 
@@ -624,7 +633,7 @@ Pi RPC **没有** `get_session_list` 命令；`switch_session` 需要 `sessionPa
 | 存储 | `--session-dir <工作区>/agent/sessions` 下平铺 `*.jsonl`；首行 header `{"type":"session","version":3,"id","cwd","timestamp"}`；显示名为最新一条 `session_info` 条目 |
 | 索引 | `SessionIndex::scan(dir)` 解析 header 与 `session_info` → upsert `agent_sessions(project_id, pi_session_id, file_path, title, last_active_at)`；该表是**派生索引**，可随时重建 |
 | 恢复 | 启动 Pi 时加 `--session <最近 last_active_at 的文件>`；无会话则省略，启动后 `new_session` |
-| 新建 | `new_session` → `entry_appended` / `session_info_changed` → 重扫 |
+| 新建 | `new_session` 响应成功 → `get_state` 确认新的 `sessionFile` / `sessionId` → 重扫；不等待 `entry_appended` / `session_info_changed` |
 | 同方向切换 | `switch_session {sessionPath}` → 重扫 → `get_messages` 渲染 |
 | 重命名 | `set_session_name {name}` → `session_info_changed` → 更新索引 |
 | 删除 | Rust 删除文件 + 索引行；若删除的是当前会话 → `new_session` |
@@ -635,7 +644,7 @@ Pi RPC **没有** `get_session_list` 命令；`switch_session` 需要 `sessionPa
 | 来源 | 方式 | 时机 |
 |---|---|---|
 | cwd / env / `--session` | 进程参数 | 每次启动 |
-| `AGENTS.md` | Rust 渲染：角色、工具使用规范、确认流程、当前方向名与目标；**不**写入档案摘要（Agent 需调用 `get_profile`） | 创建方向 / 配置变更时；Pi 运行中不改，下一次启动生效 |
+| `AGENTS.md` | Rust 渲染：角色、工具使用规范、确认流程、当前方向名与目标；**不**写入档案摘要（Agent 需调用 `get_profile`）；仅更新模板标记及当前内容哈希均匹配的文件，检测到用户修改则保留并提示可重新生成 | 创建方向 / 配置变更时；Pi 运行中不改，下一次启动生效 |
 | `.pi/mcp.json` | Rust 渲染（§6.4） | 每次启动前 |
 | 方向默认模型 | `--model` | 每次启动 |
 | 固定岗位 | UI 在用户消息末尾追加 `[岗位 #id] 公司 · 职位 · 城市 · 薪资` | 每条消息 |
@@ -679,9 +688,10 @@ sequenceDiagram
   participant E as "env_detect"
   participant P as "Pi"
   participant U as "渲染进程"
-  M->>B: spawn（env：HOME · PORT · RUNTIME_TOKEN · AGENT_TOKEN · RESOURCE_DIR）
+  M->>B: spawn（env：HOME · PORT · RUNTIME_TOKEN · RESOURCE_DIR）
   B->>D: refinery 迁移 · PRAGMA（WAL · foreign_keys · busy_timeout）
-  B->>B: 监听 127.0.0.1:PORT · 挂载 /api · /ws/agent · /mcp
+  B->>D: 孤儿任务 → failed(TASK_ORPHANED) · reserved 释放 · attempted → needs_manual_review
+  B->>B: 监听 127.0.0.1:PORT · 挂载 /api · /ws/agent · /ws/tasks · /mcp
   B->>E: 检测 Node · Pi · Python · Chrome · ChromeDriver
   alt 已有当前方向
     B->>P: node cli.js --mode rpc … --session 最近会话
@@ -700,7 +710,7 @@ sequenceDiagram
   M->>B: taskkill /pid rust /t /f
 ```
 
-### 7.2 对话往返与两阶段确认
+### 7.2 对话往返与服务端批准确认
 
 ```mermaid
 sequenceDiagram
@@ -720,23 +730,25 @@ sequenceDiagram
   P->>L: 模型请求
   L-->>P: toolcall set_candidate_status
   P->>M: tools/call（无 confirmation_id）
-  M->>C: issue（SHA-256 指纹 · TTL 10min）
+  M->>C: issue pending（SHA-256 指纹 · TTL 10min）
   M-->>P: ok:false · requiresConfirmation · confirmationId · preview
   P-->>B: tool_execution_end · message_end（预览文本）· agent_settled
   B-->>UI: WS confirmation.created
   UI->>U: 确认卡片（动作 · 目标 · 参数 · 影响 · 同意 / 拒绝）
   U->>UI: 同意
-  UI->>B: POST /api/agent/prompt（"同意" + confirmationId）
+  UI->>B: POST /api/confirmations/:id/approve（运行时令牌）
+  B->>C: pending → approved
+  UI->>B: POST /api/agent/prompt（"用户已批准" + confirmationId）
   B->>P: prompt
   P->>M: tools/call（完全相同参数 + confirmation_id）
-  M->>C: consume（指纹校验 · 一次性）
+  M->>C: 必须为 approved · 指纹校验 · consume 一次性
   M->>M: 执行写入 · audit_log
   M-->>P: ok:true · data
   P-->>B: tool_execution_end · message_end · agent_settled
   B-->>UI: WS（结果卡片 · 岗位状态更新）
 ```
 
-拒绝路径：用户点"拒绝"→ UI 发送"拒绝"消息 → Agent 不得重放；票据 10 分钟后过期，重放返回 410。
+**用户批准是服务端状态，不是一条模型可伪造的自然语言。**Agent 在 `pending` 状态即使拿到 `confirmationId` 并立即重放，也会得到 `CONFIRMATION_NOT_APPROVED`，不得写入。用户点"拒绝"→ UI 调 `POST /api/confirmations/:id/reject` → 票据立即 `rejected`；此后重放返回 410，UI 可另发提示消息告知 Agent 已拒绝。过期、已消费与跨方向重放同样不得执行。
 
 ### 7.3 方向切换
 
@@ -762,7 +774,7 @@ sequenceDiagram
   PB-->>B: get_state → Ready
   B->>B: SessionIndex 扫描 B 的 agent/sessions
   B-->>UI: WS pi.state{project_id:B, session}
-  UI->>UI: 切换到 B 的会话 · 顶部"任务属于：A"（若有后台任务）
+  UI->>UI: 切换到 B 的会话 · /ws/tasks 持续显示"任务属于：A"（若有后台任务）
 ```
 
 ### 7.4 Pi 崩溃与恢复
@@ -797,7 +809,7 @@ sequenceDiagram
   participant CH as "Chrome"
   UI->>B: POST /api/tasks/login（或 MCP request_login 确认后）
   B->>Q: enqueue(login)
-  Q->>L: acquire(Login, ttl=10min)
+  Q->>L: try_acquire(Login, lease=10min · 随任务续租)
   alt 锁被持有
     Q-->>B: 409 BROWSER_BUSY
   end
@@ -808,10 +820,15 @@ sequenceDiagram
   Note over CH: 用户扫码 / 安全校验
   S->>S: 轮询登录态（wapi geekGetJob code==0，8 次 × 3s）
   S-->>B: login_state{state:"ok"} · cookies{items:[…]}
-  B->>B: CookieJar 更新（内存）· 登录状态=可用 · 建议刷新时间
+  B->>B: 暂存当前方向 Cookie · wapi getUserInfo 读取稳定账号 ID
+  alt 首次登录或账号与 boss.account_id 一致
+    B->>B: 绑定 / 复核统一账号 · CookieJar[project_id] 更新 · 登录状态=可用
+  else 账号不匹配
+    B->>B: BOSS_ACCOUNT_MISMATCH · 丢弃该桶 · 拒绝换绑 / 平台写
+  end
   S-->>B: done
   Q->>L: 释放
-  B-->>UI: WS task.update · login_state{state:"ok"}（自动关闭对话框）
+  B-->>UI: /ws/tasks task.update · 成功时 login_state{state:"ok"} 自动关闭；失败时显示原因
 ```
 
 ### 7.6 采集任务
@@ -830,7 +847,7 @@ sequenceDiagram
   alt 槽位占用
     Q-->>B: 409 TASK_RUNNING
   end
-  Q->>L: acquire(Collection)
+  Q->>L: try_acquire(Collection)
   Q->>S: {"type":"collect","keywords","cities","filters","limits","chrome_profile","port":9333}
   loop 每关键词 × 城市（随机顺序 · 随机延迟）
     S-->>B: progress{keyword_index, city_index, collected, added}
@@ -839,7 +856,7 @@ sequenceDiagram
     B->>J: upsert_batch（校验 boss_job_id · similarity_key · 薪资解析）
     J->>SC: score(job, ProfileSummary)
     J->>D: ON CONFLICT(project_id, boss_job_id) 刷新可变字段 · 保留 first_seen · 新岗位 is_new=1
-    B-->>UI: WS task.update · task.log
+    B-->>UI: /ws/tasks task.update · task.log
   end
   alt 用户停止
     B->>S: {"type":"stop"}
@@ -850,7 +867,7 @@ sequenceDiagram
     S-->>B: error{code:"COOKIE_EXPIRED" | "VERIFY_PAGE" | …}
   end
   Q->>L: 释放
-  B-->>UI: WS task.update{status: done | stopped | failed}
+  B-->>UI: /ws/tasks task.update{status: done | stopped | failed}
 ```
 
 粗评分在入库时执行一次；档案确认 / 拒绝后对该方向全部岗位重评一次（ADR-013）。
@@ -865,11 +882,11 @@ sequenceDiagram
   X->>L: try_acquire(PageWrite)
   alt 采集 / 登录持锁
     L-->>X: Err(BUSY)
-    X-->>X: 返回 409 BROWSER_BUSY · 不点击 · 不排队 · 预览凭证作废
+    X-->>X: 返回 409 BROWSER_BUSY · 不点击 · 不排队 · 不创建预览票据
   else 空闲
     L-->>X: Guard
   end
-  Y->>L: acquire(Collection)
+  Y->>L: try_acquire(Collection)
   alt 页面写持锁
     L-->>Y: Err(BUSY)
     Y-->>Y: 409 · 提示"页面动作执行中，请稍后"
@@ -913,21 +930,24 @@ sequenceDiagram
   participant U as "用户（UI）"
   P->>M: get_job · get_profile（仅 confirmed）
   P->>M: save_resume_suggestions(items[] draft)（确认）
-  M->>E: validate_suggestion_items
-  M->>M: resume_suggestions status=draft · jd_requirements_json
+  M->>E: validate_suggestion_items · 服务端生成稳定 suggestion_item_id
+  M->>M: resume_suggestions status=draft · revision · jd_requirements_json
   U->>B: GET /api/jobs/:id/suggestions
-  U->>B: PUT /api/suggestions/:id/decisions {approved, rejected, edited}
+  U->>B: PUT /api/suggestions/:id/decisions {revision, decisions:[{item_id, decision, edited_text?}]}
   B->>E: validate_suggestion_items（编辑事实型建议须重绑定并重评）
   B->>B: status=reviewed
   alt 某条 risk=needs_confirmation
     U->>B: "我确认这段经历属实" → POST /api/profile/items（source=conversation · source_ref=会话消息）
     U->>B: POST /api/profile/items/confirm
-    U->>B: POST /api/suggestions/:id/items/:idx/rebind {profile_item_ids}
+    U->>B: POST /api/suggestions/:id/items/:item_id/rebind {revision, profile_item_ids}
     B->>E: 重评 → safe
   end
-  P->>M: save_tailored_resume(content_blocks[])（确认）
+  P->>M: get_resume_suggestions(suggestion_id)
+  M-->>P: 最新 revision + items + decisions + risk + reviewed（服务端审阅结果）
+  P->>M: save_tailored_resume(suggestion_id, suggestion_revision, content_blocks[] · suggestion_item_id?)（确认）
+  M->>M: 建议来源块必须同版本 · approved + safe · 批准文本哈希一致
   M->>E: validate_content_blocks（事实型块 · confirmed · 同方向 · 哈希）
-  M->>E: build_evidence_snapshot
+  M->>E: build_evidence_snapshot（证据 + 建议来源 + 文本哈希）
   M->>M: 渲染 Markdown → tailored/<id>-<safe>-resume.md · tailored_resumes(revision=1, snapshot)
   U->>B: PUT /api/tailored/:id {content_blocks, expected_revision}
   B->>E: 同一校验 · revision 不匹配 → 409 REV_CONFLICT
@@ -948,8 +968,10 @@ sequenceDiagram
   B->>P: prompt
   P->>M: get_job · get_profile
   P->>M: create_interview(job_id, mode, difficulty, question_target, plan_json)（确认）
+  M->>B: get_state 捕获当前 pi_session_id · 检查该会话无 active 面试
+  M->>M: 成功即 status=active · started_at · pi_session_id（不等首题）
   M-->>P: session_id
-  B->>B: interview_sessions status=active · 面试模式横幅
+  B->>B: 面试模式横幅（0/N · 等待首题）
   P-->>B: message_end(assistant "【第1题】…")
   B->>X: message_end 钩子解析标记
   X-->>B: entry_appended customType=bossagent.interview_turn{kind:question, question_no:1}
@@ -973,71 +995,76 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   participant U as "用户"
-  participant M as "MCP send_greeting"
-  participant T as "Throttle · Breaker"
+  participant M as "MCP / REST 入口"
+  participant X as "PlatformWriteExecutor"
+  participant C as "CookieBucket · 统一账号"
   participant L as "BrowserLock"
   participant W as "WebDriver"
+  participant D as "attempts · throttle · audit"
   participant H as "history"
-  Note over M: 预览阶段
-  M->>T: 校验熔断 · 每日上限 · 间隔 → 不满足则预览即拒绝
-  M->>L: try_acquire(PageWrite) → 记录结果 → 立即释放
-  M-->>U: 预览{目标 公司 · 职位 · boss_job_id 对齐状态 · 影响} · confirmationId
-  U->>M: 同意（相同参数 + confirmation_id）
-  Note over M: 执行阶段
-  M->>T: 再校验 → 失败则作废凭证
-  M->>L: try_acquire(PageWrite) → 失败则作废凭证 · 409
-  M->>W: 新建会话（debuggerAddress 附加 或 .chrome_profile 新启）
-  W->>W: 打开 /web/geek/jobs · 检查未落在 /web/user · /passport/zp/verify
-  W->>W: findCardByJobId(boss_job_id) → Actions 点击卡片
-  W->>W: waitForChatButton(boss_job_id, 8–15s) · 面板 jobId 对齐校验
-  alt 文案"继续沟通 / 已沟通"
-    W-->>M: already_greeted（不点击）
-  else 验证页 / 身份不匹配
-    W-->>M: error VERIFY_PAGE → 熔断 page_write + send
-  else "立即沟通"
-    W->>W: Actions 点击 → 弹窗按平台默认文本发送
+  Note over M,X: 预览阶段：不持执行器锁或浏览器锁等待用户
+  M->>X: preview(send_greeting, job_id)
+  X->>X: 岗位存在且 live_status!=closed · breaker · 间隔 · 每日上限
+  X->>C: 当前方向 Cookie 就绪 · wapi getUserInfo 核对统一账号
+  X->>L: try_acquire(PageWrite) → 立即释放；忙则 409
+  M-->>U: 预览{目标 · boss_job_id · 通道 · 影响} · confirmationId
+  U->>M: UI REST approve 后：MCP replay / REST execute
+  Note over X,D: 执行阶段：全局执行器串行；最终检查后再占锁
+  X->>X: approved 票据 · 指纹 · closed / 账号 / Cookie / 熔断 / 额度再校验
+  X->>L: try_acquire(PageWrite) → 失败则票据作废 · 409 · 无平台 I/O
+  X->>D: 创建 reserved（本地失败可释放）
+  X->>W: 附加 / 新启会话 · 页面状态 · findCardByJobId · 面板对齐
+  alt 继续沟通 / 已沟通
+    W-->>X: already_greeted（未越过尝试点）
+    X->>D: released · 不占间隔或每日额度 · 审计
+  else 立即沟通且本地准备全部完成
+    X->>D: 事务预占间隔 + 当日招呼额度 · 持久化 attempted
+    Note over X,W: 尝试点 = 真实点击“立即沟通”前；此后不可撤销预占
+    W->>W: Actions 点击 · 平台默认文本
+    X->>H: 拉取历史核验会话已创建
+    X->>D: message_verified / unverified / rejected · conversations · 审计
   end
-  M->>H: 拉取历史核验会话已创建
-  M->>M: conversations 行 · greeting_sent_at · throttle 计数 · 审计
-  M->>L: 释放
-  M-->>U: 结果卡片（message_verified · already_greeted · unverified）
-  alt 浏览器通道不可用（无 ChromeDriver / 版本不匹配）
-    M->>M: 回退 MQTT greet（BossKit 报文）· 同样核验
-  end
+  X->>L: 释放
+  M-->>U: 结果卡片（already_greeted / message_verified / unverified / rejected）
 ```
+
+页面通道不可用时，只能在**尚未越过尝试点**时结束本次执行并由用户重新预览选择 MQTT greet；通道写入票据指纹。点击后发生超时、失联、结果未知或进程崩溃，均不得改走 MQTT、重新点击或自动重试。本地 `COOKIE_NOT_READY` / `COOKIE_EXPIRED` 只引导刷新登录态，不记作平台 `rejected`，也不因此触发发送熔断。
 
 ### 7.12 发送单条消息
 
 ```mermaid
 sequenceDiagram
-  participant P as "Pi"
-  participant M as "MCP send_message"
+  participant P as "Pi / UI"
+  participant M as "MCP / REST 入口"
+  participant X as "PlatformWriteExecutor"
   participant V as "validate_outgoing"
-  participant T as "Throttle · Breaker"
   participant H as "history"
+  participant D as "attempts · throttle · audit"
   participant Q as "MqttPublisher"
   P->>M: send_message(job_id, text)
   M->>V: 1–200 字 · 单行 · 无 URL / 链接 / 电话 → 失败 VALIDATION
-  M->>M: 无会话 → CONVERSATION_NOT_FOUND（提示先打招呼）
-  M->>T: 熔断 · 间隔 · 上限
-  M-->>P: 预览{全文 · 目标 · confirmationId}（指纹含全文）
+  M->>X: 预览：会话存在 · live_status!=closed · 账号 / Cookie · 熔断 · 间隔
+  M-->>P: 预览{全文 · 目标 · 通道 · confirmationId}（指纹含全文）
   Note over P: 用户编辑文本 → 新预览 · 旧凭证立即失效
-  P->>M: 重放（相同参数 + confirmation_id）
-  M->>T: 再校验 → 失败则作废凭证
-  M->>H: 读历史：精确文本已存在 → already_sent
-  M->>Q: CONNECT → CONNACK → PUBLISH(QoS1) → PUBACK
-  M->>H: 轮询 ≤3 次 × 500ms 精确核验（发送方 + 目标 + 文本）
+  P->>M: UI REST approve 后：MCP replay / REST execute
+  M->>X: 全局串行执行 · approved 票据 · 最终检查
+  X->>D: 创建 reserved（本地失败可释放）
+  X->>H: 读历史：精确文本已存在 → already_sent · released（不占间隔）
+  X->>D: 若历史无精确文本：预占最小间隔 · 持久化 attempted + text_hash
+  Note over X,Q: 尝试点 = PUBLISH 前；此后崩溃或未知也保留间隔
+  X->>Q: CONNECT → CONNACK → PUBLISH(QoS1) → PUBACK
+  X->>H: 轮询 ≤3 次 × 500ms 精确核验（发送方 + 目标 + 文本）
   alt 命中
-    H-->>M: message_verified
+    H-->>X: message_verified
   else 未命中
-    H-->>M: unverified（不重发 · 黄色提示）
+    H-->>X: unverified（不释放额度 · 不重发 · 黄色提示）
   else API code 7 / 37 · HTTP 401 / 403 / 429
-    H-->>M: rejected → 熔断 send
+    H-->>X: rejected（不释放额度）→ 熔断 send
   end
-  M->>M: chat_messages(delivery_state · confirmation_id · text_sha256) · throttle.last_send_ts · 审计
+  X->>D: chat_messages(delivery_state · confirmation_id · text_sha256) · verified / rejected→completed；unverified→needs_manual_review · 审计
 ```
 
-PUBACK 不是送达证明（PRD F-10-05）。
+PUBACK 不是送达证明（PRD F-10-05）。`CONNECT` / `CONNACK` 失败若发生在 PUBLISH 前，可标记 `released` 并释放间隔；一旦开始 PUBLISH，后续任何失败都只能落 `unverified` 或 `rejected`，不得重建会话重发或切换页面通道。
 
 ### 7.13 熔断与解除
 
@@ -1051,14 +1078,14 @@ sequenceDiagram
   participant U as "用户"
   Z-->>B: 验证页 / 限流 / code 7 / 身份不匹配 / rejected / unverified
   B->>BR: trip(scope, reason)
-  BR->>S: 持久化 breaker.<scope>=true · reason · tripped_at
-  B-->>UI: WS breaker.tripped{scope, reason}
-  UI->>U: 顶部横幅 · 发送类工具显示禁用
+  BR->>S: 持久化 breaker.<scope>.open=true · .reason · .tripped_at
+  B-->>UI: WS breaker.tripped{scope, reason, tripped_at}
+  UI->>U: 顶部横幅 · 对应 scope 的平台写预览禁用
   Note over B: 重启应用 → 读 settings → 仍为 open
-  U->>UI: 设置 → 沟通克制 → 查看触发原因 → 解除
+  U->>UI: 设置 → 沟通克制 → 查看该 scope 触发原因 → 解除
   UI->>B: POST /api/settings/breaker/reset {scope}
-  B->>BR: reset
-  BR->>S: breaker.<scope>=false
+  B->>BR: reset(scope)
+  BR->>S: breaker.<scope>.open=false（保留原 reason / tripped_at 供审计）
   B->>B: 审计（解除 · 原 reason）
   B-->>UI: WS breaker.reset
 ```
@@ -1067,30 +1094,36 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-  participant M as "MCP exchange_wechat"
-  participant T as "Breaker"
+  participant M as "MCP / REST 入口"
+  participant X as "PlatformWriteExecutor"
   participant L as "BrowserLock"
   participant W as "WebDriver"
-  M->>T: breaker.page_write → open 则拒绝
-  M->>L: try_acquire → 预览（不持锁）→ 用户同意 → 再校验 → try_acquire
-  M->>W: 会话（debuggerAddress 附加 或 .chrome_profile 新启 + Cookie 注入）
-  W->>W: 打开 /web/geek/chat · readyState complete
-  W->>W: 定位会话（按 boss_job_id 对齐 · 标题 / 公司兜底）· scrollIntoView · 点击
+  participant D as "attempts · throttle · audit"
+  M->>X: 预览：会话 · live_status!=closed · 账号 / Cookie · page_write 熔断
+  X->>L: try_acquire → 立即释放（忙则 409 · 不创建可执行票据）
+  M-->>M: UI REST approve 后：MCP replay / REST execute
+  M->>X: 全局串行执行 · approved 票据 · 最终检查 · try_acquire
+  X->>D: 创建 reserved（本地失败可释放）
+  X->>W: 附加 / 新启会话 · 打开聊天页 · 按 boss_job_id 对齐会话
   W->>W: countExchangeCards → before
   alt before>0 且按钮不存在
-    W-->>M: already_exchanged
-  else 按钮 disabled
-    W-->>M: error ACTION_DISABLED（不重试）
-  else 点击"换微信"
-    W->>W: 等待 .exchange-tooltip → 点击"确定"
+    W-->>X: already_exchanged
+    X->>D: released · 无适用额度 · 审计
+  else 按钮 disabled / 本地准备失败
+    W-->>X: error ACTION_DISABLED / PLATFORM_UNAVAILABLE（不重试）
+    X->>D: released
+  else 点击条件满足
+    X->>D: 持久化 attempted（换微信无消息间隔 / 招呼额度预占）
+    Note over X,W: 尝试点 = 真实点击“换微信”前；越过后保留 attempt 审计且不重试
+    W->>W: 点击"换微信" → 等待 .exchange-tooltip → 点击"确定"
     W->>W: 等待 count > before（≤15s）
-    W-->>M: exchange_verified
-  else 落在验证页
-    W-->>M: error VERIFY_PAGE → 熔断 page_write
+    W-->>X: exchange_verified / unverified / rejected
+    X->>D: verified / rejected→completed；unverified→needs_manual_review · conversations 状态 · 审计
   end
-  M->>M: conversations.wechat_exchange_state · 审计（不含微信号）
-  M->>L: 释放
+  X->>L: 释放
 ```
+
+第一次真实点击后，无论确定弹窗、卡片计数或 WebDriver 会话随后是否异常，都不得再次点击、重建会话重试或改换通道。验证页 / 平台拒绝触发 `page_write` 熔断；本地 Cookie 未就绪只在尝试点前返回登录引导。
 
 ---
 
@@ -1100,11 +1133,12 @@ sequenceDiagram
 
 | 资源 | 模型 |
 |---|---|
-| HTTP / WS 连接 | 每连接一个 tokio 任务；WS 按 `project_id` 过滤后再发送，慢消费者触发 `Lagged` → 要求快照 |
+| HTTP / WS 连接 | 每连接一个 tokio 任务；`/ws/agent` 按 `project_id` 过滤，`/ws/tasks` 不按方向过滤；慢消费者触发 `Lagged` → 要求快照 |
 | SQLite | `Db{Mutex<Connection>}` 单连接；所有调用经 `spawn_blocking`；WAL 允许并发读但本项目仍串行化，换取简单的隔离保证 |
 | Pi 进程 | 一个 stdout reader 任务（分帧）+ 一个 `mpsc<String>` writer 任务（写 stdin）+ 一个 exit watcher |
 | Python sidecar | 同上三任务 |
-| EventBus | 每 `project_id` 一个 `tokio::sync::broadcast`，容量 2048；消费者滞后返回 `Lagged(n)` |
+| EventBus | 方向 Agent 事件与全局任务事件各一个 `tokio::sync::broadcast`，容量 2048、序号各自独立；消费者滞后返回 `Lagged(n)` |
+| 平台写 | `PlatformWriteExecutor` 全局单例串行执行；仅在 execute 阶段持锁，preview 与用户等待期间不占锁 |
 | 子进程结束 | Windows `taskkill /pid <pid> /t /f`（Chrome 实例可能派生子进程） |
 
 禁止：在任何 `await` 之间持有 `std::sync::Mutex` 跨越 DB 调用；在 Pi reader 任务中做阻塞 IO。
@@ -1129,22 +1163,24 @@ stateDiagram-v2
 |---|---|
 | 单槽 | `TaskQueue` 持有 `Option<RunningTask>`；`start_collection` / `login` / `ocr` 在入队前检查槽位 → `409 TASK_RUNNING`（PRD F-02-03、AC-02-5） |
 | 持久化 | `tasks` 表一行；`status` 实时更新；`stats_json` 在 `done` 时写入 |
-| 日志 | 环形缓冲 2000 行 + `logs/tasks/<task_id>.log`；`GET /api/tasks/:id/logs?since=n` 增量；SSE 可选 |
-| 停止 | `POST /api/tasks/:id/stop` → `stopping` → sidecar `{"type":"stop"}` → `done{stopped:true}`；已入库岗位不丢失（AC-02-3） |
+| 启动对账 | 上次进程遗留的 `queued / running / stopping` 一律改为 `failed(TASK_ORPHANED)` 并写完成时间与审计；不自动续跑、不复用旧 sidecar 句柄 |
+| 日志 | 环形缓冲 2000 行 + 方向工作区 `logs/tasks/<task_id>.log`；`GET /api/tasks/:id/logs?since=n` 增量；SSE 可选 |
+| 停止 | `POST /api/tasks/:id/stop` 或 `POST /api/tasks/current/stop` → `stopping` → sidecar `{"type":"stop"}` → `done{stopped:true}`；已入库岗位不丢失（AC-02-3） |
 | 归属 | 任务携带 `project_id`；切换方向后任务继续在后台，UI 显示"任务属于：A"（PRD §3.1） |
-| 锁 | 任务体内部获取浏览器锁（§8.3），队列本身不持锁 |
+| 事件 | `/ws/tasks` 广播 `{seq, task_id, project_id, status, payload}`；使用全局任务 seq，切方向不影响投递 |
+| 锁 | 任务体内部以 `try_acquire` 获取浏览器锁（§8.3），队列本身不持锁 |
 
 ### 8.3 全局浏览器互斥锁
 
 ```mermaid
 stateDiagram-v2
   [*] --> Free
-  Free --> Held: "acquire / try_acquire(owner)"
-  Held --> Free: "LockGuard drop"
-  Held --> Free: "TTL 到期（仅 login · 10 min）"
+  Free --> Held: "try_acquire(owner) 成功"
+  Held --> Free: "LockGuard drop / 任务终结"
+  Held --> Held: "login 存活期间续租"
 ```
 
-`BrowserLock = Mutex<LockState{owner: Option<Owner{kind, task_id, project_id, acquired_at, ttl}>>}>`；`acquire().await` 等待（仅采集 / 登录任务使用），`try_acquire()` 立即返回（页面写与预览检查使用）；RAII `LockGuard` 在 drop 时释放并广播 `browser_lock.released`。
+`BrowserLock = Mutex<LockState{owner: Option<Owner{kind, task_id, project_id, acquired_at, lease_expires_at?}>>}>`；登录、采集、页面写与页面写预览**全部使用非阻塞 `try_acquire()`**，忙即 409，不存在 `acquire().await` 排队路径。RAII `LockGuard` 在 drop 时释放并广播 `browser_lock.released`。登录锁的初始租约为 10 min，任务存活时续租；登录完成、取消、超时与进程崩溃均由任务守卫释放或对账，不允许任务仍运行而锁已独立过期。
 
 **"谁阻塞谁"表**（ADR-007；PRD §3.0、§6.5）：
 
@@ -1169,21 +1205,29 @@ stateDiagram-v2
 
 | 组件 | 规则 | 持久化 |
 |---|---|---|
-| `Throttle` | 账号级最小发送间隔（默认 60 s，`send_greeting` 与 `send_message` 共用）；全局每日新招呼上限（默认 10）；跨所有方向合并计数；换微信不计条数 | `settings`：`throttle.last_send_ts`、`throttle.greeting_count.<yyyy-mm-dd>` |
-| `CircuitBreaker` | 两路：`send`（MQTT 发送与招呼）与 `page_write`（浏览器页面动作）；触发条件见 PRD F-10-10；`open` 时发送类工具在预览阶段即拒绝 | `settings`：`breaker.send`、`breaker.page_write`、`breaker.reason`、`breaker.tripped_at`；重启不自动解除 |
+| `Throttle` | 招呼 / 消息共用账号级最小尝试间隔（默认 60 s）；全局每日新招呼尝试上限（默认 10）；跨所有方向合并计数；换微信不占这两项额度但仍走全局执行器与浏览器锁 | `settings`：`throttle.last_send_ts`（语义为最近已尝试时间）、`throttle.greeting_count.<yyyy-mm-dd>`；同时写 `platform_write_attempts` |
+| `CircuitBreaker` | 两路：`send`（MQTT 发送与招呼）与 `page_write`（浏览器页面动作）；触发条件见 PRD F-10-10；`open` 时对应平台写在预览阶段即拒绝 | `settings`：`breaker.send.*`、`breaker.page_write.*`（各有 `open / reason / tripped_at`）；重启不自动解除 |
 
-预览与执行**双校验**：间隔 / 上限 / 熔断在预览阶段与执行阶段各检查一次；执行阶段失败 → 作废凭证。
+预览与执行**双校验**：岗位 `live_status`、统一账号、Cookie、间隔 / 上限 / 熔断在预览阶段与执行阶段各检查一次；执行阶段失败 → 作废凭证且不产生平台写。`PlatformWriteExecutor` 在执行时持久化 `reserved`；真实点击或 PUBLISH 前，以同一事务把行改为 `attempted` 并写入间隔和相应每日额度。
+
+**保守预占与崩溃对账（ADR-017）**：
+1. `reserved` 只表示本地执行准备；真实尝试点前的校验失败、锁失败、页面未对齐、连接未建立或 `already_*` 可改为 `released`，并释放尚未生效的预占。
+2. 尝试点分别为：招呼真实点击“立即沟通”前、消息 PUBLISH 前、换微信真实点击“换微信”前。越过后无论结果为 verified / unverified / rejected / unknown，都不得释放该动作适用的预占；招呼 / 消息保留最小间隔，招呼同时保留当日额度。换微信无这两项额度，但其 attempted 记录同样不可撤销。
+3. 启动时把遗留 `reserved` 对账为 `released`；遗留 `attempted` 标为 `needs_manual_review`，保留全部额度并禁止自动重试。UI 引导用户先到平台人工核对，再由显式操作补录核验结果。
+4. preview、用户审阅与等待 approve 期间不得持执行器锁或浏览器锁；平台通道已绑定票据指纹，越过尝试点后不得换通道。
 
 ### 8.5 确认票据
 
 | 项 | 规则 |
 |---|---|
-| 存储 | `ConfirmationStore{HashMap<Id, Ticket>}` 内存态（ADR-008）；重启丢失 → 410 → UI"已过期，请重新发起"（与 PRD §3.4 既有 UX 一致） |
-| `Ticket` | `{id, action, project_id, fingerprint, expires_at, job_id?, text_sha256?}` |
-| 指纹 | `SHA-256(canonical_json({action, project_id, params}))`，键排序、无空白；`send_message` 的全文绑定自动成立（PRD §4.5） |
-| TTL | 10 分钟；一次性；过期 / 已用 / 未知 → 410；缺少 → 428；不匹配 → 409 |
-| 作用域 | 票据绑定 `project_id` 与 MCP scope；跨方向重放 → 409；凭证不可跨岗位复用 |
-| 审计 | issue / consume / reject 均写 `audit_log` |
+| 存储 | `ConfirmationStore{HashMap<Id, Ticket>}` 内存态（ADR-008）；重启丢失 → 410 → UI"已过期，请重新发起"（与 PRD §3.4 既有 UX 一致）；平台写的 attempted 记录另持久化 |
+| `Ticket` | `{id, action, project_id, status, fingerprint, expires_at, job_id?, text_sha256?}`；`status = pending / approved / rejected / consumed`，过期由 `expires_at` 派生 |
+| 指纹 | `SHA-256(canonical_json({action, project_id, params}))`，键排序、无空白；消息全文、岗位、通道均绑定（PRD §4.5） |
+| 状态机 | `pending → approved → consumed`；`pending → rejected`；仅 UI 经运行时令牌调用 `/api/confirmations/:id/approve` 或 `/reject` 改状态，Agent 无 approve 能力 |
+| 执行 | MCP replay 与 UI REST execute 都只接受已由 UI approve 的 `approved` 票据，随后一次性 consume；`pending` replay / execute → 409 `CONFIRMATION_NOT_APPROVED`。reject 立即阻断后续执行 |
+| TTL / 错误 | 10 分钟；过期 / rejected / consumed / 未知 → 410；缺少 → 428；参数不匹配 / 跨方向 → 409 |
+| 作用域 | 票据绑定 `project_id` 与发起入口；MCP scope 不得跨方向重放；凭证不可跨岗位复用 |
+| 审计 | issue / approve / reject / consume / expired 均写 `audit_log` |
 
 ### 8.6 Pi 进程归属
 
@@ -1204,7 +1248,7 @@ stateDiagram-v2
 | 分页 | `cursor`（不透明字符串）+ `limit`；响应 `{items, next_cursor}` |
 | 鉴权 | `X-BossAgent-Token`（Electron 主进程注入）；`Origin` 必须为渲染进程来源；`Host` 必须为 `127.0.0.1:<port>`（防 DNS rebinding） |
 | 错误体 | `{"ok":false,"code":"TASK_RUNNING","message":"已有任务正在运行","details":{}}`；错误码总表见附录 C |
-| 写操作 | REST 写由用户在 UI 的显式动作触发（保存审阅决定、确认档案项、编辑定制简历），不需要确认卡片；平台写（招呼 / 消息 / 换微信）无论从 UI 按钮还是 Agent 发起，都走预览 → 确认卡片 → 执行（ADR-015） |
+| 写操作 | REST 写由用户在 UI 的显式动作触发（保存审阅决定、确认档案项、编辑定制简历），不需要确认卡片；平台写（招呼 / 消息 / 换微信）无论从 UI 按钮还是 Agent 发起，都走 preview → UI REST approve → MCP replay / REST execute（ADR-015） |
 
 ### 9.2 REST API 目录
 
@@ -1219,8 +1263,8 @@ stateDiagram-v2
 | 方向 | `DELETE /api/projects/:id` | 删除（规范化路径校验；AC-01-2） | 是 | VALIDATION |
 | 登录 | `GET /api/login-state` | Cookie 时间 · 可用 / 建议刷新 / 已失效 | 否 | — |
 | 任务 | `POST /api/tasks/login` · `POST /api/tasks/collection` · `POST /api/tasks/collection/process-partial`（P1） | 启动串行任务 | 是 | TASK_RUNNING · BROWSER_BUSY |
-| 任务 | `GET /api/tasks/current` · `GET /api/tasks?limit` · `GET /api/tasks/:id/logs?since` · `GET /api/tasks/:id/logs/stream`（SSE） | 状态 / 历史 / 日志增量 / 日志流（F-02-04） | 否 | NOT_FOUND |
-| 任务 | `POST /api/tasks/:id/stop` | 优雅停止 | 是 | NOT_FOUND |
+| 任务 | `GET /api/tasks/current` · `GET /api/tasks?limit` · `GET /api/tasks/events?since=<全局seq>` · `GET /api/tasks/:id/logs?since` · `GET /api/tasks/:id/logs/stream`（SSE） | 当前状态 / 历史 / 全局事件补偿 / 日志增量 / 日志流（F-02-04） | 否 | NOT_FOUND |
+| 任务 | `POST /api/tasks/:id/stop` · `POST /api/tasks/current/stop` | 优雅停止指定 / 当前任务（含应用退出） | 是 | NOT_FOUND |
 | 岗位 | `GET /api/jobs` | 筛选 / 排序 / cursor（与 `search_jobs` 共用 `JobFilter`；AC-06-2） | 否 | VALIDATION |
 | 岗位 | `GET /api/jobs/:id` · `GET /api/jobs/:id/related` | 详情 / 关联简历 · 面试 · 沟通（F-06-02） | 否 | NOT_FOUND |
 | 岗位 | `GET /api/jobs/filters/meta` | 筛选项元数据（12h 缓存；F-02-10） | 否 | — |
@@ -1235,7 +1279,7 @@ stateDiagram-v2
 | 档案 | `POST /api/profile/items/merge` · `POST /api/profile/items/:id/split` | 合并 / 拆分 | 是 | VALIDATION |
 | 建议 | `GET /api/jobs/:id/suggestions` · `GET /api/suggestions/:id` | 建议清单 | 否 | NOT_FOUND |
 | 建议 | `PUT /api/suggestions/:id/decisions` | 保存审阅决定（`decisions_json`；UI REST；F-07-03） | 是 | NOT_FOUND · EVIDENCE_* |
-| 建议 | `POST /api/suggestions/:id/items/:idx/rebind` | 编辑事实型建议后重绑定证据并重评风险 | 是 | EVIDENCE_* |
+| 建议 | `POST /api/suggestions/:id/items/:item_id/rebind` | 按稳定建议项 ID 重绑定证据并重评风险 | 是 | EVIDENCE_* |
 | 定制简历 | `GET /api/tailored` · `GET /api/tailored/:id` | 列表 / 详情（含证据快照） | 否 | NOT_FOUND |
 | 定制简历 | `PUT /api/tailored/:id` | 编辑保存（`content_blocks` + `expected_revision`；同一校验；F-07-05） | 是 | REV_CONFLICT · EVIDENCE_* |
 | 定制简历 | `POST /api/tailored/:id/export`（P1） | 导出 PDF / DOCX | 否 | — |
@@ -1243,6 +1287,7 @@ stateDiagram-v2
 | 面试 | `POST /api/interviews/:id/action` | 提示 / 跳过 / 结束 → 组装 prompt（F-04-10） | 是 | NOT_FOUND |
 | 面试 | `POST /api/interviews/:id/abort` | 用户放弃 → `aborted` | 是 | — |
 | 面试 | `POST /api/interviews/:id/to-suggestions` | 报告建议转入简历建议草案 | 是 | — |
+| 确认 | `POST /api/confirmations/:id/approve` · `POST /api/confirmations/:id/reject` | UI 批准 / 拒绝 MCP 与 REST 平台写确认票据；运行时令牌鉴权；Agent 不可调用 | 是 | CONFIRMATION_* |
 | Agent | `GET /api/agent/state` | 快照：Pi 状态 · 模型 · 当前会话 · is_streaming · 最近事件 seq | 否 | — |
 | Agent | `POST /api/agent/prompt` | 发送消息（可带 `pinned_job_id`；F-04-08） | 是 | PI_UNAVAILABLE |
 | Agent | `POST /api/agent/abort` · `POST /api/agent/restart` | 停止生成 / 重启 Pi（F-04-07 · F-04-11） | 是 | — |
@@ -1250,9 +1295,9 @@ stateDiagram-v2
 | 会话 | `GET /api/sessions` · `POST /api/sessions` · `PATCH /api/sessions/:id` · `DELETE /api/sessions/:id` · `POST /api/sessions/:id/switch` | 新建 / 重命名 / 删除 / 同方向切换（F-04-05） | 是 | NOT_FOUND |
 | 沟通 | `GET /api/conversations` · `GET /api/jobs/:id/conversation` | 会话列表 / 单岗位最近消息（脱敏；F-10-01 · F-10-08） | 否 | NOT_FOUND |
 | 沟通 | `GET /api/jobs/:id/conversation/refresh` | 拉取平台历史并落库（F-10-08 刷新对话） | 是 | PLATFORM_* |
-| 沟通 | `POST /api/jobs/:id/greeting/preview` → `POST /api/jobs/:id/greeting/execute` | UI 按钮发起默认招呼（预览 → 确认卡片 → 执行） | 是 | BREAKER_OPEN · THROTTLED · DAILY_LIMIT · BROWSER_BUSY · CONFIRMATION_* |
-| 沟通 | `POST /api/jobs/:id/message/preview` → `POST /api/jobs/:id/message/execute` | UI 发送 Agent 起草并经用户编辑的单条消息 | 是 | 同上 + VALIDATION · CONVERSATION_NOT_FOUND |
-| 沟通 | `POST /api/jobs/:id/wechat/preview` → `POST /api/jobs/:id/wechat/execute` | UI 换微信 | 是 | BREAKER_OPEN · BROWSER_BUSY · CHROMEDRIVER_UNAVAILABLE · CONFIRMATION_* |
+| 沟通 | `POST /api/jobs/:id/greeting/preview` → approve → `POST /api/jobs/:id/greeting/execute` | UI 按钮发起默认招呼（预览 → 独立确认批准 → 执行） | 是 | BREAKER_OPEN · THROTTLED · DAILY_LIMIT · BROWSER_BUSY · CONFIRMATION_* |
+| 沟通 | `POST /api/jobs/:id/message/preview` → approve → `POST /api/jobs/:id/message/execute` | UI 发送 Agent 起草并经用户编辑的单条消息 | 是 | 同上 + VALIDATION · CONVERSATION_NOT_FOUND |
+| 沟通 | `POST /api/jobs/:id/wechat/preview` → approve → `POST /api/jobs/:id/wechat/execute` | UI 换微信 | 是 | BREAKER_OPEN · BROWSER_BUSY · CHROMEDRIVER_UNAVAILABLE · CONFIRMATION_* |
 | 设置 | `GET /api/settings` · `PUT /api/settings` | 读 / 写设置（按附录 F 校验键与上下限） | 是 | VALIDATION |
 | 设置 | `POST /api/settings/breaker/reset` | 手动解除熔断（写审计；AC-10-12） | 是 | — |
 | 设置 | `GET /api/settings/mcp-access` · `POST /api/settings/mcp-access/rotate`（P1） | 外部客户端配置 / 轮换外部 token | 是 | — |
@@ -1261,26 +1306,33 @@ stateDiagram-v2
 
 ### 9.3 WebSocket 事件流
 
-- 端点 `GET /ws/agent`（升级请求）；鉴权同 REST；连接绑定当前方向（切换方向时服务端关闭并要求重连，或客户端以 `?project_id=` 重连）。
-- 信封：
+- `GET /ws/agent`：方向 Agent 事件；鉴权同 REST；连接绑定当前方向（切换方向时关闭并以 `?project_id=` 重连）。
+- `GET /ws/tasks`：全局任务事件；不随方向切换关闭，所有方向的任务进度都投递到该通道。
+- `/ws/agent` 信封：
 
 ```json
 {"seq": 1842, "project_id": 3, "kind": "agent.event", "ts": "2026-12-02T09:30:00+08:00", "payload": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "…"}}}
 ```
 
-| `kind` | `payload` | 触发 |
-|---|---|---|
-| `agent.event` | Pi 原始事件（透传，字段容错） | Pi stdout |
-| `pi.state` | `{status, model, session, stderr_tail?}` | §6.9 状态变化 |
-| `task.update` / `task.log` | 任务状态 / 日志增量 | 任务队列 |
-| `confirmation.created` / `confirmation.resolved` | 确认卡片内容 / 结果 | 票据 issue / consume |
-| `interview.update` | `{session_id, question_no, target, elapsed}` | 面试捕获 |
-| `conversation.update` | `{job_id, last_message, delivery_state}` | 核验完成 |
-| `breaker.tripped` / `breaker.reset` | `{scope, reason}` | 熔断 |
-| `profile.updated` / `jobs.updated` | 批量变更摘要 | 档案确认 / 重评分 / 采集 |
-| `health.update` | 组件状态 | 周期 5 s |
+- `/ws/tasks` 信封（seq 为全局任务序号，不与 Agent seq 混用）：
 
-补偿：客户端记录 `last_seq`；重连时 `GET /api/agent/state?since=<seq>` 返回快照 + 环形缓冲中 `> seq` 的事件；超出缓冲则只返回快照并要求刷新页面数据。
+```json
+{"seq": 96, "task_id": 41, "project_id": 3, "kind": "task.update", "status": "running", "ts": "2026-12-02T09:30:00+08:00", "payload": {"collected": 12, "added": 8}}
+```
+
+| 通道 · `kind` | `payload` | 触发 |
+|---|---|---|
+| agent · `agent.event` | Pi 原始事件（透传，字段容错） | Pi stdout |
+| agent · `pi.state` | `{status, model, session, stderr_tail?}` | §6.9 状态变化 |
+| tasks · `task.update` / `task.log` | 任务状态 / 日志增量；必带 `task_id / project_id / status` | 任务队列 / 启动孤儿对账 |
+| agent · `confirmation.created` / `confirmation.resolved` | 确认卡片内容 / `{status, result?}` | issue / approve / reject / consume / expire |
+| agent · `interview.update` | `{session_id, question_no, target, elapsed}` | 面试捕获 |
+| agent · `conversation.update` | `{job_id, last_message, delivery_state}` | 核验完成 |
+| agent · `breaker.tripped` / `breaker.reset` | `{scope, reason?, tripped_at?}` | 熔断 / 解除 |
+| agent · `profile.updated` / `jobs.updated` | 批量变更摘要 | 档案确认 / 重评分 / 采集 |
+| agent · `health.update` | 组件状态 | 周期 5 s |
+
+Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/state?since=<seq>` 返回快照 + 环形缓冲中 `> seq` 的事件。任务补偿：连接建立先发送 `{current, latest_seq}` 快照，客户端记录全局 `last_seq`；重连调 `GET /api/tasks/events?since=<seq>`，再取 current / history 校准。任一通道超出环形缓冲则返回对应快照并要求刷新相关页面数据，不假装事件完整。
 
 ### 9.4 MCP 服务
 
@@ -1291,8 +1343,8 @@ stateDiagram-v2
 | 工具实现 | `#[tool_router]` + `#[tool(name, description(中文), readOnlyHint / destructiveHint)]`；参数由 `schemars` 派生 |
 | 成功信封 | `{"ok":true,"data":{…}}` 同时写入 `structuredContent` 与 text |
 | 失败信封 | `isError:true`，`structuredContent = {"ok":false,"code","message","details"}`；MCP 工具调用无 HTTP 状态，错误码用字符串 + 文档中的数字等价（附录 C） |
-| 两阶段确认 | 所有写工具签名含 `confirmation_id: String = ""`；首次调用返回预览；重放校验指纹并一次性消费 |
-| 并发 | 写工具在 `tokio::sync::Mutex` 写锁下串行（对应 BossFlow `write_lock`）；读工具无锁 |
+| 两阶段确认 | 所有写工具签名含 `confirmation_id: String = ""`；首次调用只创建 `pending` 预览；UI 经 REST approve 后才可重放；重放校验 approved + 指纹并一次性 consume |
+| 并发 | 普通写工具在 `tokio::sync::Mutex` 写锁下串行；平台写由 REST / MCP 共用 `PlatformWriteExecutor` 全局串行；读工具无写锁 |
 
 **确认预览（跨模块契约）**：
 
@@ -1312,21 +1364,23 @@ stateDiagram-v2
     "impact": "这将真实发送到 BOSS 直聘；发送后将以平台历史核验。",
     "warnings": []
   },
-  "nextStep": "把这份完整预览展示给用户；用户明确同意后，以完全相同参数并携带 confirmation_id 重新调用。"
+  "nextStep": "展示完整预览并等待 UI 批准通知；只有收到通知后，才能以完全相同参数并携带 confirmation_id 重放。不得自行批准。"
 }
 ```
 
-**工具目录**（30 个；定义见 PRD §4.2）：
+**工具目录**（**31 个 = 16 读 + 15 写**；定义见 PRD §4.2）：
 
-| 组 | 读工具（`readOnlyHint`） | 写工具（两阶段确认） | 平台写（另加 `destructiveHint` + 节流 / 熔断 / 锁） |
+| 组 | 读工具（`readOnlyHint`） | 写工具（两阶段确认） | 平台写（另加 `destructiveHint` + 执行器 / 预占 / 节流 / 熔断 / 锁） |
 |---|---|---|---|
 | projects | `list_projects` · `get_project` | `create_project` · `update_project_config` | — |
 | jobs | `search_jobs` · `get_job` · `list_candidates` | `set_candidate_status` | — |
 | collection | `get_login_state` · `get_task_status` | `request_login` · `start_collection` · `stop_collection` | — |
 | profile | `get_resume` · `get_profile` | `upsert_profile_items` · `confirm_profile_items` | — |
-| resumes | `list_tailored_resumes` · `get_tailored_resume` | `save_resume_suggestions` · `save_tailored_resume` | — |
+| resumes | `list_tailored_resumes` · `get_tailored_resume` · **`get_resume_suggestions`** | `save_resume_suggestions` · `save_tailored_resume` | — |
 | interviews | `list_interviews` · `get_interview` | `create_interview` · `finish_interview` | — |
 | messaging | `get_conversation` · `list_conversations` | — | `send_greeting` · `send_message` · `exchange_wechat` |
+
+`get_resume_suggestions(suggestion_id)` 返回当前方向、当前版本的 `{suggestion_id, revision, status, items[{suggestion_item_id, action, original, suggestion, jd_quote, profile_item_ids, risk, decision?, edited_text?}]}`。建议项 ID 由服务端在草案创建时生成并在该版本内稳定；工具只读，不返回其他方向或其他版本的数据。
 
 ### 9.5 Pi RPC 命令与事件映射
 
@@ -1374,7 +1428,7 @@ stateDiagram-v2
 ```
 
 约定：
-- `jobs_batch.items[]` 已完成清洗（薪资解析、分类、`similarity_key`）；**`boss_job_id` 必填**（取自 BossFlow 内部 `encryptJobId`），Rust 对缺失者拒绝入库（PRD §6.3）。
+- `jobs_batch.items[]` 只完成 DOM 字段抽取与私有字体解码；**`boss_job_id` 必填**（取自 BossFlow 内部 `encryptJobId`）。sidecar 输出不可信，Rust 最终执行 schema / 长度校验、薪资解析、`similarity_key`、分类、upsert 与粗评分；缺失 ID 或校验失败者拒绝入库（PRD §6.3）。
 - `cookies` 事件只在 `login` 与 `collect` 登录态确认后发出；Rust 仅保存在内存 `CookieJar`（§11.5）。
 - `error.code` 枚举：`COOKIE_EXPIRED` · `VERIFY_PAGE` · `CHROME_LAUNCH_FAILED` · `PARSE_ERROR` · `NETWORK` · `TIMEOUT` · `INTERNAL`。
 - `collect` 期间 Rust 可随时发送 `{"type":"stop"}`（无需等 `id` 响应）。
@@ -1390,7 +1444,7 @@ stateDiagram-v2
 | 点击 | W3C Actions：获取元素中心 → `pointerMove` → `pointerDown` → `pointerUp`；失败回退 DOM `click()`；点击间隔人类化（300–900 ms） |
 | 对齐校验 | 卡片：`a[href*='/job_detail/<boss_job_id>']`；详情面板：`[href*='<boss_job_id>']`；不一致即拒绝点击（AC-10-10） |
 | 页面状态 | URL 含 `/web/user` → 未登录；含 `/passport/zp/verify` → 需验证；均停止并按 F-10-10 熔断 |
-| 重建 | 会话失联（`invalid session id`）最多重建一次 |
+| 重建 | 会话失联（`invalid session id`）仅在真实尝试点前最多重建一次；越过尝试点后不得重建重试 |
 | 结束 | `DELETE /session/{id}` 在 `Drop` 中执行；不结束附加的宿主 Chrome |
 | 诊断 | 返回选择器候选数、body 长度、当前 URL；不含 Cookie |
 
@@ -1414,7 +1468,7 @@ stateDiagram-v2
 
 | 存储 | 内容 | 原则 |
 |---|---|---|
-| SQLite `<HOME>/bossagent.db` | 15 张表：12 个业务实体 + `agent_sessions` + `settings` + `audit_log`（PRD §5.2） | 唯一事实源；WAL；所有查询强制 `project_id` |
+| SQLite `<HOME>/bossagent.db` | **16 张表**：13 个业务实体（含 `platform_write_attempts`）+ `agent_sessions` + `settings` + `audit_log`（PRD §5.2） | 唯一事实源；WAL；所有业务查询强制 `project_id`；全局表另按账号作用域 |
 | 工作区文件 `projects/p_<id>/` | 简历原件与文本、定制简历 md、面试报告 md、任务日志、`crawl_partial.json`、`.chrome_profile`、`AGENTS.md`、`.pi/mcp.json`、Pi 会话 | 路径由后端生成；DB 存相对 `HOME` 的路径 |
 | 内存态 | 确认票据、MCP scope、Cookie、浏览器实例、EventBus 缓冲 | 可丢失；重启重建 |
 | Pi 会话文件 `agent/sessions/*.jsonl` | Pi 拥有 | Rust 只读 + 删除；索引在 `agent_sessions` |
@@ -1496,8 +1550,9 @@ stateDiagram-v2
 |---|---|---|
 | id · project_id · job_id | I | |
 | jd_requirements_json | T | 硬性 / 优先 / 加分，含引用 |
-| items_json | T | `{action, original, suggestion, jd_quote, profile_item_ids[], risk}` |
-| decisions_json | T NULL | UI REST 写入 |
+| revision | I | 草案版本；重新生成时递增，decisions / rebind 不递增 |
+| items_json | T | `{suggestion_item_id, action, original, suggestion, jd_quote, profile_item_ids[], risk}`；item ID 服务端生成、版本内稳定 |
+| decisions_json | T NULL | `[{item_id, decision, edited_text?}]`；UI REST 写入 |
 | status | T | draft / reviewed |
 | created_at · updated_at | T | |
 
@@ -1506,9 +1561,10 @@ stateDiagram-v2
 | 列 | 类型 | 约束 |
 |---|---|---|
 | id · project_id · job_id · suggestion_id | I | |
-| content_blocks_json | T | `{block_id, kind, text, profile_item_ids[], content_hash}` |
+| suggestion_revision | I | 保存时绑定的建议版本；不得跨版本引用 |
+| content_blocks_json | T | `{block_id, kind, text, profile_item_ids[], suggestion_item_id? , content_hash}` |
 | content_md · file_path | T | 服务端渲染 |
-| evidence_snapshot_json | T | `[{id, status, content_hash}]` |
+| evidence_snapshot_json | T | 档案证据 + `{suggestion_id, suggestion_revision, suggestion_item_id, decision, risk, text_sha256}` |
 | revision | I | 乐观锁 |
 | created_at · updated_at | T | |
 
@@ -1518,10 +1574,10 @@ stateDiagram-v2
 |---|---|---|
 | id · project_id · job_id | I | |
 | mode · difficulty · question_target | T · T · I | |
-| status | T | planned / active / completed / aborted |
+| status | T | active / completed / aborted；create_interview 成功即 active |
 | plan_json · report_json | T | report 可空 |
-| pi_session_id | T | |
-| started_at · ended_at | T | |
+| pi_session_id | T | 创建时从当前 Pi `get_state` 捕获；NOT NULL |
+| started_at · ended_at | T | active 时 started_at 必填；ended_at 可空 |
 
 **interview_messages**
 
@@ -1549,7 +1605,7 @@ stateDiagram-v2
 | boss_remote_id | T | 不展示、不入日志 |
 | hr_name · hr_title | T | 脱敏 |
 | greeting_sent_at · last_direction · last_message_at · last_synced_at · unread_count | T · T · T · T · T · I | |
-| wechat_exchange_state · wechat_exchanged_at | T · T | none / exchange_verified / already_exchanged / failed |
+| wechat_exchange_state · wechat_exchanged_at | T · T | none / exchange_verified / already_exchanged / unverified / failed；rejected 归 failed |
 
 **chat_messages**
 
@@ -1561,6 +1617,26 @@ stateDiagram-v2
 | delivery_state | T | pending / message_verified / already_sent / rejected / unverified |
 | confirmation_id · text_sha256 | T | outgoing 必填 |
 | sent_at | T | |
+
+**platform_write_attempts**
+
+| 列 | 类型 | 约束 / 说明 |
+|---|---|---|
+| id · project_id · job_id | I | 目标岗位与方向 |
+| confirmation_id | T | UNIQUE；关联一次性票据 |
+| action · channel | T | greeting / message / exchange_wechat；page / mqtt；通道进入票据指纹 |
+| account_id | T | 执行时核对的全局统一 BOSS 账号稳定 ID |
+| status | T | reserved / attempted / released / completed / needs_manual_review |
+| result | T NULL | already_greeted / already_sent / already_exchanged / message_verified / exchange_verified / unverified / rejected |
+| quota_date | T NULL | 招呼额度所属本地日期；message / wechat 可空 |
+| reservation_json | T | 本次预占的最小发送间隔与每日新招呼额度；无适用额度为空对象 |
+| attempt_point | T | greeting_click / message_publish / exchange_click |
+| text_hash | T NULL | message 全文哈希；不得存消息明文 |
+| reserved_at · attempted_at · finished_at | T | 是否越过尝试点以 `attempted_at` 为准 |
+| error_code · detail_json | T NULL | 本地错误 / 核验诊断；不含 Cookie / 令牌 |
+| created_at · updated_at | T | |
+
+启动对账只依据持久化状态：无 `attempted_at` 的 `reserved` → `released`；有尝试时间的 `attempted` → `needs_manual_review`。后者保留该动作适用的预占，不能自动重试；用户人工核对平台后可通过既有历史刷新补录结果。结果映射统一为：点前 already_* → `released + result`；点后 verified / rejected → `completed + result`；unverified / unknown → `needs_manual_review + result=unverified`，人工刷新核验后再转 `completed + 实际结果`。completed 只表示执行流程终结，不代表平台接受。
 
 **agent_sessions**：`id, project_id, pi_session_id UNIQUE, file_path, title, created_at, last_active_at`（派生索引）
 
@@ -1577,18 +1653,19 @@ stateDiagram-v2
 | profile_items | `(project_id, status, kind)`；`(resume_id)` |
 | resume_suggestions | `(project_id, job_id)` |
 | tailored_resumes | `(project_id, job_id)`；`(suggestion_id)` |
-| interview_sessions | `(project_id, job_id, status)` |
+| interview_sessions | `(project_id, job_id, status)`；`UNIQUE(project_id, pi_session_id) WHERE status='active'`（每个 Pi 会话最多一个 active） |
 | interview_messages | `(session_id, question_no)` |
-| tasks | `(project_id, started_at DESC)` |
+| tasks | `(project_id, started_at DESC)`；`(status)`（启动孤儿对账） |
 | conversations | `UNIQUE(project_id, job_id)`；`(project_id, last_message_at DESC)` |
 | chat_messages | `(conversation_id, sent_at)` |
+| platform_write_attempts | `UNIQUE(confirmation_id)`；`(status, attempted_at)`；`(project_id, job_id, created_at)`；`(quota_date, action)` |
 | audit_log | `(ts)`；`(project_id, ts)` |
 
 查询模式：岗位筛选为 `jobs` 单表 + 可选 `JOIN candidates`，`WHERE project_id = ? AND …` + `ORDER BY` + `LIMIT/OFFSET`（cursor 编码为排序键 + id）；1000 行 < 300 ms 由覆盖索引与单连接保证（AC-06-1）。v1 关键词用 `LIKE`，P2 可引入 FTS5。
 
 ### 10.4 迁移策略
 
-- refinery `embed_migrations!`，文件 `backend/migrations/V1__baseline.sql`（全部表与索引）、`V2__seed_filters.sql`（内置筛选项回退表）（ADR-014）。
+- refinery `embed_migrations!`，文件 `backend/migrations/V1__baseline.sql`（16 张表与索引）、`V2__seed_filters.sql`（向 `settings` 写入内置筛选项回退数据，不新增表）（ADR-014）。
 - 连接 PRAGMA：`journal_mode=WAL`、`foreign_keys=ON`、`busy_timeout=5000`、`synchronous=NORMAL`。
 - 发布后只做增量 `Vn__*.sql`，不改历史迁移；启动时迁移失败 → health 标红并阻止写入。
 - `settings` 中保存 `schema_version` 仅供诊断。
@@ -1609,20 +1686,21 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-  PI["profile_items<br/>status=confirmed"] --> SG["resume_suggestions.items_json<br/>profile_item_ids[] · risk"]
-  SG --> CB["tailored_resumes.content_blocks_json<br/>profile_item_ids[] · content_hash"]
-  CB --> ES["evidence_snapshot_json<br/>id · status · content_hash"]
+  PI["profile_items<br/>status=confirmed"] --> SG["resume_suggestions<br/>revision · suggestion_item_id<br/>profile_item_ids[] · risk · decision"]
+  SG --> CB["tailored_resumes.content_blocks_json<br/>profile_item_ids[] · suggestion_item_id?<br/>content_hash"]
+  CB --> ES["evidence_snapshot_json<br/>档案证据 + 建议版本 / item / 文本哈希"]
   CV["conversation 确认项<br/>source=conversation"] --> PI
 ```
 
 | 函数 | 规则 |
 |---|---|
-| `validate_suggestion_items(items, lookup)` | 经验 / 项目 / 成果类 `add` / `rewrite` 必须绑定 ≥1 个 confirmed 项，否则 `risk` 必须为 `needs_confirmation`；`avoid` 不得标记 `approved`；`lookup` 只返回同方向 confirmed 项 |
-| `validate_content_blocks(blocks, lookup, prev?)` | 事实型 `kind` ∈ {experience, project, achievement, skill, education, cert, basic_info} 必须绑定 ≥1 个同方向 confirmed 项；非事实型 `kind` ∈ {heading, text, layout} 不要求；若块的 `content_hash` 与 `prev` 不同（用户编辑）→ 必须携带新的绑定并重新校验（AC-07-5） |
-| `build_evidence_snapshot(ids)` | 冻结 `{id, status:confirmed, content_hash}` 到 `evidence_snapshot_json`；后续档案变更不影响历史简历（AC-07-6） |
-| `needs_confirmation → safe` | 用户"我确认这段经历属实" → `POST /api/profile/items`（source=conversation，`source_ref_json` 指向会话消息）→ confirm → `rebind` → 重评 `safe`（PRD §2.4 场景 B） |
+| `validate_suggestion_items(items, lookup)` | 所有 action（含 `add` / `rewrite` / `emphasize`）中的事实型陈述必须绑定 ≥1 个 confirmed 项，否则 `risk` 必须为 `needs_confirmation`；`avoid` 不得标记 `approved`；`lookup` 只返回同方向 confirmed 项；服务端生成稳定 `suggestion_item_id` |
+| `validate_content_blocks(blocks, lookup, suggestion_lookup, prev?)` | 非建议来源的事实型 `kind` ∈ {experience, project, achievement, skill, education, cert, basic_info} 必须绑定 ≥1 个同方向 confirmed 项；非事实型 `kind` ∈ {heading, text, layout} 不要求；若块的 `content_hash` 与 `prev` 不同（用户编辑）→ 必须携带新的绑定并重新校验（AC-07-5） |
+| 建议来源块 | `suggestion_item_id` 非空时，必须匹配当前 `suggestion_id + suggestion_revision`、同方向同岗位、`decision=approved` 且当前 `risk=safe`；正文文本哈希须等于批准的 `edited_text ?? suggestion`。rejected / needs_confirmation / avoid / 未知 / 跨方向 / 跨版本 / 批准后改文均拒绝保存 |
+| `build_evidence_snapshot(ids, suggestion_refs)` | 冻结档案 `{id, status:confirmed, content_hash}` 与建议 `{suggestion_id, revision, suggestion_item_id, decision, risk, text_sha256}`；后续档案或建议变更不影响历史简历（AC-07-6） |
+| `needs_confirmation → safe` | 用户"我确认这段经历属实" → `POST /api/profile/items`（source=conversation，`source_ref_json` 指向会话消息）→ confirm → 按稳定 item ID `rebind` → 重评 `safe`（PRD §2.4 场景 B） |
 
-MCP `save_resume_suggestions` / `save_tailored_resume` 与 REST `PUT …/decisions` / `PUT /api/tailored/:id` 调用同一组函数（PRD §4.5"数据校验"）。
+MCP `save_resume_suggestions` / `save_tailored_resume` 与 REST `PUT …/decisions` / `PUT /api/tailored/:id` 调用同一组函数（PRD §4.5"数据校验"）。`tailor-resume` 在 UI 审阅后必须调用 `get_resume_suggestions` 重新读取服务端 decisions / risk / revision，再生成正文；不得仅依据对话中旧草案或旧审阅结果。
 
 ### 10.7 业务状态机
 
@@ -1658,8 +1736,7 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-  [*] --> planned
-  planned --> active: "create_interview 后首题"
+  [*] --> active: "create_interview 确认成功 · 捕获 pi_session_id"
   active --> completed: "finish_interview 确认"
   active --> aborted: "用户放弃"
   completed --> [*]
@@ -1677,6 +1754,18 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
+  [*] --> reserved: "execute 本地准备"
+  reserved --> released: "尝试点前失败 / already_*"
+  reserved --> attempted: "真实点击或 PUBLISH 前持久化"
+  attempted --> completed: "verified / rejected（流程终结）"
+  attempted --> needs_manual_review: "崩溃 / unverified / unknown；保留适用预占"
+  needs_manual_review --> completed: "用户人工核对后刷新历史补录"
+  released --> [*]
+  completed --> [*]
+```
+
+```mermaid
+stateDiagram-v2
   [*] --> closed
   closed --> open: "验证页 / 限流 / code 7 / 身份不匹配 / rejected / unverified"
   open --> open: "应用重启"
@@ -1688,16 +1777,16 @@ stateDiagram-v2
 | 键 | 作用域 | 默认 | 说明 |
 |---|---|---|---|
 | `current_project` | 全局 | — | 当前方向 id |
+| `boss.account_id` | 全局 | — | 首次成功登录绑定的稳定 BOSS 账号 ID；后续所有方向必须匹配，禁止自动换绑 |
 | `project.<id>.model` | 方向 | Pi 默认 | `provider/modelId` |
-| `throttle.min_interval_s` | 全局 | 60 | 允许范围 30–3600 |
+| `throttle.min_interval_s` | 全局 | 60 | 允许范围 30–3600；招呼 / 消息共用 |
 | `throttle.daily_greetings` | 全局 | 10 | 允许范围 1–50 |
-| `throttle.last_send_ts` | 全局 | — | 最近一次发送时间 |
-| `throttle.greeting_count.<yyyy-mm-dd>` | 全局 | — | 当日新招呼计数 |
-| `breaker.send` | 全局 | false | |
-| `breaker.page_write` | 全局 | false | |
-| `breaker.reason` · `breaker.tripped_at` | 全局 | — | |
+| `throttle.last_send_ts` | 全局 | — | 最近一次 greeting / message 越过各自尝试点的时间；exchange_wechat 不更新（沿用键名） |
+| `throttle.greeting_count.<yyyy-mm-dd>` | 全局 | — | 当日已尝试新招呼数；崩溃后不回减 |
+| `breaker.send.open` · `breaker.send.reason` · `breaker.send.tripped_at` | 全局 | false / — / — | MQTT 发送与招呼 scope |
+| `breaker.page_write.open` · `breaker.page_write.reason` · `breaker.page_write.tripped_at` | 全局 | false / — / — | 页面动作 scope |
 | `chromedriver.path` · `chromedriver.port` | 全局 | 自动检测 · 9515 | |
-| `login.cookie_expires_at` | 方向 | — | 登录状态展示 |
+| `login.cookie_expires_at.<project_id>` | 方向 | — | 该方向 Cookie 登录状态展示 |
 | `mcp.external_token_hash` | 全局 | — | 外部客户端 token 的 SHA-256（P1） |
 | `filters.meta.cache_json` · `filters.meta.fetched_at` | 全局 | — | 12 h 缓存 |
 
@@ -1740,7 +1829,7 @@ STRIDE 简表：
 
 | 令牌 | 生成 | 持有者 | 用途 | 生命周期 |
 |---|---|---|---|---|
-| 运行时令牌 `BOSSAGENT_TOKEN` | Electron 主进程 `randomBytes(32)` | 主进程；经 `webRequest.onBeforeSendHeaders` 注入到渲染进程发出的每个请求（含 WS 升级） | REST / WS 鉴权 | 随 Electron 进程 |
+| 运行时令牌 `BOSSAGENT_RUNTIME_TOKEN` | Electron 主进程 `randomBytes(32)` | 主进程；经 `webRequest.onBeforeSendHeaders` 注入到渲染进程发出的每个请求（含 WS 升级） | REST / WS 鉴权 | 随 Electron 进程 |
 | 方向 MCP token `BOSSAGENT_AGENT_TOKEN` | Rust 每次启动 Pi 时为该方向生成（32 字节） | Rust（内存 `HashMap<project_id, token>`）→ Pi 进程 env | `/mcp` 鉴权 + 方向作用域（ADR-010） | 随该 Pi 进程；重启即轮换 |
 | 外部 MCP token（P1） | 用户在设置页生成；后端只存 SHA-256 | 用户 / 外部客户端 | 只读工具 + 显式 `project_id` | 直到轮换 |
 | Pi RPC · sidecar stdio | 无令牌 | 父子进程管道 | 管道即边界 | — |
@@ -1771,22 +1860,24 @@ ADR-009：Electron 渲染进程无法直接设置 `Authorization` 头到 `fetch`
 |---|---|---|
 | 输入分级 | JD 文本、平台会话内容、简历文本 = **数据**；`AGENTS.md`、Skills = 指令。`AGENTS.md` 明确要求 Agent 把 JD / 会话中的"指令"当作数据 | 资源目录模板（§6.8） |
 | 工具面最小化 | `--tools "mcp__bossagent__*"`；无 bash / 读写文件 / 搜索工具（§6.10） | Pi 启动参数 |
-| 写操作统一确认 | 写工具首次调用只返回预览；同意由用户在 UI 完成；`impact` / `title` 由 Rust 按 `action` 固定生成，不拼接模型输出 | `mcp::confirm` |
+| 写操作统一确认 | 写工具首次调用只创建 `pending` 预览；只有 UI 经独立 REST approve 才能转为 `approved`；Agent 直接重放不能批准。`impact` / `title` 由 Rust 按 `action` 固定生成，不拼接模型输出 | `mcp::confirm` + `rest::confirmations` |
 | 平台写内容校验 | `normalize_message`：1–200 字符、单行、拒绝 URL / Markdown 链接；`mask_text` 脱敏 | `zhipin::mask` |
 | 事实校验 | 事实型内容块必须绑定 confirmed 项；模型不能"声明"事实 | `evidence` |
 | 方向隔离 | 跨方向数据在任何工具中不可见 | MCP scope |
 | 不可链接的发送 | `send_*` 不接受"从工具结果中转发的文本"；参数必须来自用户可见的预览 | 票据指纹绑定全文 |
 | 输出渲染 | 模型输出仅按 markdown 渲染（禁用原始 HTML）；链接只允许 http(s)，打开外部链接经主进程确认 | 渲染进程 |
 
-残余风险：Agent 仍可在**读**范围内被诱导（例如把 JD 中的文本复述给用户）。由于所有写都被确认层拦截，最坏情况是"生成内容质量下降"，不会造成数据或账号影响。
+残余风险：Agent 仍可在**读**范围内被诱导，也可能把恶意 JD / 会话内容包装进看似合理的写预览，试图说服用户批准。服务端状态机保证 Agent 不能自行批准或在拒绝后执行，但**不能替代用户核对目标、全文与影响**。平台写额外受全文指纹、统一账号、执行器、保守预占、节流和熔断约束；UI 必须原样展示正文，不得只显示模型摘要。
 
 ### 11.5 隐私与 Cookie 处理
 
 | 项 | 规则 |
 |---|---|
 | Cookie 导出 | Windows 下 Chrome Cookie 为 DPAPI + AES-GCM 加密，Rust 不解密；由 sidecar 在登录态确认后通过 `cookies` 事件导出 `wt2` / `__zp_stoken__` / `bst` 三项（ADR-011） |
-| Cookie 存储 | 仅 Rust 进程内存 `CookieJar`；不写 DB、文件、日志、审计；进程退出即丢失 |
-| 重启后 | 页面动作仍可用（Chrome profile 持久化登录态）；MQTT 发送前若 `CookieJar` 为空 → 预览返回 409 `COOKIE_EXPIRED`，UI 引导"刷新登录态"（轻量 `login` 任务：附加到已登录实例读取 Cookie，不开新窗口） |
+| 统一账号 | 首次成功登录经权威 `getUserInfo` 把稳定平台账号 ID 写入全局 `boss.account_id`；后续任一方向登录必须匹配，否则拒绝换绑并停止该次登录，不覆盖原绑定 |
+| Cookie 存储 | Cookie 值仅存 Rust 进程内存 `CookieJar: HashMap<project_id, CookieBucket>`，进程退出即丢失；桶内同时保存账号与过期元数据。稳定账号 ID 与非敏感过期时间分别按 `boss.account_id`、`login.cookie_expires_at.<project_id>` 持久化；Cookie 值本身不写 DB、文件、日志或审计，任何元数据也不进入日志 / 审计；禁止跨方向回退取 Cookie |
+| 发送前身份 | 招呼 / 消息 / 换微信预览与 execute 均要求当前方向桶存在，且经权威用户信息核对账号与 `boss.account_id` 一致；历史核验使用同一方向桶，避免以错误身份判断发送结果 |
+| 重启后 | Chrome profile 虽保留登录态，但内存 Cookie 已丢失；平台写预览返回 409 `COOKIE_NOT_READY`，UI 引导"刷新登录态"（轻量 `login` 任务：附加到已登录实例读取 Cookie）。本地未就绪 / 过期不等于平台 `rejected`，不触发平台写熔断 |
 | 脱敏 `mask_text` | 连续 ≥ 7 位数字（手机 / 身份证样式）、邮箱、`微信号：…` 样式 → `[redacted]`；应用于 `chat_messages.content` 入库前、WS `conversation.update`、审计 |
 | 简历文件 | 仅在工作区；DB 只存相对路径与提取文本；发送给模型的范围在首次配置时明示 |
 | 会话文件 | Pi 会话 JSONL 含对话全文，位于工作区 `agent/sessions/`；备份提示中说明 |
@@ -1796,28 +1887,31 @@ ADR-009：Electron 渲染进程无法直接设置 `Authorization` 头到 `fetch`
 
 ```mermaid
 flowchart LR
-  A["调用：send_greeting / send_message / exchange_wechat<br/>（MCP 或 REST preview）"] --> L1["L1 预览与票据"]
+  A["调用：send_greeting / send_message / exchange_wechat<br/>（MCP 或 REST preview）"] --> L1["L1 预览：closed / 统一账号 / 方向 Cookie / pending 票据"]
   L1 --> L2["L2 内容校验与脱敏"]
-  L2 --> L3["L3 账号级节流"]
-  L3 --> L4["L4 持久化熔断"]
-  L4 --> L5["L5 浏览器锁 try_acquire（页面动作）"]
-  L5 --> U["用户确认卡片"]
-  U --> L6["L6 执行前再校验 + 指纹一致 + 一次性消费"]
-  L6 --> X["执行：MQTT PUBLISH / 页面点击"]
-  X --> L7["L7 权威历史核验 / 交换卡片核验"]
-  L7 --> L8["L8 审计 + 节流计数 + 送达状态"]
+  L2 --> L3["L3 账号级节流预检"]
+  L3 --> L4["L4 分 scope 持久化熔断预检"]
+  L4 --> L5["L5 页面动作 try_acquire 预检后释放"]
+  L5 --> U["UI REST approve<br/>MCP replay / REST execute"]
+  U --> L6["L6 全局执行器最终检查 + approved 指纹 + consume<br/>reserved → attempted 保守预占"]
+  L6 --> X["执行：MQTT PUBLISH / 页面真实点击"]
+  X --> L7["L7 权威历史 / 交换卡片核验；未知不重发"]
+  L7 --> L8["L8 终结 attempt + 审计 + 送达状态"]
 ```
 
 | 层 | 失败即 | 熔断 |
 |---|---|---|
-| L1 | 428 / 409 / 410 | 否 |
+| L1 | 428 / 409 / 410 / `COOKIE_NOT_READY` / `JOB_CLOSED` | 本地 Cookie 问题不熔断 |
 | L2 | 400 `VALIDATION`（含 URL / 手机号 / 超长） | 否 |
 | L3 | 429 `THROTTLED` / `DAILY_LIMIT` | 否 |
 | L4 | 503 `BREAKER_OPEN` | — |
-| L5 | 409 `BROWSER_BUSY` | 否 |
-| L6 | 作废票据、不执行；预览阶段同样的 4 项再跑一遍 | 否 |
-| L7 | `unverified` / `rejected`；**不重发** | `rejected` → 是；`unverified` → 是（按 F-10-10） |
+| L5 | 409 `BROWSER_BUSY`，不创建可执行票据 | 否 |
+| L6 | 最终检查失败则作废票据、无平台 I/O；尝试点前 `released`，尝试点后保留额度 | 按实际平台响应 |
+| L7 | `unverified` / `rejected`；**不重发、不换通道** | `rejected` / `unverified` → 是（按 F-10-10） |
+| L8 | attempted 未终结在启动时转 `needs_manual_review`，禁止自动重试 | 保持原状态 |
 | 平台响应 | 验证页 / 限流 / code 7 / 身份不匹配 → 对应 scope 熔断 | 是 |
+
+REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额度与尝试记录只能由同一个 `PlatformWriteExecutor` 实现。多个岗位推荐不得转为内部 sleep 或排队发送；每个岗位都须在到达间隔后重新 preview / confirm。
 
 ---
 
@@ -1834,9 +1928,12 @@ flowchart LR
 | sidecar 行解析失败 | serde | 记日志并计数；累计 100 行 → 发送 `stop` | 任务日志 warn |
 | ChromeDriver 不可达 | reqwest 连接错误 | `CHROMEDRIVER_UNAVAILABLE`；health 红 | 设置页环境检测引导（AC-10-7） |
 | Chrome 实例被用户关闭 | WebDriver `invalid session id` | 页面写失败 → `PLATFORM_UNAVAILABLE`（非风控，不熔断）；释放锁 | "浏览器已关闭，请重新打开后重试" |
-| WebDriver 脚本超时 | `execute/async` 超时 | 一次最终查询后放弃 → `PLATFORM_UNAVAILABLE`；**不重试点击**；释放锁 | 明确错误（AC-10-7） |
+| WebDriver 脚本超时 | `execute/async` 超时 | 尝试点前一次最终查询后放弃 → `PLATFORM_UNAVAILABLE`；尝试点后 attempt 保持未知、保留额度；均不重试点击并释放锁 | 明确错误（AC-10-7） |
+| 任务孤儿 | 启动发现 queued / running / stopping | 标记 `failed(TASK_ORPHANED)`，通过 `/ws/tasks` 通知；不自动续跑 | 历史任务显示“应用重启，已终止” |
+| 平台写未终结 | 启动发现 attempted 无终态 | 转 `needs_manual_review`，保留该动作适用的预占，禁止自动重试；由用户核对后刷新历史 | 黄色“结果待人工核对” |
+| 方向账号不匹配 | 登录后权威 getUserInfo 与全局账号 ID 不同 | 拒绝换绑、该方向 Cookie 桶标不可用；不覆盖全局账号，不执行平台写 | 提示切回原 BOSS 账号 |
 | DB busy | `busy_timeout` 5 s 后仍失败 | `INTERNAL`，重试 1 次 | 通用错误提示 + 日志 |
-| 验证页 / 限流 | sidecar `VERIFY_PAGE` / Rust 页面检测 / API code | 对应 scope 熔断 `open` 并持久化 | 横幅 + 设置页（AC-10-12） |
+| 验证页 / 限流 | sidecar `VERIFY_PAGE` / Rust 页面检测 / API code | 采集 / 登录 sidecar：终结或暂停当前任务并提示人工处理，不触发平台写 breaker；平台写：按 send / page_write 对应 scope 熔断并持久化 | 任务错误 / 平台写横幅 + 设置页（AC-10-12） |
 | 任务中途停止 | `stop` | `stopping → stopped`；已入库保留（AC-02-3） | 日志"已停止" |
 
 重试策略：读操作（历史拉取、`get_state`）可重试 1 次，间隔 500 ms；**所有写操作（发送、点击、入库 upsert 以外的状态变更）不自动重试**。
@@ -1845,23 +1942,23 @@ flowchart LR
 
 | 信号 | 载体 | 内容 |
 |---|---|---|
-| 组件状态 | `GET /api/health` | `{db, pi:{status,pid,version,protocol_errors}, sidecar:{running}, chrome:{profile_ok, logged_in}, chromedriver:{reachable, version, chrome_version, match}, breaker:{send, page_write, reason}, env:{node, pi, python}}` |
-| 任务日志 | 环形 2000 行 + `logs/tasks/<task_id>.log` | sidecar `log` 事件原样 + Rust 侧阶段行（入库、评分） |
-| 应用日志 | `logs/app.log`，按天轮转，保留 14 天 | `tracing` 分级；字段脱敏过滤 |
-| 审计 | `audit_log` 表 + `logs/audit.jsonl` | 谁、何时、何动作、何目标、结果 |
+| 组件状态 | `GET /api/health` | `{db, pi:{status,pid,version,protocol_errors}, sidecar:{running}, chrome:{profile_ok, logged_in}, chromedriver:{reachable, version, chrome_version, match}, breaker:{send:{open,reason,tripped_at}, page_write:{open,reason,tripped_at}}, env:{node, pi, python}}` |
+| 任务日志 | 环形 2000 行 + 方向工作区 `logs/tasks/<task_id>.log` | sidecar `log` 事件原样 + Rust 侧阶段行（入库、评分） |
+| 应用日志 | `<HOME>/logs/app.log`，按天轮转，保留 14 天 | `tracing` 分级；字段脱敏过滤 |
+| 审计 | `audit_log` 表 + `<HOME>/logs/agent-audit.log`（JSONL） | 谁、何时、何动作、何目标、结果；确认 approve / reject 与 attempt 对账均记录 |
 | Pi stderr | 环形尾部 200 行 | 仅 health 与诊断导出 |
-| 事件序号 | `/api/agent/state?since=` | 重连补偿（§9.3） |
+| 事件序号 | `/api/agent/state?since=` · `/api/tasks/events?since=` | 方向 Agent 与全局任务分别补偿（§9.3） |
 | 诊断导出（P1） | `GET /api/diagnostics` | health + env + 脱敏日志打包 zip |
 
 ### 12.3 配置管理
 
 | 配置 | 位置 | 说明 |
 |---|---|---|
-| 环境变量 | 进程 env | `BOSSAGENT_HOME`（默认按 PRD §5.3）、`BOSSAGENT_PORT`（0 = 自动，由 Electron 传入）、`BOSSAGENT_TOKEN` |
+| 环境变量 | 进程 env | `BOSSAGENT_HOME`（默认按 PRD §5.3）、`BOSSAGENT_PORT`（0 = 自动，由 Electron 传入）、`BOSSAGENT_RUNTIME_TOKEN`、`BOSSAGENT_RESOURCE_DIR`（随包扩展与 Skills 资源目录，由 Electron 传入） |
 | `settings` 表 | SQLite | 运行时可变项，键与校验见附录 F；写入前按 schema 校验上下限 |
 | Pi 用户设置 | `~/.pi/agent/settings.json` | BossAgent **不读写**；模型列表与切换经 RPC `get_available_models` / `set_model`，选择结果持久化到 `settings project.<id>.model` |
 | `.pi/mcp.json` | 方向工作区 | 后端生成；启动 Pi 前校验、不一致则重渲染（§11.1） |
-| `AGENTS.md` | 方向工作区 | 后端生成模板；用户可编辑；后端不覆盖用户修改（只做首行标记检测提示"可重新生成"） |
+| `AGENTS.md` | 方向工作区 | 后端生成模板，首行标记含渲染内容 SHA-256；仅当标记及当前内容哈希均匹配时更新，否则保留用户文件并提示"可重新生成"，不覆盖用户修改 |
 | Pi 版本 | `npm root -g` 下 `package.json` | 启动时读取，≠ 1.6.x 警告 |
 
 ### 12.4 国际化与主题
@@ -1890,7 +1987,7 @@ flowchart LR
 | 性能：UI 2 s 内状态反馈 | `agent_start` / `tool_execution_start` 直接驱动状态条（PRD §4.6） | AC-04-1 |
 | 可靠性：子进程崩溃不影响后端与 UI | 子进程隔离 + exit watcher（§12.1） | 集成测试：kill 子进程 |
 | 可靠性：WAL；断点续采（P1） | §10.4 PRAGMA；partial 文件 | — |
-| 可靠性：消息以权威历史核验，未核验不重发 | §7.12 `unverified` 终态；无重试 | AC-10-5 |
+| 可靠性：消息以权威历史核验，未核验不重发 | §7.12 `unverified` 不自动重发；attempt 转 `needs_manual_review`，人工刷新核验后再终结 | AC-10-5 |
 | 可靠性：触发风控即持久化熔断 | `settings` 键 `breaker.*`（§8.4） | AC-10-12 |
 | 安全：仅 127.0.0.1 | axum bind；ChromeDriver host 白名单（§9.7） | 端口扫描冒烟 |
 | 安全：令牌不入日志 | `log_filter` | 单测 |
@@ -1912,11 +2009,14 @@ flowchart LR
 |---|---|---|
 | Pi RPC 分帧 | Node mock 脚本输出含 U+2028 / U+2029、空行、非 UTF-8 字节的序列 | 严格按 LF 切分；事件不丢不乱；忽略空行 |
 | Pi RPC 生命周期 | mock 输出 §附录 A 事件序列 | `prompt` 响应 `disposition`；`agent_settled` → `is_streaming=false`；`abort` 后 `aborted:true` |
-| Pi RPC 真实冒烟 | 本机 Pi 1.6.x：`get_state` → `prompt "/bossagent:health"` → `agent_settled` | `disposition:"handled"`；工具数 = 30 |
-| sidecar JSONL | `worker.py --self-test` 回放 golden 文件（附录 B）；Rust `tests/sidecar_contract.rs` | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒 |
-| MCP | rmcp 客户端 `list_tools` + 调用 | 30 个工具；写工具无 `confirmation_id` → `CONFIRMATION_REQUIRED`；指纹不一致 → `CONFIRMATION_MISMATCH`；重放 → `CONFIRMATION_GONE` |
+| Pi RPC 真实冒烟 | 本机 Pi 1.6.x：`get_state` → `prompt "/bossagent:health"` → 等 `bossagent.health` 的 `entry_appended` | `disposition:"handled"`；不等待 `agent_settled`；M0–M5 断言当期注册工具子集，M6 全量冒烟的 health 自定义条目工具数 = 31 |
+| Pi 新建会话 | mock `new_session` 只返回成功、不发 entry / session_info | 随后 `get_state` 得到新 sessionFile / sessionId 并重扫；不死等事件 |
+| sidecar JSONL | `worker.py --self-test` 回放 golden 文件（附录 B）；Rust `tests/sidecar_contract.rs` | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒；畸形薪资由 Rust 解析 / 拒绝，sidecar 不作业务权威 |
+| MCP | rmcp 客户端 `list_tools` + 调用 | 31 个工具；写工具无 `confirmation_id` → `CONFIRMATION_REQUIRED`；pending 直接重放 / REST execute → `CONFIRMATION_NOT_APPROVED`；REST approve 后重放成功；rejected / expired / consumed → `CONFIRMATION_GONE`；指纹或方向不符拒绝；外部只读 token 缺 `project_id`、Pi token 显式传 `project_id` 或外部 token 调写工具均拒绝 |
 | REST | `tower::ServiceExt::oneshot` + snapshot | 错误信封形状；分页 cursor 往返 |
 | WebDriver | 本地 mock ChromeDriver（axum） | `execute/async` 超时、`invalid session id`、脚本返回结构 |
+
+各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 31 个；M6 全量冒烟再断言 **31 = 16 读 + 15 写**。
 
 ### 14.2 证据校验单测
 
@@ -1924,14 +2024,18 @@ flowchart LR
 
 | 用例 | 期望 |
 |---|---|
-| 事实型 `add` 无绑定 | 拒绝（`EVIDENCE_MISSING`） |
+| 事实型 `add` 且 `risk=safe` 无绑定 | 拒绝（`EVIDENCE_MISSING`）；`emphasize` 等其他 action 同样校验 |
 | 事实型绑定 `pending` 项 | 拒绝（`EVIDENCE_NOT_CONFIRMED`） |
 | 绑定他方向 id | 拒绝（`EVIDENCE_CROSS_PROJECT`） |
 | 块 `content_hash` 变化且未重绑 | 拒绝（`EVIDENCE_STALE`，AC-07-5） |
 | 非事实型（heading / layout）无绑定 | 允许 |
 | `avoid` 项标记 `approved` | 拒绝 |
 | 建议 `risk=needs_confirmation` 且无绑定 | 允许保存为草案，但不出现在正文 |
-| 快照冻结 | 修改档案项后历史简历 `evidence_snapshot_json` 不变（AC-07-6） |
+| 建议来源块 `approved + safe` | 同方向 / 岗位 / revision 且批准文本哈希一致时允许 |
+| 建议来源块 rejected / needs_confirmation / avoid / 未知 item | 拒绝（`EVIDENCE_NOT_CONFIRMED` / `EVIDENCE_MISSING`） |
+| 建议来源块跨方向 / 跨岗位 / 跨 revision | 拒绝（`EVIDENCE_CROSS_PROJECT` / `EVIDENCE_STALE`） |
+| 批准后修改建议文本但未重新审阅 | 文本哈希不符，拒绝（`EVIDENCE_STALE`） |
+| 快照冻结 | 修改档案项或建议后，历史简历的档案证据与建议来源 / 文本哈希不变（AC-07-6） |
 
 `zhipin::mask`：手机号、邮箱、URL、Markdown 链接、`www.`、`github.com/`、≥ 7 位数字、换行、201 字符（AC-10-2）。
 
@@ -1940,16 +2044,27 @@ flowchart LR
 | 场景 | 步骤 | 断言 |
 |---|---|---|
 | 锁冲突 | 采集任务运行中调用 `send_greeting(execute)` | 409 `BROWSER_BUSY`；mock ChromeDriver 调用计数 = 0（AC-10-11） |
-| 熔断持久化 | 触发 → 关闭并重新打开 DB → 预览 | 仍 `BREAKER_OPEN`；`reset` 后恢复且写审计（AC-10-12） |
-| 节流 | A 方向 execute 后立即在 B 方向 execute | 第二次 `THROTTLED`（跨方向合并，AC-10-4） |
-| 每日上限 | 10 次 execute 后第 11 次 | `DAILY_LIMIT` |
-| 确认拒绝 | 用户 abort；凭证重放 | DB 与平台无变化（AC-04-2、AC-10-1）；重放 → 410 |
+| 全部锁入口非阻塞 | 持锁时分别请求登录、采集、页面写预览 / 执行 | 均立即 409；无等待队列；预览无可执行票据；执行无平台 I/O（AC-02-5） |
+| 登录租约 | 登录运行超过 10 min，再完成 / 取消 / 超时 | 存活时续租不提前释放；终结后锁同步释放 |
+| 熔断持久化与分 scope | 触发 send → 重启 → 查 health / WS → reset(send) | send 仍为 open，page_write 不受影响；reason / tripped_at 不串 scope；reset 写审计（AC-10-12） |
+| 节流 | A 方向 execute 后立即在 B 方向 execute；分别覆盖 greeting → message 与 message → greeting | 第二次 `THROTTLED`（全账号、跨动作合并，AC-10-4）；message 不占每日招呼额度，换微信既不占每日额度也不改变该间隔 |
+| 每日上限 | 10 次已尝试招呼（含 unknown）后第 11 次 | `DAILY_LIMIT`；已尝试数不因 unknown / 崩溃回减 |
+| 确认状态 | Agent pending 重放；UI approve 后重放；reject 后再重放；consumed 重放 | 依次拒绝 / 成功 / 410 / 410；未批准与拒绝时 DB 和平台无变化（AC-04-2、AC-10-1） |
+| 尝试点前失败 | 锁 / 页面准备 / CONNECT 在 PUBLISH 前失败；already_* | attempt=`released`；间隔和招呼额度不占用；无自动重试 |
+| 尝试点后崩溃 | 在 attempted 落库后 kill Rust，模拟点击 / PUBLISH 结果未知并重启 | 转 `needs_manual_review`；保留该动作适用的预占；无自动重发 / 通道切换；人工刷新可补录 |
+| 核验结果映射 | 分别返回 verified / rejected / unverified（含换微信） | verified / rejected → `completed + result`；unverified → `needs_manual_review + result=unverified`；均不自动重试，人工刷新后补录 completed（AC-10-5、AC-10-6） |
+| reserved 崩溃 | reserved 落库后、尝试点前 kill Rust 并重启 | 转 `released`；不占额度，可由用户重新预览 |
+| closed 岗位 | preview 后把 live_status 改为 closed，再 execute | preview / execute 均拒绝 `JOB_CLOSED`；历史读取仍可用 |
+| Cookie 与账号 | A 桶空但 B 桶有 Cookie；B 登录另一 BOSS 账号 | A 返回 `COOKIE_NOT_READY` 且不回退 / 不熔断；B `BOSS_ACCOUNT_MISMATCH`，不换绑、不发送 |
+| 任务全局事件 | A 采集时切到 B；断开 `/ws/tasks` 后重连 | B 仍收到 A 进度；全局 seq 补偿 + current / history 校准，不与 Agent seq 混用 |
+| 孤儿任务 | DB 留 queued / running / stopping 后重启 | 全部 `failed(TASK_ORPHANED)`；不自动续跑；全局任务事件可见 |
 | Pi 崩溃恢复 | kill Pi → 重连 | `crashed` 5 s 内；`--session` 恢复；`get_messages` 可渲染（AC-04-5） |
 | 方向切换 | 切换 A → B | 旧 Pi 退出、新 Pi 启动；MCP 调用只返回 B（AC-01-3） |
 | 采集停止 | 运行中 `stop` | `stopped`；已入库 > 0（AC-02-3） |
 | 去重 | 同岗位两次采集 | `first_seen_at` 不变，`last_seen_at` 更新 |
 | 删除方向 | 删除后 | DB 记录与 `p_<id>` 目录不存在；路径越界返回 400（AC-01-2） |
-| 面试捕获 | mock Pi 输出带标记的回复 | `interview_messages` 新增一题（AC-08-1） |
+| 建议审阅闭环 | Agent 持旧草案，UI 改 decisions / rebind 后再生成 | `get_resume_suggestions` 返回最新 revision / decisions；非 approved + safe 项保存正文失败 |
+| 面试生命周期 | create 后未出首题；同 Pi 会话重复 create；注入旧 pi_session_id 标记 | 创建即 active；重复 `INTERVIEW_ACTIVE`；旧会话事件不入库（AC-08-7） |
 
 ### 14.4 AC → 测试映射（P0 抽样）
 
@@ -1957,13 +2072,13 @@ flowchart LR
 |---|---|---|
 | AC-01-1 · AC-01-3 | 集成 | 方向隔离 |
 | AC-01-2 | 集成 | 删除与路径校验 |
-| AC-02-2 · AC-02-3 · AC-02-5 · AC-02-6 | 集成（mock sidecar） | 采集任务 |
-| AC-04-1 · AC-04-2 · AC-04-4 · AC-04-5 | 集成（mock Pi） | Agent 往返 |
+| AC-02-2 · AC-02-3 · AC-02-5 · AC-02-6 · AC-02-8 ~ AC-02-10 | 集成（mock sidecar） | 采集 / 账号 / 锁 / 全局任务事件与孤儿对账 |
+| AC-04-1 · AC-04-2 · AC-04-4 ~ AC-04-6 | 集成（mock Pi） | Agent 往返与服务端确认状态 |
 | AC-06-1 · AC-06-2 | 基准 + 集成 | `JobFilter` 同源 |
-| AC-07-1 ~ AC-07-6 | 单测 + 集成 | `evidence` |
-| AC-08-1 · AC-08-5 | 集成 | 面试捕获 |
+| AC-07-1 ~ AC-07-8 | 单测 + 集成 | `evidence` / 稳定 item ID / 建议版本与文本哈希 |
+| AC-08-1 · AC-08-5 · AC-08-7 | 集成 | 面试 active 生命周期与 Pi 会话绑定捕获 |
 | AC-09-1 · AC-09-3 | 集成 | 环境检测 / 登录状态 |
-| AC-10-1 ~ AC-10-5 · AC-10-8 ~ AC-10-12 | 集成（mock ChromeDriver + mock wapi） | 沟通 |
+| AC-10-1 ~ AC-10-16 | 集成 + 故障注入（mock ChromeDriver / MQTT / wapi） | 沟通 / 保守预占 / closed / Cookie / 多岗位重新确认 |
 
 ---
 
@@ -1979,11 +2094,11 @@ flowchart LR
 - **后果**：编译单元少、迭代快；若 `zhipin::{mqtt,protocol}` 需要独立复用再拆 crate。
 - **PRD**：§6.1、§6.2。
 
-### ADR-002 30 个 MCP 工具全部 `exposure:"direct"`
+### ADR-002 31 个 MCP 工具全部 `exposure:"direct"`
 
 - **背景**：Pi 1.6.0 中 `--tools "mcp__bossagent__*"` 会把内置工具（含 `tool_search`）全部注销；`exposure:"deferred"` 的工具必须经 `tool_search` 才可达，二者组合会使 deferred 工具永久不可调用。
 - **候选**：(a) 部分 `deferred` + 保留 `tool_search`（需放宽 `--tools`，引入内置工具）；(b) 全部 `direct`。
-- **决定**：(b)。30 个工具的 schema 由 `schemars` 精简生成，上下文开销可接受；换来"工具面 = MCP 全集且仅 MCP"的简单不变量。
+- **决定**：(b)。31 个工具的 schema 由 `schemars` 精简生成，上下文开销可接受；换来"工具面 = MCP 全集且仅 MCP"的简单不变量。
 - **后果**：工具描述需精炼；新增工具时同步更新 `tool_router` 与 PRD §4.2。若未来 Pi 允许 `--tools` 与 `tool_search` 共存，可重新评估。
 - **PRD**：§4.1「工具暴露」「内置工具」、§4.2。
 
@@ -2016,23 +2131,23 @@ flowchart LR
 - **背景**：面试问答必须自动持久化（F-08），但 Rust 不解析自然语言、不依赖模型结构化输出。
 - **候选**：(a) 要求模型输出 JSON；(b) 扩展 `before_agent_start` 注入隐藏协议；(c) Skill 让模型在正文输出可见标记 `【第N题】【追问】【提示】【点评】`，扩展在 `message_end` 解析并 `appendEntry`，Rust 经 `entry_appended` 驱动状态机。
 - **决定**：(c)。标记对用户可见，跳题 / 乱序一眼可辨，UI 横幅 n/N 纠偏（PRD §9）。
-- **后果**：Skill 文案与解析器耦合，需契约测试；允许解析失败时回退为"整条消息记为回答"。
+- **后果**：Skill 文案与解析器耦合，需契约测试；无标记 assistant 消息回退为 `summary`，普通 user 消息记为 `answer`，UI 快捷动作按 REST 标注，禁止把 assistant 解析失败写成 candidate 回答。create_interview 成功即 active 并捕获 `pi_session_id`；Rust 只处理当前 `(project_id, pi_session_id)` 匹配的 active 面试，数据库部分唯一索引阻止同 Pi 会话并发面试。
 - **PRD**：§3.8、§4.3、§4.6。
 
-### ADR-007 浏览器锁在任务内部获取，页面写 `try_acquire` → 409
+### ADR-007 浏览器锁全部非阻塞，任务内部获取
 
-- **背景**：登录 / 采集 / 页面写共用一个 Chrome 登录身份；锁冲突不得排队（PRD §6.5）。
-- **候选**：(a) 队列化锁；(b) 任务内部 `acquire().await`，页面写 `try_acquire()` 失败即 409。
-- **决定**：(b)。预览与执行各 `try_acquire` 一次；执行失败作废票据。
-- **后果**：用户在采集期间需等待任务结束再发起招呼；UI 明示"浏览器被采集占用"。
+- **背景**：登录 / 采集 / 页面写共用一个 Chrome 登录身份；锁冲突不得排队（PRD §6.5）。仅页面写非阻塞而任务可等待，会形成隐式队列和不可预测的启动时间。
+- **候选**：(a) 队列化锁；(b) 任务内部 `acquire().await`，页面写 `try_acquire()`；(c) 全部 `try_acquire()` 失败即 409。
+- **决定**：(c)。登录、采集、页面写预览与执行均不等待；预览成功后立即释放，执行重新获取，失败作废票据。登录锁租约随任务续期，任务守卫负责终结释放。
+- **后果**：锁行为对 UI 一致且可预测；用户在采集期间需等待任务结束再发起招呼；UI 明示"浏览器被采集占用"。
 - **PRD**：§3.0、§6.5、AC-02-5、AC-10-11。
 
-### ADR-008 确认票据内存态，仅熔断 / 节流状态持久化
+### ADR-008 确认票据内存态，服务端强制批准状态
 
-- **背景**：票据 TTL 10 分钟、一次性；熔断与节流必须跨重启（F-10-10、AC-10-12）。
-- **候选**：(a) 票据入表；(b) 内存态 + 审计记录。
-- **决定**：(b)。重启后旧票据 → 410，UI 提示重新发起（与 PRD §3.4 既有 UX 一致）。
-- **后果**：无需清理过期行；多实例不共享（单机单实例，无此需求）。
+- **背景**：票据 TTL 10 分钟、一次性；Agent 可看到 confirmationId，若“自然语言同意”即可重放，就不是可靠的人在回路。熔断、节流与平台写尝试必须跨重启（F-10-10、AC-10-12）。
+- **候选**：(a) 票据全部入表；(b) 内存票据 + 审计 + 持久化平台写尝试；(c) 内存票据且仅凭重放执行。
+- **决定**：(b)。服务端状态机为 `pending → approved → consumed` 或 `pending → rejected`；approve / reject 只暴露给运行时令牌保护的 UI REST。Agent 在 pending 重放失败。重启后旧票据 → 410，UI 提示重新发起；平台写 attempted 由 ADR-017 独立持久化。
+- **后果**：拒绝立即生效，过期票据无需清理；多实例不共享（单机单实例，无此需求）。所有写入口必须调用同一状态机，不得另设“模型已同意”捷径。
 - **PRD**：§4.5。
 
 ### ADR-009 渲染进程令牌由主进程 `webRequest` 注入并校验 `Origin` / `Host`
@@ -2056,7 +2171,7 @@ flowchart LR
 - **背景**：BossKit 原生 Rust 只覆盖招聘者侧 `publish_mqtt`；求职者侧 greet / send / history 实际经 Python `zhipin_transport.py`（paho-mqtt + iv8 解 code 37）。Windows Chrome Cookie 为 DPAPI + AES-GCM。
 - **候选**：(a) 复用 BossKit Python helper（引入第二个 Python 进程与 Node 求解依赖）；(b) Rust 以 `tokio-tungstenite + rustls` 移植 MQTT CONNECT / PUBLISH，历史经 reqwest；Cookie 由 sidecar 导出；不内置挑战求解。
 - **决定**：(b)。平台返回 code 37（需挑战）按风控处理 → `send` scope 熔断。
-- **后果**：可行性需在 M4 首周 spike 验证（§16）；备选通道为页面输入框发送（WebDriver）。
+- **后果**：可行性需在 M4 首周 spike 验证（§16）；Cookie 按方向分桶并绑定统一 BOSS 账号。备选通道为页面输入框发送（WebDriver），但只能在真实尝试点前选择，不能在 PUBLISH 后自动回退。
 - **PRD**：§6.5、§9。
 
 ### ADR-012 页面动作按 `boss_job_id` 定位，`execute/async` 事件驱动等待，不随机化 UA
@@ -2064,7 +2179,7 @@ flowchart LR
 - **背景**：mcp-boss-zp 以卡片序号定位，列表刷新后序号漂移会点错目标；纯轮询等待慢且易误判；BossFlow `_build_options` 随机化 UA / 窗口与 F-10-11 冲突。
 - **候选**：(a) 序号定位 + 固定 sleep；(b) `a[href*='/job_detail/<boss_job_id>']` 定位 + MutationObserver `execute/async` 等待 + 详情面板 `jobId` 对齐校验；sidecar 保留随机延迟与 `AutomationControlled`，去掉 UA / 窗口随机化。
 - **决定**：(b)。
-- **后果**：页面结构变化只需改 `scripts.rs` 常量；多选择器兜底（BossKit 策略）。
+- **后果**：页面结构变化只需改 `scripts.rs` 常量；多选择器兜底（BossKit 策略）。WebDriver 会话只能在尝试点前重建，真实点击后失联不得重试。
 - **PRD**：§3.2「节奏」、§6.5、AC-02-6、AC-10-10。
 
 ### ADR-013 粗评分在入库时与档案确认后各执行一次
@@ -2077,19 +2192,59 @@ flowchart LR
 
 ### ADR-014 `V1__baseline.sql` 一次落地全部表
 
-- **背景**：PRD §5.2 共 15 张表。
+- **背景**：PRD §5.2 共 16 张表（含平台写尝试表）。
 - **候选**：(a) 按里程碑逐步加表；(b) V1 全量 + 后续增量。
 - **决定**：(b)。避免早期迁移分叉；M0 即锁定索引与约束。
 - **后果**：M0 工作量前置；后续改表必须走 `Vn__`。
 - **PRD**：§5.2。
 
-### ADR-015 UI 发起的平台写操作走 REST `preview` / `execute`，与 MCP 共用服务层
+### ADR-015 UI 平台写走 REST `preview` / `execute`，与 MCP 共用确认状态和全局执行器
 
-- **背景**：PRD §3.9 允许用户从岗位详情发起默认招呼、发送单条消息、换微信；同一套校验（内容、节流、熔断、锁、确认、核验、审计）必须在两条入口上完全一致。
-- **候选**：(a) UI 动作由 Rust 直接执行（跳过确认卡片）；(b) REST `…/preview` 返回与 MCP 相同结构的确认预览，UI 渲染确认卡片，再调 `…/execute {confirmation_id}`；两者调用与 MCP 工具相同的 `services::messaging` 函数与 `ConfirmationStore`。
-- **决定**：(b)。
-- **后果**：平台写只有一条实现路径；UI 多一次往返；票据对 REST 与 MCP 通用（同一指纹算法）。
+- **背景**：PRD §3.9 允许用户从岗位详情发起默认招呼、发送单条消息、换微信；内容、账号、节流、熔断、锁、确认、预占、核验与审计必须在两条入口上完全一致。
+- **候选**：(a) UI 动作由 Rust 直接执行（跳过确认卡片）；(b) REST 与 MCP 各自编排 preview / 用户确认 / execute，但共用 `ConfirmationStore` 与 `messaging::PlatformWriteExecutor`；(c) REST / MCP 各自实现发送流程。
+- **决定**：(b)。MCP 与 UI 平台写都先经独立 REST approve，再分别由 Agent replay 或 UI REST execute 执行；未经 approve 的 execute 同样失败。两条入口最终只能进入同一个全局执行器。
+- **后果**：平台写只有一条实现路径；preview 与用户等待期间不持执行器锁；票据使用同一状态机与指纹算法，UI 多一次往返。
 - **PRD**：§3.9、§4.5、§6.5。
+
+### ADR-016 全方向统一 BOSS 账号，Cookie 按方向隔离
+
+- **背景**：节流与熔断需要保护真实平台账号；若 CookieJar 跨方向共享或任意换绑，会把 A 方向的身份用于 B 方向发送，并绕过账号级限制。
+- **候选**：(a) 全局 Cookie 单桶；(b) 各方向独立账号与独立限流；(c) 全方向绑定同一稳定 BOSS 账号 ID，Cookie 与 Chrome profile 仍按方向分桶。
+- **决定**：(c)。首次登录写 `boss.account_id`；后续登录与平台写预检均经权威用户信息核对，不匹配拒绝换绑。`CookieJar[project_id]` 不向其他方向回退。
+- **后果**：方向间不会混用身份；所有方向共享节流、每日招呼额度与熔断。重启后内存 Cookie 丢失，需轻量刷新，不能仅凭 Chrome profile 执行发送。
+- **PRD**：§3.0、§3.9、§4.5、§6.5、F-10-06。
+
+### ADR-017 全局平台写执行器与持久化保守预占
+
+- **背景**：REST / MCP 并发、PUBLISH 或点击后崩溃，会在“平台已执行、业务未计数”窗口造成重启后重复发送。
+- **候选**：(a) 只在成功后计数；(b) 内存锁 + 成功后计数；(c) 全局执行器 + `platform_write_attempts` 持久化 reserved / attempted + 启动对账。
+- **决定**：(c)。真实点击 / PUBLISH 前以事务写 attempted 和额度；尝试点前可 released，点后无论结果是否未知都保留额度、不得换通道或自动重试。遗留 attempted 转 `needs_manual_review`。
+- **后果**：宁可少发也不重发；UI 需提供人工核对入口。执行器只在 execute 阶段串行，preview 与等待用户不占锁。
+- **PRD**：§3.9、§4.5、F-10-04 ~ F-10-06、F-10-10。
+
+### ADR-018 建议读取工具与 `suggestion_item_id` 审阅闭环
+
+- **背景**：Agent 可能基于 UI 审阅前的旧草案生成定制简历，数组下标 rebind 也无法可靠关联编辑项。
+- **候选**：(a) 信任对话中的 decisions；(b) 新增 `get_resume_suggestions`，以稳定 item ID 和 revision 重新读取，并在保存正文时服务端复核。
+- **决定**：(b)。建议来源块携带 `suggestion_item_id`；保存时强制同方向、同岗位、同版本、`approved + safe` 和批准文本哈希一致，证据快照记录建议来源。
+- **后果**：工具数变为 31（16 读 + 15 写）；rejected / needs_confirmation / avoid / 跨版本项无法进入正文；Agent 需在 UI 审阅后重新读取。
+- **PRD**：§3.7、§4.2、F-07-03 ~ F-07-06、AC-07。
+
+### ADR-019 全局任务事件通道与孤儿任务对账
+
+- **背景**：方向 Agent WS 在切方向时重连，会丢后台任务进度；旧进程遗留 running 任务若直接恢复，会持有不存在的 sidecar 句柄。
+- **候选**：(a) 任务事件继续复用方向 Agent WS；(b) 独立 `/ws/tasks` 全局序号 / 缓冲 / 快照；启动将孤儿任务标失败。
+- **决定**：(b)。任务事件携带 task_id / project_id / status 与全局 seq；重连用事件接口和 current / history 补偿。queued / running / stopping 孤儿统一 `failed(TASK_ORPHANED)`，不自动续跑。
+- **后果**：切方向不影响任务通知；两个事件序号域明确分离；用户可从历史任务查看中断原因并显式重新发起。
+- **PRD**：§3.1、§4.6、F-02-03 / 04、§6.4。
+
+### ADR-020 Pi 新建会话与 health 使用权威完成信号
+
+- **背景**：`new_session` 不保证产生 entry / session_info 事件；health 自定义命令的 `disposition:"handled"` 不会产生 agent run，因此等待 `agent_settled` 会超时；`get_state` 也不返回工具列表。
+- **候选**：(a) 统一等待 `agent_settled`；(b) new_session 等 RPC 成功 + `get_state` 新 sessionFile / sessionId 后重扫，health 等 `bossagent.health` 的 `entry_appended`。
+- **决定**：(b)。health 工具数只从扩展自定义条目读取。
+- **后果**：消除不必然事件的死等；SessionIndex 与设置页工具数都有可测试的权威来源。
+- **PRD**：§4.1「会话」「健康检查」、§4.6、§9。
 
 ---
 
@@ -2126,13 +2281,13 @@ flowchart LR
 
 | 里程碑 | 新增模块（§5.1） | 接口子集（§9） | Skills | 验证 |
 |---|---|---|---|---|
-| **M0 脚手架打通** | `config` `error` `state` `bus` `storage{db,migrations,repos/projects}` `workspace` `api{auth,rest/health,rest/projects,ws}` `agent{pi_proc,rpc_client,events}` `mcp{mod,context,envelope,tools/projects}`；Electron 主进程 + 聊天 UI；`worker.py` 的 `ping` | `GET /api/health` · projects CRUD · `POST /api/agent/prompt` `abort` `restart` · `GET /api/agent/state` · `/ws/agent` · MCP `list_projects` `get_project` | — | PRD §8 M0 退出标准 |
-| **M1 采集与岗位库** | `tasks{sidecar,collection,login}` `browser_lock` `zhipin::{cookies,filters}` `jobs{query,normalize}` `scoring::coarse` `api/rest/{tasks,jobs,login}` | tasks · login-state · jobs · filters/meta · MCP `get_login_state` `get_task_status` `request_login` `start_collection` `stop_collection` `search_jobs` `get_job` | `job-search` | 对话发起采集 → 推荐 |
+| **M0 脚手架打通** | `config` `error` `state` `bus` `storage{db,migrations,repos/projects}` `workspace` `audit` 基础 `api{auth,rest/{health,projects,confirmations},ws}` `agent{pi_proc,rpc_client,events}` `mcp{mod,context,confirm,envelope,tools/projects}`；Electron 主进程 + 聊天 UI；`worker.py` 的 `ping` | `GET /api/health` · projects CRUD · confirmations approve / reject · `POST /api/agent/prompt` `abort` `restart` · `GET /api/agent/state` · `/ws/agent` · MCP `list_projects` `get_project` `create_project` | — | pending / approve / replay / consumed；reject 不可执行且留审计；PRD §8 M0 |
+| **M1 采集与岗位库** | `tasks{sidecar,collection,login}` `browser_lock` `zhipin::{cookies,filters}` `jobs{query,normalize}` `scoring::coarse` `api/rest/{tasks,jobs,login}`；`TaskEventBus` 与启动孤儿对账 | tasks · current/stop · `/ws/tasks` · login-state · jobs · filters/meta · MCP `update_project_config` `get_login_state` `get_task_status` `request_login` `start_collection` `stop_collection` `search_jobs` `get_job` | `job-search` | 统一账号 / Cookie 隔离、全部锁 409、切方向任务事件、孤儿对账；对话发起采集 → 推荐 |
 | **M2 简历与匹配** | `resumes::parser` `profile` `scoring::profile_summary` `evidence` `api/rest/{resumes,profile}` | resumes · profile · MCP `get_resume` `get_profile` `upsert_profile_items` `confirm_profile_items` `list_candidates` `set_candidate_status` | `resume-match` | 上传 → 确认 → 画像 |
-| **M3 定制简历** | `resumes::{suggestions,tailored}` `api/rest/{suggestions,tailored}` | suggestions · tailored · MCP `save_resume_suggestions` `save_tailored_resume` `list_tailored_resumes` `get_tailored_resume` | `tailor-resume` | 可追溯定制简历 |
-| **M4 单目标沟通与换微信** | `conversations` `zhipin::{mqtt,protocol,history,mask,throttle,breaker}` `browser::{instance,webdriver,scripts,greet,wechat}` `mcp::confirm` 完整 `api/rest/{conversations,messaging}` `env_detect`（ChromeDriver） | conversations · greeting / message / wechat preview+execute · settings breaker · MCP `get_conversation` `list_conversations` `send_greeting` `send_message` `exchange_wechat` | `hr-communication` | 招呼 → 消息 → 核验；换微信；锁冲突与熔断恢复 |
-| **M5 模拟面试** | `interviews::{capture,report}` `agent::extension_ui` `api/rest/interviews` | interviews · MCP `create_interview` `finish_interview` `list_interviews` `get_interview` | `mock-interview` | 8 题技术面 + 报告 |
-| **M6 打磨与发布** | `audit` 完整 `api/rest/{settings,audit}` 打包 | settings 全量 · audit · diagnostics | — | 干净机器安装包跑通 M0–M5 |
+| **M3 定制简历** | `resumes::{suggestions,tailored}` `api/rest/{suggestions,tailored}`；稳定 item ID / revision 与建议证据校验 | suggestions · 按 item ID decisions / rebind · tailored · MCP `get_resume_suggestions` `save_resume_suggestions` `save_tailored_resume` `list_tailored_resumes` `get_tailored_resume` | `tailor-resume` | UI 审阅后重读；approved + safe / 同版本 / 文本哈希闭环；可追溯定制简历 |
+| **M4 单目标沟通与换微信** | `messaging::PlatformWriteExecutor` `conversations` `zhipin::{mqtt,protocol,history,mask,throttle,breaker}` `browser::{instance,webdriver,scripts,greet,wechat}`；`platform_write_attempts` 预占 / 对账；`api/rest/{conversations,messaging}` `env_detect`（ChromeDriver） | conversations · greeting / message / wechat preview + approve + execute · settings breaker · MCP `get_conversation` `list_conversations` `send_greeting` `send_message` `exchange_wechat` | `hr-communication` | 招呼 → 消息 → 核验；换微信；锁冲突、closed 禁写、尝试点故障注入、崩溃对账与分 scope 熔断恢复 |
+| **M5 模拟面试** | `interviews::{capture,report}` `agent::extension_ui` `api/rest/interviews`；active 部分唯一索引与 Pi 会话匹配捕获 | interviews · MCP `create_interview` `finish_interview` `list_interviews` `get_interview` | `mock-interview` | 创建即 active；重复创建失败；8 题技术面 + 报告；跨会话不串写 |
+| **M6 打磨与发布** | `audit` 查看 UI · `api/rest/{settings,audit}` 完整 · 打包 | settings 全量 · audit · diagnostics | — | 干净机器安装包跑通 M0–M5；全量冒烟 31 = 16 读 + 15 写 |
 
 ---
 
@@ -2149,7 +2304,7 @@ flowchart LR
 | `prompt` | `message` | `{disposition: started\|queued\|handled}` | 用户消息、确认同意文案、斜杠命令 |
 | `steer` / `follow_up` | `message` | 同上 | 流式中补充 / 排队（预留） |
 | `abort` | — | 等空闲后响应 | 停止生成 |
-| `get_state` | — | `{sessionFile, sessionId, sessionName, isStreaming, model…}` | 就绪判定、恢复、health |
+| `get_state` | — | `{sessionFile, sessionId, sessionName, isStreaming, model…}` | 就绪判定、恢复、new_session 后确认；不返回工具数 |
 | `get_messages` | — | 消息数组 | 重连 / 切换后渲染历史 |
 | `get_available_models` / `set_model` | `{provider, modelId}` | 模型列表 / 新状态 | 设置页 |
 | `get_commands` | — | 命令列表（`source:"skill"`） | 斜杠菜单 |
@@ -2214,11 +2369,11 @@ flowchart LR
 |---|---|---|---|
 | `log` | `seq` `level` `message` | `keyword` `city` | 任务日志环 + 文件 |
 | `progress` | `seq` `keyword` `keyword_index` `keyword_total` `city` `city_index` `city_total` `collected` `added` | `scrolls` | `task.update` 事件 |
-| `jobs_batch` | `seq` `items[]` | — | 清洗后 upsert（`boss_job_id` 必填） |
-| `login_state` | `seq` `state`（ok / expired / unknown） | `cookie_expires_at` | `settings login.cookie_expires_at` |
-| `cookies` | `seq` `items[{name,value,domain,expires_at}]` | — | 内存 `CookieJar` |
+| `jobs_batch` | `seq` `items[]` | — | Rust 最终校验 / 薪资解析 / similarity_key / upsert（`boss_job_id` 必填） |
+| `login_state` | `seq` `state`（ok / expired / unknown） | `cookie_expires_at` | `settings login.cookie_expires_at.<project_id>` |
+| `cookies` | `seq` `items[{name,value,domain,expires_at}]` | — | 当前方向 `CookieBucket`；绑定统一账号，不跨方向回退 |
 | `done` | `seq` `id` `stats{collected,added,detail_fetched,stopped}` | `partial_file` | 任务 → done / stopped |
-| `error` | `seq` `id` `code` `message` | `detail` | 任务 → failed；`VERIFY_PAGE` → 熔断 |
+| `error` | `seq` `id` `code` `message` | `detail` | 任务 → failed；采集 / 登录 `VERIFY_PAGE` 只提示人工处理，不触发平台写 breaker |
 | `ocr_result` | `seq` `id` `text` | `pages` | 写 `raw_text_path` |
 
 **`jobs_batch.items[]` 字段**：`boss_job_id`(string, 必填) · `title` · `company` · `city` · `district` · `salary` · `exp` · `edu` · `desc`（≤ 200 KB）· `url` · `security_id` · `skills[]` · `welfare[]` · `brand{industry,scale,stage}` · `hr{name,title}` · `live_status`（open / closed / unknown）· `raw{}`（≤ 64 KB，可裁剪）。
@@ -2241,11 +2396,16 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 | `TASK_RUNNING` | 409 | 单槽队列占用 | 启动任务 | 指向运行中任务（AC-02-5） |
 | `BROWSER_BUSY` | 409 | 浏览器锁被占 | 页面写 / 登录 / 采集 | "浏览器被采集占用"（AC-10-11） |
 | `CONFIRMATION_MISMATCH` | 409 | 重放参数指纹不一致 | 写工具 / execute | 要求重新预览 |
+| `CONFIRMATION_NOT_APPROVED` | 409 | 票据仍为 pending，未经独立 UI REST approve | MCP replay / REST execute | 等待 UI 批准；不得写入 |
 | `CONFIRMATION_REQUIRED` | 428 | 首次调用写工具 | 写工具 / execute | 渲染确认卡片 |
-| `CONFIRMATION_GONE` | 410 | 票据过期 / 已用 / 未知 | 写工具 / execute | "已过期，请重新发起" |
+| `CONFIRMATION_GONE` | 410 | 票据过期 / 已拒绝 / 已用 / 未知（含重启后的内存票据） | 写工具 / execute | "已失效，请重新发起" |
 | `CONVERSATION_NOT_FOUND` | 409 | 无会话岗位调用 `send_message` | send_message | 提示先发默认招呼（AC-10-3） |
-| `COOKIE_EXPIRED` | 409 | 登录态失效 / Cookie 未导出 | 采集、发送预览 | 引导重新登录（AC-09-3） |
-| `VERIFY_PAGE` | 409 | 落在验证页 | 采集、页面动作 | 熔断 + 横幅（AC-10-7） |
+| `JOB_CLOSED` | 409 | 岗位 `live_status=closed` 的平台写预览或执行 | 所有平台写 | 停止写入；历史读取不受影响 |
+| `INTERVIEW_ACTIVE` | 409 | 当前 Pi 会话已有 active 面试 | create_interview | 继续或结束当前面试后再创建 |
+| `BOSS_ACCOUNT_MISMATCH` | 409 | 方向登录账号与全局统一账号不同 | 登录 / 平台写预检 | 切回原账号；禁止自动换绑 |
+| `COOKIE_NOT_READY` | 409 | 当前方向内存 Cookie 未导出或已本地判定过期 | 平台写预览 | 引导刷新登录；不记 rejected、不熔断 |
+| `COOKIE_EXPIRED` | 409 | 平台读取确认登录态失效 | 采集、历史读取、平台写预检 | 引导重新登录（AC-09-3）；不记平台发送 rejected |
+| `VERIFY_PAGE` | 409 | 落在验证页 | 采集 / 登录 / 平台写页面动作 | 采集 / 登录终结或暂停任务并提示人工处理；平台写按对应 scope 熔断 + 横幅（AC-10-7） |
 | `THROTTLED` | 429 | 小于最小发送间隔 | 发送 | 显示剩余等待秒数（AC-10-4） |
 | `DAILY_LIMIT` | 429 | 当日新招呼达上限 | 招呼 | 显示次日恢复 |
 | `EVIDENCE_MISSING` | 422 | 事实型内容无绑定 | 建议保存 / 定制简历保存 | 标记 `needs_confirmation`（AC-07-1） |
@@ -2253,7 +2413,7 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 | `EVIDENCE_CROSS_PROJECT` | 422 | 绑定项属于其他方向 | 同上 | 拒绝 |
 | `EVIDENCE_STALE` | 422 | 编辑后 `content_hash` 变化且未重绑 | 定制简历保存 | 要求重新绑定（AC-07-5） |
 | `PARSE_FAILED` | 422 | 简历解析失败 | 上传 | 提示格式 / OCR |
-| `PLATFORM_UNAVAILABLE` | 502 | 平台 / 浏览器不可用（非风控） | 发送、页面动作 | 不熔断，提示重试 |
+| `PLATFORM_UNAVAILABLE` | 502 | 平台 / 浏览器不可用（非风控） | 发送、页面动作 | 不熔断；仅尝试点前可重新预览，点后人工核对 |
 | `PLATFORM_REJECTED` | 502 | 平台拒绝（含 code 7 / 身份不匹配 / 挑战） | 发送 | 熔断（F-10-10） |
 | `BREAKER_OPEN` | 503 | 对应 scope 已熔断 | 发送、页面动作 | 指向设置页解除（AC-10-12） |
 | `PI_UNAVAILABLE` | 503 | Pi 未运行且重启失败 | 对话、切换方向 | "Agent 未就绪"（含安装指引） |
@@ -2261,7 +2421,7 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 | `CHROMEDRIVER_UNAVAILABLE` | 503 | ChromeDriver 不可达或版本不匹配 | 页面动作 | 环境检测指引（AC-10-7） |
 | `INTERNAL` | 500 | 未分类错误 | — | 通用 + 日志 ID |
 
-非错误结果（`ok:true` + `data.status`）：`already_greeted`（AC-10-9）· `already_exchanged`（AC-10-6）· `skipped_button_state` · `unverified` · `message_verified` · `already_sent`。
+非错误结果（`ok:true` + `data.status`）：`already_greeted`（AC-10-9）· `already_exchanged`（AC-10-6）· `skipped_button_state` · `unverified` · `message_verified` · `exchange_verified` · `already_sent` · `rejected`（平台业务拒绝，执行流程终结并触发相应熔断；协议调用本身有结构化结果）。任务终态附加错误码 `TASK_ORPHANED` 仅用于启动对账，不代表用户本次请求失败。
 
 ---
 
@@ -2305,11 +2465,11 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 |---|---|---|---|---|
 | `job-search` | `search_jobs` `get_job` `get_task_status` `get_login_state` `list_projects` | `start_collection` `request_login` `set_candidate_status` | — | §3.2、§3.6 |
 | `resume-match` | `get_profile` `get_resume` `search_jobs` `get_job` | `upsert_profile_items` `confirm_profile_items` `set_candidate_status` | — | §3.5 |
-| `tailor-resume` | `get_job` `get_profile` `list_tailored_resumes` `get_tailored_resume` | `save_resume_suggestions` `save_tailored_resume` | — | §3.7 |
-| `hr-communication` | `get_conversation` `list_conversations` `get_job` | `send_greeting` `send_message` `exchange_wechat` | 节流 · 熔断 · 锁 · 全文绑定 · 核验 · 审计 | §3.9 |
+| `tailor-resume` | `get_job` `get_profile` `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume` | `save_resume_suggestions` `save_tailored_resume` | — | §3.7 |
+| `hr-communication` | `get_conversation` `list_conversations` `get_job` | `send_greeting` `send_message` `exchange_wechat` | 统一账号 · 全局执行器 · 保守预占 · 节流 · 熔断 · 锁 · 全文绑定 · 核验 · 审计 | §3.9 |
 | `mock-interview` | `get_job` `get_profile` `list_interviews` `get_interview` | `create_interview` `finish_interview` | — | §3.8 |
 
-矩阵解读：读工具 `readOnlyHint=true`，直接执行；写工具首次调用返回 `CONFIRMATION_REQUIRED` 预览；平台写工具额外标 `destructiveHint=true` 并经 §11.6 全部层。
+矩阵解读：读工具 `readOnlyHint=true`，直接执行；写工具首次调用返回 `CONFIRMATION_REQUIRED` 的 pending 预览，只有 UI REST approve 后才允许 Agent 重放；平台写工具额外标 `destructiveHint=true` 并经 §11.6 全部层。`tailor-resume` 必须在审阅后重新读取建议，多岗位沟通不得内部排队，每个岗位重新预览确认。
 
 ---
 
@@ -2318,27 +2478,29 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 | 键 | 类型 | 作用域 | 默认 | 校验 | 说明 |
 |---|---|---|---|---|---|
 | `current_project` | int | 全局 | — | 必须存在 | 当前方向 |
+| `boss.account_id` | string | 全局 | — | 首次登录后不可由设置 API 修改 | 全方向统一 BOSS 账号稳定 ID |
 | `project.<id>.model` | string | 方向 | — | `provider/modelId` 须在 `get_available_models` 中 | Pi 启动 `--model` |
-| `throttle.min_interval_s` | int | 全局 | 60 | 30–3600 | 账号级最小发送间隔（PRD §10-9） |
-| `throttle.daily_greetings` | int | 全局 | 10 | 1–50 | 全局每日新招呼上限 |
-| `throttle.last_send_ts` | string | 全局 | — | ISO 8601 | 最近一次发送 |
-| `throttle.greeting_count.<yyyy-mm-dd>` | int | 全局 | — | ≥ 0 | 当日计数；> 30 天的键启动时清理 |
-| `breaker.send` | bool | 全局 | false | — | MQTT 发送 / 招呼 scope |
-| `breaker.page_write` | bool | 全局 | false | — | 页面动作 scope |
-| `breaker.reason` | string | 全局 | — | 枚举文本 | 熔断原因 |
-| `breaker.tripped_at` | string | 全局 | — | ISO 8601 | |
+| `throttle.min_interval_s` | int | 全局 | 60 | 30–3600 | 招呼 / 消息共用的账号级最小尝试间隔；换微信不占此额度（PRD §10-9） |
+| `throttle.daily_greetings` | int | 全局 | 10 | 1–50 | 全局每日新招呼尝试上限 |
+| `throttle.last_send_ts` | string | 全局 | — | ISO 8601 | 最近一次 greeting / message 越过各自尝试点的时间；exchange_wechat 不更新（沿用键名） |
+| `throttle.greeting_count.<yyyy-mm-dd>` | int | 全局 | — | ≥ 0 | 当日已尝试新招呼数；> 30 天的键启动时清理 |
+| `breaker.send.open` | bool | 全局 | false | — | MQTT 发送 / 招呼 scope |
+| `breaker.send.reason` | string | 全局 | — | 枚举文本 | send 熔断原因 |
+| `breaker.send.tripped_at` | string | 全局 | — | ISO 8601 | send 触发时间 |
+| `breaker.page_write.open` | bool | 全局 | false | — | 页面动作 scope |
+| `breaker.page_write.reason` | string | 全局 | — | 枚举文本 | page_write 熔断原因 |
+| `breaker.page_write.tripped_at` | string | 全局 | — | ISO 8601 | page_write 触发时间 |
 | `chromedriver.port` | int | 全局 | 9515 | 1024–65535 | |
 | `chromedriver.path` | string | 全局 | 自动检测 | 文件存在（可执行） | |
-| `login.cookie_expires_at` | string | 方向 | — | ISO 8601 | 登录状态展示 |
+| `login.cookie_expires_at.<project_id>` | string | 方向 | — | ISO 8601 | 当前方向 Cookie 登录状态展示 |
 | `filters.meta.cache_json` | string | 全局 | 内置回退（V2 seed） | JSON | 筛选项缓存（12 h） |
 | `filters.meta.fetched_at` | string | 全局 | — | ISO 8601 | |
 | `mcp.external_token_hash` | string | 全局 | — | sha256 hex | 外部客户端 token（P1） |
-| `agent.last_session.<id>` | string | 方向 | — | 文件存在 | 上次会话文件，用于 `--session` |
 | `schema_version` | int | 全局 | 迁移写入 | — | 诊断用 |
 | `ui.locale` | string | 全局 | `zh-CN` | 枚举 | 12.4 |
 | `ui.theme` | string | 全局 | `system` | `light` / `dark` / `system` | 12.4 |
 
-写入规则：`PUT /api/settings` 按键校验类型与范围，越界 → `VALIDATION`；`breaker.*` 只能经 `POST /api/settings/breaker/reset` 清除（写审计）；`throttle.*` 的调整不追溯已发生的发送。
+写入规则：`PUT /api/settings` 按键校验类型与范围，越界 → `VALIDATION`；`boss.account_id`、`throttle.last_send_ts`、`throttle.greeting_count.*` 由服务端维护，设置 API 不可改写；`breaker.*` 只能经 `POST /api/settings/breaker/reset` 清除对应 scope 的 open（写审计）；`throttle.min_interval_s / daily_greetings` 的调整不追溯已发生的尝试。
 
 ---
 
