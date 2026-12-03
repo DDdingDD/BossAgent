@@ -9,16 +9,16 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use bossagent_backend::agent::PiStatus;
 use bossagent_backend::bus::{EventBus, KIND_AGENT_EVENT, KIND_PI_STATE};
 use bossagent_backend::state::AppState;
-use bossagent_backend::test_support::{app, headers, oneshot, request};
+use bossagent_backend::test_support::{app, oneshot, request};
+use common::ws::{connect, recv_json, upgrade_headers, ws_request};
 use common::*;
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use futures_util::SinkExt;
+use serde_json::json;
+use tokio_tungstenite::tungstenite::Message;
 
 const TOKEN: &str = "test-token";
 
@@ -43,54 +43,6 @@ async fn spawn_server(scenario: &str, bus: Option<EventBus>) -> Server {
         axum::serve(listener, srv).await.unwrap();
     });
     Server { _dir: dir, state, port, handle }
-}
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-/// 真实握手请求：传入 `Request` 时 tungstenite 原样发送，需自行带齐握手头。
-fn ws_request(port: u16, path: &str, token: Option<&str>) -> Request<()> {
-    let builder = Request::builder()
-        .uri(format!("ws://127.0.0.1:{port}{path}"))
-        .header(header::HOST, format!("127.0.0.1:{port}"))
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::UPGRADE, "websocket")
-        .header(header::SEC_WEBSOCKET_VERSION, "13")
-        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
-    let builder = match token {
-        Some(t) => builder.header("X-BossAgent-Token", t),
-        None => builder,
-    };
-    builder.body(()).unwrap()
-}
-
-async fn connect(port: u16, path: &str) -> anyhow::Result<Ws> {
-    let (ws, _) = tokio_tungstenite::connect_async(ws_request(port, path, Some(TOKEN))).await?;
-    Ok(ws)
-}
-
-async fn recv_json(ws: &mut Ws) -> Value {
-    let deadline = Duration::from_secs(10);
-    loop {
-        let msg = tokio::time::timeout(deadline, ws.next())
-            .await
-            .expect("ws frame before deadline")
-            .expect("stream open")
-            .expect("ws frame ok");
-        match msg {
-            Message::Text(text) => return serde_json::from_str(text.as_str()).expect("frame is json"),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            other => panic!("unexpected frame {other:?}"),
-        }
-    }
-}
-
-fn upgrade_headers(host: &str, token: Option<&str>) -> HeaderMap {
-    let mut h = headers(token, host);
-    h.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-    h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    h.insert("sec-websocket-version", HeaderValue::from_static("13"));
-    h.insert("sec-websocket-key", HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="));
-    h
 }
 
 #[tokio::test]
@@ -152,7 +104,7 @@ async fn stream_starts_with_snapshot_then_forwards_filtered_events() {
     st.pi.start_current(st).await.unwrap();
     wait_status(st, PiStatus::Ready).await;
 
-    let mut ws = connect(server.port, &format!("/ws/agent?project_id={}", p1.id)).await.expect("connect");
+    let mut ws = connect(server.port, &format!("/ws/agent?project_id={}", p1.id), TOKEN).await.expect("connect");
     // 1. 首帧：pi.state 快照（seq = 最新全局 seq）
     let first = recv_json(&mut ws).await;
     assert_eq!(first["kind"], json!(KIND_PI_STATE));
@@ -211,7 +163,7 @@ async fn stream_starts_with_snapshot_then_forwards_filtered_events() {
 
     // 4. 客户端关闭 → 服务端任务结束（无 panic）；不带 project_id 的连接照常拿到快照
     ws.close(None).await.ok();
-    let mut plain = connect(server.port, "/ws/agent").await.expect("connect");
+    let mut plain = connect(server.port, "/ws/agent", TOKEN).await.expect("connect");
     let snap = recv_json(&mut plain).await;
     assert_eq!(snap["kind"], json!(KIND_PI_STATE));
     assert_eq!(snap["payload"]["session"]["name"], json!("通过 ws 看事件"));
@@ -233,7 +185,7 @@ async fn lagged_subscriber_gets_resync_snapshot() {
     st.pi.start_current(st).await.unwrap();
     wait_status(st, PiStatus::Ready).await;
 
-    let mut ws = connect(server.port, "/ws/agent").await.expect("connect");
+    let mut ws = connect(server.port, "/ws/agent", TOKEN).await.expect("connect");
     let first = recv_json(&mut ws).await;
     assert_eq!(first["kind"], json!(KIND_PI_STATE));
     let last = first["seq"].as_u64().unwrap();

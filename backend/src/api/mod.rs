@@ -18,7 +18,8 @@ pub fn build_router(state: AppState) -> Router {
     // 运行时令牌层只覆盖其下已有的路由与 fallback（layer 作用于此前添加的路由）。
     let mut protected = Router::new()
         .nest("/api", rest::router())
-        .route("/ws/agent", axum::routing::get(ws::agent_ws));
+        .route("/ws/agent", axum::routing::get(ws::agent_ws))
+        .route("/ws/tasks", axum::routing::get(ws::tasks_ws));
 
     // 打包版：Rust 同源托管 web/dist（决策见计划；回写 ARCH §9.1 / ADR-009）。`/api/*`、`/mcp` 不回落。
     if let Some(web_dir) = &state.cfg.web_dir {

@@ -85,6 +85,16 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(cfg, paths, db, audit, env_report, actual_port, shutdown, sidecar);
     tracing::info!(port = actual_port, home = %state.paths.home.display(), "BossAgent backend listening");
 
+    // 启动对账（ARCH §12.5）：上次进程遗留的 queued / running / stopping 判为 failed(TASK_ORPHANED)，不自动续跑
+    match bossagent_backend::tasks::service::reconcile_orphans(&state).await {
+        Ok(orphans) if !orphans.is_empty() => {
+            let ids: Vec<i64> = orphans.iter().map(|t| t.id).collect();
+            tracing::warn!(ids = ?ids, "orphan tasks from previous run marked failed")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "orphan task reconcile failed"),
+    }
+
     // 启动即为当前方向拉起 Pi（无方向 → Idle；失败 → Crashed 状态经 pi.state 广播，不阻断服务）
     bossagent_backend::agent::PiManager::spawn_start(&state);
 

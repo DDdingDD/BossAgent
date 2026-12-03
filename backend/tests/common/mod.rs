@@ -1,7 +1,9 @@
-//! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、状态等待）；MCP 相关见 [`mcp`]。
+//! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、状态等待）；MCP 相关见 [`mcp`]；WebSocket 客户端见 [`ws`]；
+//! 假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]。
 #![allow(dead_code)]
 
 pub mod mcp;
+pub mod ws;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -11,8 +13,13 @@ use bossagent_backend::api::rest::projects::create_project;
 use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::projects::Project;
 use bossagent_backend::storage::repos::settings::{project_model_key, SettingsRepo, KEY_PI_PACKAGE_DIR};
+use bossagent_backend::storage::repos::tasks::{TaskRepo, TaskRow};
+use bossagent_backend::tasks::events::TaskEnvelope;
+use bossagent_backend::tasks::queue::{Progress, RunningTask, TaskInfo, TaskKind, TaskSlot, TaskStatus};
+use bossagent_backend::tasks::service;
 use bossagent_backend::test_support::make_state;
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, watch};
 
 /// 本机没有 Node 时跳过（进程级测试依赖 `node`）。
 pub fn require_node() {
@@ -198,4 +205,63 @@ pub async fn prompt_and_settle(state: &AppState, message: &str) -> (String, Valu
     let disposition = state.pi.prompt(state, message).await.expect("prompt");
     let (_, _, settled) = collector.await.expect("collector");
     (disposition, settled)
+}
+
+/// 起一个「假」任务：走与执行器相同的时序（reserve 槽位 → 插 `queued` 行 → 发 `task.update` → launch →
+/// 行置 `running` → 再发 `task.update`），但不跑任何执行器——只占住串行槽位，供 REST / WS / 停止路径测试。
+/// 返回槽位（drop 即释放）、取消接收端与刷新后的任务行。
+pub async fn launch_fake_task(state: &AppState, project_id: i64, kind: TaskKind) -> (TaskSlot, watch::Receiver<bool>, TaskRow) {
+    let slot = state.tasks.reserve().expect("reserve slot");
+    let project = state.require_project(project_id).await.expect("project");
+    let queued = service::enqueue(state, &project, kind, json!({})).await.expect("enqueue");
+    let rx = state.tasks.launch(
+        &slot,
+        RunningTask::new(TaskInfo {
+            id: queued.id,
+            kind,
+            project_id,
+            status: TaskStatus::Running,
+            started_at: queued.started_at.clone().unwrap_or_default(),
+            progress: Progress::default(),
+        }),
+    );
+    let (id, running) = (queued.id, TaskStatus::Running.as_str());
+    state
+        .db
+        .with_conn(move |c| TaskRepo::set_status(c, id, running))
+        .await
+        .expect("set running");
+    let row = service::require_task(state, queued.id).await.expect("reload task");
+    service::publish_update(state, &service::task_view(state, row.clone()));
+    (slot, rx, row)
+}
+
+/// 结束假任务：行写终态 → 队列状态同步 → 发 `task.update` → 释放槽位（执行器收尾的同款顺序）。
+pub async fn finish_fake_task(state: &AppState, slot: TaskSlot, task_id: i64, status: TaskStatus, error_code: Option<&str>) {
+    let ts = bossagent_backend::util::now_iso();
+    let (id, status_str, error_code) = (task_id, status.as_str(), error_code.map(str::to_owned));
+    state
+        .db
+        .with_conn(move |c| TaskRepo::finish(c, id, status_str, error_code.as_deref(), None, None, &ts))
+        .await
+        .expect("finish task");
+    state.tasks.set_status(task_id, status);
+    let view = service::view_of(state, task_id).await.expect("view");
+    service::publish_update(state, &view);
+    drop(slot);
+}
+
+/// 等待任务总线上下一帧 `kind` 事件（跳过其他 kind；10 s 超时）。
+pub async fn next_task_event(rx: &mut broadcast::Receiver<TaskEnvelope>, kind: &str) -> TaskEnvelope {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let env = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("等待任务事件 {kind} 超时"))
+            .expect("task bus open");
+        if env.kind == kind {
+            return env;
+        }
+    }
 }
