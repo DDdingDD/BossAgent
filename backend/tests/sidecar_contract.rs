@@ -15,7 +15,7 @@ use bossagent_backend::api::rest::health;
 use bossagent_backend::env_detect::detect;
 use bossagent_backend::error::{AppError, ErrorCode};
 use bossagent_backend::tasks::sidecar::{
-    DoneOutcome, JobItem, RunningInfo, SidecarClient, SidecarCommand, SidecarEvent, WorkerTarget,
+    DoneOutcome, JobItem, LoginState, RunningInfo, SidecarClient, SidecarCommand, SidecarEvent, WorkerTarget,
 };
 use bossagent_backend::test_support::{app, body_json, headers, oneshot, request};
 use bossagent_backend::util::now_iso;
@@ -62,6 +62,11 @@ fn golden_events_all_parse() {
                 assert_eq!(stats.collected, 0, "无 stats 时为零值");
             }
             SidecarEvent::Done { id, stats, .. } if id == "c3" => assert_eq!((stats.collected, stats.added, stats.stopped), (56, 41, false)),
+            SidecarEvent::LoginState { state, pid, cookie_expires_at, .. } => match state {
+                LoginState::Pending => assert_eq!(*pid, Some(4242), "pending 带 Chrome pid，供 Rust 登记实例"),
+                LoginState::Ok => assert_eq!(cookie_expires_at.as_deref(), Some("2026-12-09T00:00:00+08:00")),
+                _ => {}
+            },
             SidecarEvent::Error { code, .. } => assert_eq!(*code, bossagent_backend::tasks::sidecar::SidecarErrorCode::CookieExpired),
             _ => {}
         }
@@ -87,6 +92,29 @@ fn golden_commands_round_trip() {
     assert!(matches!(serde_json::from_value::<SidecarCommand>(json!({"type":"stop"})), Ok(SidecarCommand::Stop { id: None })));
     // 未知的 dpi 缺省 200；ping 的 env_keys 缺省不输出
     assert_eq!(serde_json::to_value(SidecarCommand::ping(false)).unwrap()["env_keys"], Value::Null);
+}
+
+/// `python crawler/worker.py --self-test`：线程模型（stop 不等工作线程、busy 拒绝、跨线程 seq）与 login 长轮询剧本，
+/// 只用 `FakeBackend`、不碰浏览器。本机没有 Python 时跳过。
+#[test]
+fn worker_self_test_passes() {
+    let Some(python) = bossagent_backend::env_detect::detect(None).python.path else {
+        eprintln!("python not found on PATH; skipping");
+        return;
+    };
+    let worker = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("crawler").join("worker.py");
+    let output = bossagent_backend::process::hidden(&python)
+        .arg(&worker)
+        .arg("--self-test")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap_or_else(|e| panic!("{python} {}: {e}", worker.display()));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "self-test 退出码 {:?}\nstdout: {stdout}\nstderr: {stderr}", output.status.code());
+    assert!(stdout.contains("self-test ok"), "stdout: {stdout}\nstderr: {stderr}");
 }
 
 #[test]
@@ -237,11 +265,18 @@ async fn spawn_real_worker_ping_env_whitelist_and_stop() {
     assert!(extra.is_empty(), "白名单外的变量：{extra:?}");
     let _ = events.try_recv();
 
-    // 未实现的命令 → INTERNAL 错误信封（M1 接入后替换）
-    let err = client.request(SidecarCommand::Login { id: "c2".into(), chrome_profile: "p".into(), port: 9333 }, Duration::from_secs(5)).await.expect_err("login not implemented");
+    // login：profile 目录建在普通文件之下 → 确定性 CHROME_LAUNCH_FAILED，且在触碰 Chrome / DrissionPage 之前失败
+    // （测试机上有真实 Chrome，这里绝不能启动它）；错误信封保留原码与任务终态码
+    let blocker = tempfile::tempdir().unwrap();
+    let blocker_file = blocker.path().join("blocker.txt");
+    std::fs::write(&blocker_file, b"").unwrap();
+    let bad_profile = blocker_file.join(".chrome_profile");
+    let err = client.request(SidecarCommand::Login { id: "c2".into(), chrome_profile: bad_profile, port: 9333 }, Duration::from_secs(5)).await.expect_err("profile under a file");
     assert_eq!(err.code, ErrorCode::Internal);
-    assert_eq!(err.details["code"], json!("INTERNAL"));
-    assert!(err.message.as_str().contains("尚未实现"));
+    assert_eq!(err.details["code"], json!("CHROME_LAUNCH_FAILED"));
+    assert_eq!(err.details["task_code"], json!("CHROME_LAUNCH_FAILED"));
+    assert!(err.details["detail"]["path"].is_string(), "{}", err.details);
+    assert!(err.message.as_str().contains("profile"), "{}", err.message);
 
     // stop：回 done{stopped:true}，进程继续存活
     client.send(SidecarCommand::Stop { id: Some("c4".into()) }).await.unwrap();
