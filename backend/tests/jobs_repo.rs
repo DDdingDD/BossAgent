@@ -1,5 +1,5 @@
-//! `jobs` 表 upsert 在真实磁盘库（WAL、迁移含 V2 `encrypt_job_id`）上的往返（PRD F-02-06）：
-//! 经 `Db::with_conn` 异步路径入库后，`encrypt_job_id` 与 JSON 列可读回，方向概览统计随之变化，
+//! `jobs` 表 upsert 在真实磁盘库（WAL、迁移含 V2 `encrypt_job_id`）上的往返（PRD F-02-06 / AC-02-4）：
+//! 经 `Db::with_conn` 异步路径入库后，`encrypt_job_id`、JSON 列与粗评分四列可读回，方向概览统计随之变化，
 //! 重新打开数据库仍在，删方向级联清空。
 
 mod common;
@@ -26,7 +26,9 @@ fn state() -> (tempfile::TempDir, AppState) {
 }
 
 /// 一条合法的 sidecar 条目（`desc` 恰好 `desc_len` 个字）经 [`normalize`] 得到 [`NewJob`]。
+/// 方向配置：关键词 Rust / Tokio（岗位都命中）+ 期望 ≥ 20K（23.3K 满足）→ 粗评分 (1×2 + 1×1)/3 = 1 → 5.0 优先查看。
 fn new_job(id: &str, desc_len: usize) -> NewJob {
+    let cfg = CollectionConfig { keywords: vec!["Rust".into(), "Tokio".into()], min_salary: Some(20.0), ..Default::default() };
     let item = JobItem {
         boss_job_id: id.into(),
         encrypt_job_id: format!("e-{id}"),
@@ -47,7 +49,7 @@ fn new_job(id: &str, desc_len: usize) -> NewJob {
         live_status: LiveStatus::Open,
         raw: json!({ "encryptJobId": id, "lid": "x" }),
     };
-    normalize(&item, &CollectionConfig::default()).unwrap()
+    normalize(&item, &cfg, None).unwrap()
 }
 
 #[tokio::test]
@@ -77,6 +79,10 @@ async fn upsert_through_state_db_round_trips_and_feeds_overview() {
     assert_eq!(row.hr, json!({ "name": "王女士", "title": "HR" }));
     assert_eq!(row.raw_json, json!({ "encryptJobId": "a", "lid": "x" }));
     assert_eq!((row.live_status.as_str(), row.is_new, row.first_seen_at.as_deref()), ("open", true, Some(T1)));
+    // 粗评分四列随行落盘（AC-02-4：分数 / 理由 / 置信度 / 等级）
+    assert_eq!((row.coarse_score, row.coarse_confidence.as_deref(), row.fit_level.as_deref()), (Some(5.0), Some("low"), Some("优先查看")));
+    assert_eq!(row.coarse_reasons["reasons"][0], "命中方向关键词 Rust、Tokio");
+    assert_eq!(row.coarse_reasons["matched_terms"], json!(["Rust", "Tokio"]));
 
     // 再次采集：同一 boss_job_id 更新而不新增，first_seen_at 不变
     let stats = st
@@ -107,6 +113,7 @@ async fn upsert_through_state_db_round_trips_and_feeds_overview() {
         .expect("read reopened")
         .expect("row a");
     assert_eq!((row.encrypt_job_id.as_deref(), row.title.as_str()), (Some("e-a"), "Rust 开发工程师"));
+    assert_eq!((row.coarse_score, row.fit_level.as_deref()), (Some(5.0), Some("优先查看")));
 
     // 删方向级联清空岗位
     st.db

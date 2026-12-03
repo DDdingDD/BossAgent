@@ -1,7 +1,7 @@
 //! `jobs` 表（ARCH §10.2、PRD F-02-06 / AC-02-6）：按 `(project_id, boss_job_id)` upsert——刷新可变字段，
 //! 保留 `first_seen_at` 与 `is_new`；描述 / 技能 / 福利取更长者；`unknown` 不覆盖已知的 `live_status`。
 //! 同公司 + 同标题 + 同城市的不同 `boss_job_id` 各占一行，`similarity_key` 只作分组提示。
-//! 评分列（`coarse_*` / `fit_level`）由粗评分步骤写入；`agent_assessment_json` 属于 M2+，这里从不触碰。
+//! 评分列（`coarse_*` / `fit_level`）随 [`NewJob::coarse`] 每次刷新取最新；`agent_assessment_json` 属于 M2+，这里从不触碰。
 
 use std::collections::HashSet;
 
@@ -69,8 +69,10 @@ const COLS: &str = "id, project_id, boss_job_id, encrypt_job_id, similarity_key,
 
 const UPSERT: &str = "INSERT INTO jobs (project_id, boss_job_id, encrypt_job_id, similarity_key, title, company, city, district, \
      salary_text, salary_avg, salary_tier, experience, degree, skills_json, welfare_json, brand_json, hr_json, description, \
-     url, security_id, live_status, is_new, first_seen_at, last_seen_at, crawled_at, raw_json) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 1, ?22, ?22, ?22, ?23) \
+     url, security_id, live_status, is_new, first_seen_at, last_seen_at, crawled_at, raw_json, \
+     coarse_score, coarse_reasons_json, coarse_confidence, fit_level) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 1, ?22, ?22, ?22, ?23, \
+     ?24, ?25, ?26, ?27) \
      ON CONFLICT(project_id, boss_job_id) DO UPDATE SET \
      encrypt_job_id = excluded.encrypt_job_id, \
      similarity_key = excluded.similarity_key, \
@@ -86,6 +88,10 @@ const UPSERT: &str = "INSERT INTO jobs (project_id, boss_job_id, encrypt_job_id,
      url = excluded.url, \
      security_id = excluded.security_id, \
      live_status = CASE WHEN excluded.live_status = 'unknown' THEN jobs.live_status ELSE excluded.live_status END, \
+     coarse_score = excluded.coarse_score, \
+     coarse_reasons_json = excluded.coarse_reasons_json, \
+     coarse_confidence = excluded.coarse_confidence, \
+     fit_level = excluded.fit_level, \
      last_seen_at = excluded.last_seen_at, \
      crawled_at = excluded.crawled_at, \
      raw_json = excluded.raw_json, \
@@ -96,8 +102,8 @@ const UPSERT: &str = "INSERT INTO jobs (project_id, boss_job_id, encrypt_job_id,
 pub struct JobRepo;
 
 impl JobRepo {
-    /// 批量 upsert（单事务）：新行 `is_new = 1`、`first_seen_at = last_seen_at = crawled_at = now`；已有行刷新可变字段与
-    /// `last_seen_at` / `crawled_at`，不动 `first_seen_at` / `is_new`（已读过的岗位不会重新标新）。
+    /// 批量 upsert（单事务）：新行 `is_new = 1`、`first_seen_at = last_seen_at = crawled_at = now`；已有行刷新可变字段、
+    /// 评分列与 `last_seen_at` / `crawled_at`，不动 `first_seen_at` / `is_new`（已读过的岗位不会重新标新）。
     pub fn upsert_batch(conn: &Connection, project_id: i64, jobs: &[NewJob], now: &str) -> rusqlite::Result<UpsertStats> {
         let tx = conn.unchecked_transaction()?;
         let mut seen = HashSet::new();
@@ -108,7 +114,14 @@ impl JobRepo {
         {
             let mut stmt = tx.prepare(UPSERT)?;
             for job in &unique {
-                let (skills, welfare, brand, hr, raw) = (json_text(&job.skills), json_text(&job.welfare), json_text(&job.brand), json_text(&job.hr), json_text(&job.raw_json));
+                let (skills, welfare, brand, hr, raw, coarse_reasons) = (
+                    json_text(&job.skills),
+                    json_text(&job.welfare),
+                    json_text(&job.brand),
+                    json_text(&job.hr),
+                    json_text(&job.raw_json),
+                    json_text(&job.coarse.explain_json()),
+                );
                 stmt.execute(params![
                     project_id,
                     job.boss_job_id,
@@ -133,6 +146,10 @@ impl JobRepo {
                     job.live_status.as_str(),
                     now,
                     raw,
+                    job.coarse.score,
+                    coarse_reasons,
+                    job.coarse.confidence,
+                    job.coarse.fit_level,
                 ])?;
                 if existing.contains(job.boss_job_id.as_str()) {
                     stats.updated += 1;
@@ -259,6 +276,10 @@ mod tests {
 
     /// 一条合法的 `JobItem`（`desc` 恰好 `desc_len` 个字），经 [`normalize`] 得到 [`NewJob`]。
     fn new_job(id: &str, title: &str, company: &str, desc_len: usize) -> NewJob {
+        new_job_with(id, title, company, desc_len, &CollectionConfig::default())
+    }
+
+    fn new_job_with(id: &str, title: &str, company: &str, desc_len: usize, cfg: &CollectionConfig) -> NewJob {
         let item = JobItem {
             boss_job_id: id.into(),
             encrypt_job_id: format!("e-{id}"),
@@ -279,7 +300,12 @@ mod tests {
             live_status: LiveStatus::Open,
             raw: json!({ "id": id }),
         };
-        normalize(&item, &CollectionConfig::default()).unwrap()
+        normalize(&item, cfg, None).unwrap()
+    }
+
+    /// 方向关键词只有 Rust：标题 / 技能命中即覆盖 1.0 → 5.0 优先查看。
+    fn rust_cfg() -> CollectionConfig {
+        CollectionConfig { keywords: vec!["Rust".into()], ..Default::default() }
     }
 
     const T1: &str = "2026-01-01T00:00:00Z";
@@ -304,7 +330,14 @@ mod tests {
             assert_eq!(a.raw_json, json!({ "id": "a" }));
             assert_eq!((a.live_status.as_str(), a.is_new), ("open", true));
             assert_eq!((a.first_seen_at.as_deref(), a.last_seen_at.as_deref(), a.crawled_at.as_deref()), (Some(T1), Some(T1), Some(T1)));
-            assert_eq!((a.coarse_score, a.coarse_reasons, a.fit_level.clone()), (None, Value::Null, None));
+            // 粗评分随行写入：默认配置没有可比对的维度 → 1.0 低相关、low；解释 JSON 不含独立列的三项
+            assert_eq!((a.coarse_score, a.coarse_confidence.as_deref(), a.fit_level.as_deref()), (Some(1.0), Some("low"), Some("低相关")));
+            assert_eq!(a.coarse_reasons["version"], 2);
+            assert_eq!(a.coarse_reasons["experience"], "unknown");
+            assert_eq!(a.coarse_reasons["reasons"][0], "经验要求或档案经历信息不足");
+            for key in ["score", "confidence", "fit_level"] {
+                assert!(a.coarse_reasons.get(key).is_none(), "{key}");
+            }
             assert_eq!(JobRepo::count(c, 1)?, 2);
 
             // 查看详情清零新标记；幂等
@@ -312,7 +345,7 @@ mod tests {
             assert_eq!(JobRepo::clear_is_new(c, a.id)?, 0);
 
             // 第二次采集：a 涨薪 + 标题变化 + JD 更长 + live_status 未知；b 的 JD 更短 + 已下线
-            let mut a2 = new_job("a", "资深 Rust 开发", "某公司", 150);
+            let mut a2 = new_job_with("a", "资深 Rust 开发", "某公司", 150, &rust_cfg());
             a2.salary_text = "30-40K".into();
             a2.salary_avg = Some(35.0);
             a2.salary_tier = Some("30-50K");
@@ -326,11 +359,14 @@ mod tests {
             assert_eq!(a.description.chars().count(), 150);
             assert_eq!((a.live_status.as_str(), a.is_new), ("open", false));
             assert_eq!((a.first_seen_at.as_deref(), a.last_seen_at.as_deref(), a.crawled_at.as_deref()), (Some(T1), Some(T2), Some(T2)));
-
+            // 评分列取最新一次（a 用带关键词的配置重算 → 5.0 优先查看），未重算的 b 保持原值
+            assert_eq!((a.coarse_score, a.fit_level.as_deref()), (Some(5.0), Some("优先查看")));
+            assert_eq!(a.coarse_reasons["matched_terms"], json!(["Rust"]));
             let b = JobRepo::get(c, JobRepo::get_by_boss_id(c, 1, "b")?.unwrap().id)?.unwrap();
             assert_eq!(b.description.chars().count(), 120);
             assert_eq!((b.live_status.as_str(), b.is_new), ("closed", true));
             assert_eq!(b.first_seen_at.as_deref(), Some(T1));
+            assert_eq!((b.coarse_score, b.fit_level.as_deref()), (Some(1.0), Some("低相关")));
             Ok(())
         })
         .unwrap();

@@ -1,6 +1,6 @@
 //! BossAgent Rust 后端库。模块划分见 ARCH §5.1：
 //! `config` / `error` / `state` / `bus` 为基础设施；`api` / `mcp` 为入口；
-//! `agent` / `browser` / `browser_lock` / `jobs` / `tasks` / `zhipin` / `workspace` / `env_detect` 为领域服务；
+//! `agent` / `browser` / `browser_lock` / `jobs` / `scoring` / `tasks` / `zhipin` / `workspace` / `env_detect` 为领域服务；
 //! `storage` / `audit` / `process` / `pid_file` 为持久化与本机进程设施。
 
 pub mod agent;
@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod pid_file;
 pub mod process;
+pub mod scoring;
 pub mod state;
 pub mod storage;
 pub mod tasks;

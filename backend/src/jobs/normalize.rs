@@ -1,12 +1,13 @@
 //! 岗位规范化（BossFlow `crawler/pipeline.py` 移植；ARCH §5.1、§9.6，PRD F-02-06 / F-02-07）。
 //!
 //! sidecar 的 `jobs_batch.items[]` 是不可信输入（[`JobItem::parse`] 先做 schema / 字节上限校验），这里是入库前的
-//! 唯一权威：薪资解析、城市 / 描述清洗、私有字体解码、`similarity_key`、黑名单与完整性校验，产出 [`NewJob`]。
-//! 粗评分在 `scoring::coarse` 接入；本模块不依赖数据库。
+//! 唯一权威：薪资解析、城市 / 描述清洗、私有字体解码、`similarity_key`、黑名单与完整性校验，产出 [`NewJob`]；
+//! 规则粗评分（`scoring::coarse`）在末尾一并算好随行写入。本模块不依赖数据库。
 
 use serde_json::Value;
 
 use super::config::{self, CollectionConfig};
+use crate::scoring::coarse::{CoarseInput, CoarseScore, CoarseScorer, ProfileSummary};
 use crate::tasks::sidecar::{Brand, Hr, JobItem, LiveStatus};
 use crate::util::sha256_hex;
 
@@ -271,6 +272,8 @@ pub struct NewJob {
     pub url: String,
     pub security_id: String,
     pub live_status: LiveStatus,
+    /// 规则粗评分 v2（PRD F-02-08）。
+    pub coarse: CoarseScore,
     /// sidecar 的原始条目（≤ 64 KB，`JobItem::parse` 已校验）。
     pub raw_json: Value,
 }
@@ -314,8 +317,9 @@ impl RejectReason {
     }
 }
 
-/// 把 sidecar 条目规范化为待入库岗位；任一校验失败即拒绝（同批其他条目不受影响）。
-pub fn normalize(item: &JobItem, cfg: &CollectionConfig) -> Result<NewJob, RejectReason> {
+/// 把 sidecar 条目规范化为待入库岗位并完成粗评分；任一校验失败即拒绝（同批其他条目不受影响）。
+/// `profile` 是已确认档案摘要（M2 接入；M1 传 `None`，只按岗位字段评分）。
+pub fn normalize(item: &JobItem, cfg: &CollectionConfig, profile: Option<&ProfileSummary>) -> Result<NewJob, RejectReason> {
     let (boss_job_id, encrypt_job_id) = (item.boss_job_id.trim(), item.encrypt_job_id.trim());
     if boss_job_id.is_empty() || encrypt_job_id.is_empty() {
         return Err(RejectReason::BlankId);
@@ -360,6 +364,16 @@ pub fn normalize(item: &JobItem, cfg: &CollectionConfig) -> Result<NewJob, Rejec
         return Err(RejectReason::IncompleteDetail);
     }
     let salary = parse_salary(&salary_text);
+    let salary_avg = salary.map(|s| s.avg_k);
+    let skills = clean_list(&item.skills);
+    let coarse = CoarseScorer::new(&cfg.keywords, cfg.min_salary, profile).score(&CoarseInput {
+        title: &title,
+        description: &description,
+        skills: &skills,
+        salary_avg_k: salary_avg,
+        experience: &experience,
+        degree: &degree,
+    });
     Ok(NewJob {
         boss_job_id: boss_job_id.to_owned(),
         encrypt_job_id: encrypt_job_id.to_owned(),
@@ -369,11 +383,11 @@ pub fn normalize(item: &JobItem, cfg: &CollectionConfig) -> Result<NewJob, Rejec
         city,
         district,
         salary_text,
-        salary_avg: salary.map(|s| s.avg_k),
+        salary_avg,
         salary_tier: salary.map(|s| salary_tier(s.avg_k)),
         experience,
         degree,
-        skills: clean_list(&item.skills),
+        skills,
         welfare: clean_list(&item.welfare),
         brand: item.brand.clone(),
         hr: item.hr.clone(),
@@ -381,6 +395,7 @@ pub fn normalize(item: &JobItem, cfg: &CollectionConfig) -> Result<NewJob, Rejec
         url: url.to_owned(),
         security_id: security_id.to_owned(),
         live_status: item.live_status,
+        coarse,
         raw_json: item.raw.clone(),
     })
 }
@@ -388,6 +403,7 @@ pub fn normalize(item: &JobItem, cfg: &CollectionConfig) -> Result<NewJob, Rejec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scoring::coarse::Gate;
     use serde_json::json;
 
     fn item(title: &str, company: &str, desc: &str) -> JobItem {
@@ -478,7 +494,7 @@ mod tests {
     #[test]
     fn normalize_accepts_and_rejects() {
         let cfg = CollectionConfig::default();
-        let ok = normalize(&item(" Rust  开发工程师 ", " 某科技 有限公司 ", &desc_of(100)), &cfg).unwrap();
+        let ok = normalize(&item(" Rust  开发工程师 ", " 某科技 有限公司 ", &desc_of(100)), &cfg, None).unwrap();
         assert_eq!(ok.title, "Rust 开发工程师");
         assert_eq!(ok.company, "某科技 有限公司");
         assert_eq!((ok.city.as_str(), ok.district.as_str()), ("上海", "浦东新区"));
@@ -489,9 +505,13 @@ mod tests {
         assert_eq!(ok.description, desc_of(100));
         assert_eq!(ok.live_status, LiveStatus::Open);
         assert_eq!(ok.raw_json, json!({ "k": 1 }));
+        // 粗评分：默认配置无关键词 / 无期望薪资 / 无档案 → 没有可比对的维度 → 1.0 低相关，置信度 low
+        assert_eq!((ok.coarse.score, ok.coarse.confidence, ok.coarse.fit_level), (1.0, "low", "低相关"));
+        assert_eq!((ok.coarse.coverage, ok.coarse.salary), (None, None));
+        assert_eq!(ok.coarse.reason_codes, ["experience_unknown", "education_unknown", "no_profile", "incomplete_job_info"]);
 
         // 详情不完整：清洗后 99 字
-        assert_eq!(normalize(&item("外教", "某机构", &desc_of(99)), &cfg), Err(RejectReason::IncompleteDetail));
+        assert_eq!(normalize(&item("外教", "某机构", &desc_of(99)), &cfg, None), Err(RejectReason::IncompleteDetail));
         assert_eq!(RejectReason::IncompleteDetail.message(), "JD 不足 100 字，详情不完整");
         assert_eq!(RejectReason::IncompleteDetail.code(), "INCOMPLETE_DETAIL");
         assert_eq!(RejectReason::Blacklist("外包".into()).message(), "命中黑名单「外包」");
@@ -499,24 +519,24 @@ mod tests {
         // 面议：薪资与档位都是 None
         let mut negotiable = item("Rust", "某公司", &desc_of(120));
         negotiable.salary = "薪资面议".into();
-        let ok = normalize(&negotiable, &cfg).unwrap();
+        let ok = normalize(&negotiable, &cfg, None).unwrap();
         assert_eq!((ok.salary_text.as_str(), ok.salary_avg, ok.salary_tier), ("薪资面议", None, None));
 
         // 其余拒绝原因
         let mut blank_id = item("Rust", "某公司", &desc_of(120));
         blank_id.encrypt_job_id = "  ".into();
-        assert_eq!(normalize(&blank_id, &cfg), Err(RejectReason::BlankId));
-        assert_eq!(normalize(&item("  ", "某公司", &desc_of(120)), &cfg), Err(RejectReason::Missing("title")));
-        assert_eq!(normalize(&item("Rust", "", &desc_of(120)), &cfg), Err(RejectReason::Missing("company")));
+        assert_eq!(normalize(&blank_id, &cfg, None), Err(RejectReason::BlankId));
+        assert_eq!(normalize(&item("  ", "某公司", &desc_of(120)), &cfg, None), Err(RejectReason::Missing("title")));
+        assert_eq!(normalize(&item("Rust", "", &desc_of(120)), &cfg, None), Err(RejectReason::Missing("company")));
         let mut long_title = item("Rust", "某公司", &desc_of(120));
         long_title.title = "长".repeat(101);
-        assert_eq!(normalize(&long_title, &cfg), Err(RejectReason::TooLong("title")));
+        assert_eq!(normalize(&long_title, &cfg, None), Err(RejectReason::TooLong("title")));
         let mut long_url = item("Rust", "某公司", &desc_of(120));
         long_url.url = format!("https://x/{}", "u".repeat(500));
-        assert_eq!(normalize(&long_url, &cfg), Err(RejectReason::TooLong("url")));
+        assert_eq!(normalize(&long_url, &cfg, None), Err(RejectReason::TooLong("url")));
         let mut long_sid = item("Rust", "某公司", &desc_of(120));
         long_sid.security_id = "s".repeat(65);
-        assert_eq!(normalize(&long_sid, &cfg), Err(RejectReason::TooLong("security_id")));
+        assert_eq!(normalize(&long_sid, &cfg, None), Err(RejectReason::TooLong("security_id")));
         assert_eq!(
             ["boss_job_id", "encrypt_job_id", "title", "company", "city", "district", "salary", "experience", "degree", "url", "security_id", "other"]
                 .map(field_limit),
@@ -527,8 +547,23 @@ mod tests {
         let mut cfg = CollectionConfig::default();
         cfg.blacklist.keywords = vec!["外包".into()];
         cfg.blacklist.companies = vec!["某某外包".into()];
-        assert_eq!(normalize(&item("Java 外包", "某公司", &desc_of(120)), &cfg), Err(RejectReason::Blacklist("外包".into())));
-        assert_eq!(normalize(&item("Java", "某某外包公司", &desc_of(120)), &cfg), Err(RejectReason::Blacklist("某某外包".into())));
-        assert!(normalize(&item("Java", "某公司", &desc_of(120)), &cfg).is_ok());
+        assert_eq!(normalize(&item("Java 外包", "某公司", &desc_of(120)), &cfg, None), Err(RejectReason::Blacklist("外包".into())));
+        assert_eq!(normalize(&item("Java", "某某外包公司", &desc_of(120)), &cfg, None), Err(RejectReason::Blacklist("某某外包".into())));
+        assert!(normalize(&item("Java", "某公司", &desc_of(120)), &cfg, None).is_ok());
+
+        // 粗评分随方向配置变化：只命中 Rust（覆盖 0.5）+ 薪资不低于期望 → (0.5×2 + 1×1)/3 = 0.67 → 3.7 可以看看（无档案仍 low）
+        let cfg = CollectionConfig { keywords: vec!["Rust".into(), "Kubernetes".into()], min_salary: Some(20.0), ..Default::default() };
+        let ok = normalize(&item("Rust 开发工程师", "某公司", &desc_of(120)), &cfg, None).unwrap();
+        assert_eq!((ok.coarse.score, ok.coarse.fit_level, ok.coarse.confidence), (3.7, "可以看看", "low"));
+        assert_eq!((ok.coarse.coverage, ok.coarse.salary), (Some(0.5), Some(Gate::Matched)));
+        assert_eq!(ok.coarse.matched_terms, ["Rust"]);
+        assert_eq!(ok.coarse.missing_terms, ["Kubernetes"]);
+        assert_eq!(ok.coarse.reasons[4], "薪资 23.3K 不低于期望 20K");
+        // 面议 + JD 恰好 100 字 → 薪资未知、无 incomplete 标记之外的维度 → 覆盖 alone：(0.5×2)/2 → 3.0
+        let mut negotiable = item("Rust", "某公司", &desc_of(100));
+        negotiable.salary = "薪资面议".into();
+        let ok = normalize(&negotiable, &cfg, None).unwrap();
+        assert_eq!((ok.coarse.score, ok.coarse.salary, ok.coarse.fit_level), (3.0, Some(Gate::Unknown), "可以看看"));
+        assert!(ok.coarse.reason_codes.contains(&"salary_unknown".to_owned()));
     }
 }
