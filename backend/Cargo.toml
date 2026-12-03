@@ -33,6 +33,13 @@ http = "1"
 tokio = { version = "1.54", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = { version = "0.3" }
+# 仅 ws://127.0.0.1（CDP Browser.close）；无 TLS，与 axum ws 特性共用同一版本
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+
+# HTTP 客户端（CDP /json/version 探测 · BOSS HTTPS 读请求）
+# 本机无 cmake / nasm，不用 aws-lc-rs：reqwest 不装默认 CryptoProvider，由 rustls ring 提供（ADR-023 依赖备选）
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 
 # Storage（rusqlite 必须停在 0.40：refinery-core 0.10 约束 <= 0.40）
 rusqlite = { version = "0.40", features = ["bundled"] }
@@ -63,10 +70,10 @@ tracing-appender = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
-# 仅测试用：rmcp 客户端连真实 /mcp（reqwest 只在测试构建中编译，生产二进制不依赖）
+# 仅测试用：虚拟时钟（`#[tokio::test(start_paused = true)]`）
+tokio = { version = "1.54", features = ["test-util"] }
+# 仅测试用：rmcp 客户端连真实 /mcp（不带 TLS 特性，复用生产依赖里的 reqwest）
 rmcp = { version = "3.12", features = ["transport-streamable-http-client-reqwest"] }
-# 仅测试用：WebSocket 客户端连真实 /ws/agent（与 axum ws 特性共用同一版本，不新增编译单元）
-tokio-tungstenite = "0.29"
 
 [profile.release]
 opt-level = 3

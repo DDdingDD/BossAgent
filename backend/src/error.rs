@@ -232,6 +232,14 @@ impl AppError {
         Self::new(ErrorCode::BrowserBusy, message).with_details(json!({ "holder": holder }))
     }
 
+    /// 409 `CDP_PORT_IN_USE`：CDP 端口被未登记的外部程序占用，不附加到未知实例（ARCH §4.4 规则 4）；
+    /// `details = {port, pid}`。
+    pub fn cdp_port_in_use(port: u16, pid: Option<u32>) -> Self {
+        let who = pid.map(|p| format!("（进程 {p}）")).unwrap_or_default();
+        let message = format!("CDP 端口 {port}{who}被其他程序占用，请关闭该程序或在设置中更换 CDP 端口");
+        Self::new(ErrorCode::CdpPortInUse, message).with_details(json!({ "port": port, "pid": pid }))
+    }
+
     pub fn confirmation(code: ErrorCode, message: impl Into<String>) -> Self {
         debug_assert!(matches!(
             code,
@@ -345,5 +353,14 @@ mod tests {
         assert_eq!(body["code"], "BROWSER_BUSY");
         assert_eq!(body["details"]["holder"], json!({ "kind": "collection", "task_id": 41, "project_id": 3, "acquired_at": body["details"]["holder"]["acquired_at"], "lease_expires_at": null }));
         assert_eq!(err.message, "浏览器正被「采集岗位」（任务 #41）占用，请等待其结束后重试");
+    }
+
+    #[test]
+    fn cdp_port_in_use_renders_409_with_port_and_pid() {
+        let err = AppError::cdp_port_in_use(9333, Some(4242));
+        assert_eq!((err.code, err.code.http_status()), (ErrorCode::CdpPortInUse, StatusCode::CONFLICT));
+        assert_eq!(err.message, "CDP 端口 9333（进程 4242）被其他程序占用，请关闭该程序或在设置中更换 CDP 端口");
+        assert_eq!(err.details, json!({ "port": 9333, "pid": 4242 }));
+        assert_eq!(AppError::cdp_port_in_use(9333, None).message, "CDP 端口 9333被其他程序占用，请关闭该程序或在设置中更换 CDP 端口");
     }
 }

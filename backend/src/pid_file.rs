@@ -7,11 +7,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXE_NAMES: &[&str] = &["bossagent-backend.exe", "bossagent-backend"];
 
 pub struct PidFile {
@@ -42,22 +37,10 @@ impl PidFile {
     }
 }
 
-/// Windows：`tasklist /FI "PID eq <pid>" /FO CSV /NH` 输出首列即镜像名。
+/// Windows：按镜像名核对（`process::image_name`）。
 #[cfg(windows)]
 fn is_backend_process(pid: u32) -> bool {
-    let output = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(out) = output else { return false };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let image = text
-        .lines()
-        .find(|l| l.starts_with('"'))
-        .and_then(|l| l.split('"').nth(1))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    EXE_NAMES.iter().any(|n| image == *n)
+    crate::process::image_name(pid).is_some_and(|image| EXE_NAMES.contains(&image.as_str()))
 }
 
 #[cfg(not(windows))]

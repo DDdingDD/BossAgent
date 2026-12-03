@@ -361,6 +361,8 @@ async fn delete_project(State(state): State<AppState>, Id(id): Id) -> Result<Jso
     if was_current {
         state.db.with_conn(|c| SettingsRepo::delete(c, KEY_CURRENT_PROJECT)).await?;
     }
+    // 该方向的 Chrome 占着工作区目录（Windows 下无法删除）：先关闭已登记实例（ARCH §4.4）
+    crate::browser::cdp::shutdown_project(&state, id).await;
     let dir_result =
         tokio::task::spawn_blocking(move || workspace::safe_delete(&state.paths.home, id)).await;
     let dir_error = match dir_result {

@@ -94,6 +94,12 @@ async fn main() -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "orphan task reconcile failed"),
     }
+    // 遗留 Chrome（上次进程被强杀）：按命令行归属（--user-data-dir=<HOME>/projects/…）识别并关闭（§4.4 规则 4）
+    let legacy = bossagent_backend::browser::cdp::reconcile_startup(&state).await;
+    if !legacy.is_empty() {
+        let pids: Vec<u32> = legacy.iter().map(|c| c.pid).collect();
+        tracing::warn!(pids = ?pids, "legacy chrome instances from previous run closed");
+    }
 
     // 启动即为当前方向拉起 Pi（无方向 → Idle；失败 → Crashed 状态经 pi.state 广播，不阻断服务）
     bossagent_backend::agent::PiManager::spawn_start(&state);
@@ -122,12 +128,17 @@ async fn main() -> anyhow::Result<()> {
 
     state.shutdown.trigger();
     sweep.abort();
-    // 有序停止 Pi（关 stdin → 等 ≤ 5 s → kill）与 sidecar（关 stdin → 等 ≤ 3 s → kill），再记录审计与刷日志
+    // 有序停止 Pi（关 stdin → 等 ≤ 5 s → kill）与 sidecar（关 stdin → 等 ≤ 3 s → kill），关闭已登记 Chrome，再记录审计与刷日志
     if let Err(e) = state.pi.stop(&state).await {
         tracing::warn!(error = %e, "pi stop failed during shutdown");
     }
     if let Err(e) = state.sidecar.shutdown().await {
         tracing::warn!(error = %e, "sidecar stop failed during shutdown");
+    }
+    // 关闭本应用启动的 Chrome（只结束已登记的 pid，ARCH §4.4）
+    let closed = bossagent_backend::browser::cdp::shutdown_all(&state).await;
+    if !closed.is_empty() {
+        tracing::info!(pids = ?closed.iter().map(|c| c.pid).collect::<Vec<_>>(), "chrome instances closed");
     }
     pid_file.release();
     flush_and_exit(state, log_guard).await

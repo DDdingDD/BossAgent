@@ -13,6 +13,8 @@ pub const KEY_PROJECT_MODEL_SUFFIX: &str = ".model";
 pub const KEY_PI_PACKAGE_DIR: &str = "pi.package_dir";
 pub const KEY_UI_LOCALE: &str = "ui.locale";
 pub const KEY_UI_THEME: &str = "ui.theme";
+/// sidecar 启动 Chrome 的 CDP 端口（默认见 `browser::cdp::DEFAULT_CDP_PORT`；PUT 校验 1024–65535）。
+pub const KEY_CDP_PORT: &str = "cdp.port";
 
 pub fn current_project_key() -> &'static str {
     KEY_CURRENT_PROJECT

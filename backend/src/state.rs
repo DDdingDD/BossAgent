@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{watch, RwLock};
 
@@ -52,6 +53,9 @@ pub struct AppState {
     pub browser_lock: Arc<BrowserLock>,
     /// 由本应用启动的 Chrome 实例登记（ARCH §4.4）；只结束已登记的 pid。
     pub browsers: Arc<BrowserInstances>,
+    /// 本机回环 HTTP 客户端（CDP `/json/version` 探测）：无代理、无重定向、无 cookie，1 s 超时。
+    /// BOSS HTTPS 读请求另用 `zhipin` 的客户端。
+    pub http: reqwest::Client,
 }
 
 impl AppState {
@@ -84,6 +88,7 @@ impl AppState {
             task_logs: Arc::new(TaskLogs::new()),
             browser_lock: BrowserLock::new(),
             browsers: Arc::new(BrowserInstances::new()),
+            http: crate::zhipin::http::loopback_client(Duration::from_secs(1), Duration::from_millis(500)),
         }
     }
 
