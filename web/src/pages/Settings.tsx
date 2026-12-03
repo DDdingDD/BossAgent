@@ -6,6 +6,7 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, Monitor, Moon, RefreshCw, RotateCw, Sun } from 'lucide-react';
 import { api, errorMessage } from '../api';
+import { confirmAndAbortStreaming } from '../agentGuard';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useSettings } from '../hooks/useSettings';
 import { LOCALES } from '../i18n';
@@ -49,7 +50,7 @@ export function SettingsPage({ stream, settings, onNotice }: SettingsProps) {
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-6">
         {settings.error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-4 py-2 text-sm text-bad">{settings.error}</div> : null}
         <ModelForm status={stream.snapshot?.status ?? null} statusVersion={statusVersion} onMessage={onNotice} />
-        <PiAndEnv settings={settings} />
+        <PiAndEnv settings={settings} status={status} />
         <Appearance settings={settings} />
         <DesktopSection onMessage={onNotice} />
         <Diagnostics status={status} onNotice={onNotice} confirmationCount={Object.keys(stream.confirmations).length} />
@@ -70,7 +71,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 /* ---------- Pi 与环境 ---------- */
 
-function PiAndEnv({ settings }: { settings: ReturnType<typeof useSettings> }) {
+function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSettings>; status: PiStatus }) {
   const { t } = useTranslation();
   const [packageDir, setPackageDir] = useState('');
   const [saving, setSaving] = useState(false);
@@ -108,10 +109,18 @@ function PiAndEnv({ settings }: { settings: ReturnType<typeof useSettings> }) {
   };
 
   const savePackageDir = async () => {
+    if (saving) return;
     setSaving(true);
-    const ok = await settings.update({ 'pi.package_dir': packageDir.trim() });
-    setSaving(false);
-    if (ok) void recheck();
+    setError(null);
+    try {
+      if (!(await confirmAndAbortStreaming(status, t('common.interruptStreamingConfirm')))) return;
+      const ok = await settings.update({ 'pi.package_dir': packageDir.trim() });
+      if (ok) void recheck();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const rows: { label: string; tool: EnvToolReport }[] = [
@@ -269,9 +278,12 @@ function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus
   }, [load, confirmationCount]);
 
   const restart = async () => {
+    if (restarting) return;
     setRestarting(true);
-    onNotice(t('settings.restarting'));
+    setError(null);
     try {
+      if (!(await confirmAndAbortStreaming(status, t('common.interruptStreamingConfirm')))) return;
+      onNotice(t('settings.restarting'));
       await api.agent.restart();
     } catch (e) {
       setError(errorMessage(e));

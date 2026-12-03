@@ -303,6 +303,9 @@ impl JobItem {
         if item.boss_job_id.trim().is_empty() {
             return Err("boss_job_id 不能为空".into());
         }
+        if item.encrypt_job_id.trim().is_empty() {
+            return Err("encrypt_job_id 不能为空".into());
+        }
         if item.desc.len() > DESC_MAX_BYTES {
             return Err(format!("desc 超过 {DESC_MAX_BYTES} 字节"));
         }
@@ -722,6 +725,33 @@ mod tests {
         let paths = Paths::new(std::env::temp_dir(), Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("resources"));
         assert!(matches!(WorkerTarget::locate(&paths.resource_dir), Some(WorkerTarget::Script(_))));
         assert!(WorkerTarget::locate(Path::new("/definitely/missing")).is_none());
+    }
+
+    #[test]
+    fn job_item_rejects_blank_encrypt_job_id() {
+        let mut value = json!({
+            "boss_job_id": "boss-1",
+            "encrypt_job_id": "encrypted-1",
+            "title": "Rust 工程师",
+            "company": "示例公司",
+            "city": "上海",
+            "district": "浦东",
+            "salary": "20-30K",
+            "exp": "3-5年",
+            "edu": "本科",
+            "desc": "岗位描述",
+            "url": "https://example.com/job/1",
+            "security_id": "security-1",
+            "brand": { "industry": "互联网", "scale": "100-499人", "stage": "B轮" },
+            "hr": { "name": "招聘者", "title": "HR" },
+            "live_status": "open"
+        });
+        assert!(JobItem::parse(&value).is_ok(), "合法岗位项保持不变");
+
+        for blank in ["", "   ", "\t\r\n"] {
+            value["encrypt_job_id"] = json!(blank);
+            assert_eq!(JobItem::parse(&value).unwrap_err(), "encrypt_job_id 不能为空");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! 进程相关任务：stdout 分帧读 + stdin 写（`rpc_client`）、stderr 环形缓冲、exit watcher（`monitor`）、
 //! 事件路由（`router_task`）。状态经 `watch` 广播并发布 `pi.state`；崩溃 / 启动失败 → `Crashed` 并带 stderr 尾部。
-//! **不自动替用户选择模型**：`get_available_models` 为空或 `get_state.model` 缺省 → `NoModel`（ADR-021）。
+//! **不自动替用户选择模型**：只有持久化的方向默认模型可进入 `Ready`；Pi 自动选择的模型不算用户选择（ADR-021）。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,6 +108,8 @@ struct Running {
 
 struct Inner {
     snapshot: watch::Sender<PiSnapshot>,
+    /// start / restart / switch / stop 的 single-flight 锁；普通 RPC 与 monitor 不获取，避免长锁和退出等待死锁。
+    lifecycle: Mutex<()>,
     running: Mutex<Option<Running>>,
     generation: AtomicU64,
     /// 会话代数：new_session / switch_session 后递增，事件路由据此重置"首条用户消息"判定。
@@ -145,6 +147,7 @@ impl PiManager {
         Self {
             inner: Arc::new(Inner {
                 snapshot: watch::Sender::new(initial),
+                lifecycle: Mutex::new(()),
                 running: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 session_epoch: Arc::new(AtomicU64::new(0)),
@@ -183,6 +186,11 @@ impl PiManager {
 
     /// 启动：有当前方向 → 为其启动 Pi；无方向 → `Idle`（首次引导模式，§7.1）。已在运行则不重复启动。
     pub async fn start_current(&self, state: &AppState) -> Result<(), AppError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        self.start_current_locked(state).await
+    }
+
+    async fn start_current_locked(&self, state: &AppState) -> Result<(), AppError> {
         if self.inner.running.lock().await.is_some() {
             return Ok(());
         }
@@ -204,6 +212,7 @@ impl PiManager {
 
     /// 重启当前方向的 Pi（Crashed → Spawning，§6.9 / §7.4）：先置 `Stopping`（停进程最长 5 s，期间不可对话），再拉起。
     pub async fn restart(&self, state: &AppState) -> Result<(), AppError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
         self.update(state, |s| {
             if !matches!(s.status, PiStatus::Idle | PiStatus::Stopping) {
                 s.status = PiStatus::Stopping;
@@ -211,7 +220,7 @@ impl PiManager {
         })
         .await;
         self.stop_running(state).await;
-        self.start_current(state).await
+        self.start_current_locked(state).await
     }
 
     /// REST handler 不等待进程就绪：后台启动 / 重启 / 切换，结果经 `pi.state` 广播（§7.3、§7.4）。
@@ -249,6 +258,7 @@ impl PiManager {
 
     /// 跨方向切换：`Switching` → 停旧进程（abort 由 Pi 在 stdin EOF 时自行结束）→ 新 cwd 启动（§7.3）。
     pub async fn switch_to(&self, state: &AppState, project: &Project) -> Result<(), AppError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
         self.update(state, |s| {
             s.status = PiStatus::Switching;
             s.project_id = Some(project.id);
@@ -264,6 +274,7 @@ impl PiManager {
 
     /// 停止 Pi 并回到 `Idle`（删除当前方向 / 应用退出）。
     pub async fn stop(&self, state: &AppState) -> Result<(), AppError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
         self.update(state, |s| s.status = PiStatus::Stopping).await;
         self.stop_running(state).await;
         self.update(state, |s| {
@@ -295,9 +306,8 @@ impl PiManager {
         drop(running);
     }
 
-    /// 启动失败 / 崩溃：`Crashed` + stderr 尾部 + 审计。先等 stderr 排空（≤ 500 ms）再截取尾部。
-    async fn set_crashed(&self, state: &AppState, project_id: Option<i64>, message: String, with_tail: bool) {
-        let tail = if with_tail {
+    async fn crash_tail(&self, with_tail: bool) -> Vec<String> {
+        if with_tail {
             let mut eof = self.inner.stderr_eof.subscribe();
             if !*eof.borrow() {
                 let _ = tokio::time::timeout(Duration::from_millis(500), eof.changed()).await;
@@ -305,7 +315,11 @@ impl PiManager {
             self.tail_for_display()
         } else {
             self.snapshot().stderr_tail
-        };
+        }
+    }
+
+    /// 发布崩溃快照。monitor 在 running 槽位锁内调用，确保旧 generation 不会覆盖新状态。
+    async fn publish_crashed(&self, state: &AppState, project_id: Option<i64>, message: String, tail: Vec<String>) {
         tracing::warn!(error = %message, "pi crashed");
         self.update(state, |s| {
             s.status = PiStatus::Crashed;
@@ -315,10 +329,20 @@ impl PiManager {
             s.stderr_tail = tail.clone();
         })
         .await;
+    }
+
+    async fn audit_crashed(state: &AppState, project_id: Option<i64>, message: String) {
         let _ = state
             .audit
             .record("pi.crashed", None, project_id, None, "error", json!({ "error": message }))
             .await;
+    }
+
+    /// 启动失败 / 崩溃：`Crashed` + stderr 尾部 + 审计。先等 stderr 排空（≤ 500 ms）再截取尾部。
+    async fn set_crashed(&self, state: &AppState, project_id: Option<i64>, message: String, with_tail: bool) {
+        let tail = self.crash_tail(with_tail).await;
+        self.publish_crashed(state, project_id, message.clone(), tail).await;
+        Self::audit_crashed(state, project_id, message).await;
     }
 
     fn tail_for_display(&self) -> Vec<String> {
@@ -431,15 +455,21 @@ impl PiManager {
         let session = session_info_from(&st);
         self.inner.session_epoch.fetch_add(1, Ordering::SeqCst);
 
-        // 7. 模型就绪门控（ADR-021）
+        // 7. 模型就绪门控（ADR-021）：只有用户显式选择并持久化的模型可进入 Ready。
+        // Pi 在未传 --model 时会自动选首个模型，但该行为不代表用户选择，不能采用 st["model"] 兜底。
         let available = client.get_available_models().await.map_err(|e| unavailable(e.to_string()))?;
-        let mut model = (!available.is_empty()).then(|| st["model"].clone()).filter(|m| m.is_object());
-        if let Some((provider, id)) = saved_model.as_deref().and_then(models::split_model_ref) {
-            let current = model.as_ref().and_then(models::model_ref);
-            if current.as_deref() != Some(&saved_model.clone().unwrap_or_default()) && !available.is_empty() {
+        let mut model = None;
+        if !available.is_empty()
+            && let Some(saved) = saved_model.as_deref()
+            && let Some((provider, id)) = models::split_model_ref(saved)
+        {
+            let current = st["model"].is_object().then(|| st["model"].clone());
+            if current.as_ref().and_then(models::model_ref).as_deref() == Some(saved) {
+                model = current;
+            } else {
                 match client.set_model(provider, id).await {
                     Ok(m) => model = Some(m),
-                    Err(e) => tracing::warn!(error = %e, model = %saved_model.unwrap_or_default(), "restore project model failed"),
+                    Err(e) => tracing::warn!(error = %e, model = saved, "restore project model failed"),
                 }
             }
         }
@@ -646,12 +676,27 @@ impl PiManager {
         let session = session_info_from(&st);
         self.inner.session_epoch.fetch_add(1, Ordering::SeqCst);
         let is_streaming = st["isStreaming"] == true;
+        let model_key = project_model_key(running.project_id);
+        let saved_model = state.db.with_conn(move |c| SettingsRepo::get(c, &model_key)).await?;
+        let mut model = None;
+        if let Some(saved) = saved_model.as_deref()
+            && let Some((provider, id)) = models::split_model_ref(saved)
+        {
+            let current = st["model"].is_object().then(|| st["model"].clone());
+            if current.as_ref().and_then(models::model_ref).as_deref() == Some(saved) {
+                model = current;
+            } else {
+                match running.client.set_model(provider, id).await {
+                    Ok(m) => model = Some(m),
+                    Err(e) => tracing::warn!(error = %e, model = saved, "restore project model after session change failed"),
+                }
+            }
+        }
         self.update(state, |s| {
             s.session = Some(session.clone());
-            s.model = st["model"].is_object().then(|| st["model"].clone());
-            if s.status != PiStatus::NoModel || s.model.is_some() {
-                s.status = if is_streaming { PiStatus::Streaming } else if s.model.is_some() { PiStatus::Ready } else { PiStatus::NoModel };
-            }
+            // Pi 可能在会话变化时自动选模型；这里仍只认本方向持久化的显式选择。
+            s.model = model.clone();
+            s.status = if is_streaming { PiStatus::Streaming } else if s.model.is_some() { PiStatus::Ready } else { PiStatus::NoModel };
             s.is_streaming = is_streaming;
         })
         .await;
@@ -772,19 +817,27 @@ async fn monitor(
         let _ = exited_tx.send_replace(Some(code));
         return;
     }
-    // 意外退出：撤销本方向 token、广播 Crashed（退出码 + stderr 尾部）、清空运行槽；
-    // 完成后才发 exited，使等待方（启动失败的兜底）看到的是 monitor 的结论
-    state.agent_tokens.revoke_project(project_id);
+    let tail = pi.crash_tail(true).await;
     let reason = match code {
         Some(c) => format!("Pi 进程意外退出（退出码 {c}）"),
         None => "Pi 进程意外终止".to_owned(),
     };
-    pi.set_crashed(&state, Some(project_id), reason, true).await;
-    {
+    // 意外退出：只有当前 generation 才能接管槽位、撤 token 并广播 Crashed。
+    // 状态发布完成前一直持有槽位锁，保证旧 monitor 不会覆盖新进程的 Ready；
+    // 完成后才发 exited，使启动失败的兜底看到的是 monitor 的结论。
+    let current = {
         let mut slot = pi.inner.running.lock().await;
-        if slot.as_ref().is_some_and(|r| r.generation == generation) {
+        let current = pi.inner.generation.load(Ordering::SeqCst) == generation
+            && slot.as_ref().is_some_and(|r| r.generation == generation);
+        if current {
             *slot = None;
+            state.agent_tokens.revoke_project(project_id);
+            pi.publish_crashed(&state, Some(project_id), reason.clone(), tail).await;
         }
+        current
+    };
+    if current {
+        PiManager::audit_crashed(&state, Some(project_id), reason).await;
     }
     let _ = exited_tx.send_replace(Some(code));
 }

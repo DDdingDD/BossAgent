@@ -148,7 +148,7 @@ async fn stream_starts_with_snapshot_then_forwards_filtered_events() {
     let server = spawn_server("ready", None).await;
     let st = &server.state;
     let p1 = project(st, "方向B").await;
-    let p2 = bossagent_backend::api::rest::projects::create_project(st, "方向C", Value::Object(Default::default())).await.unwrap().0;
+    let p2 = project(st, "方向C").await;
     st.pi.start_current(st).await.unwrap();
     wait_status(st, PiStatus::Ready).await;
 

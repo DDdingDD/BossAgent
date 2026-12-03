@@ -2,15 +2,17 @@
 
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, LoaderCircle, ShieldAlert, X } from 'lucide-react';
+import { Check, LoaderCircle, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import type { Ticket, TicketStatus } from '../types';
 import { formatTime, prettyJson } from '../util';
 
 interface ConfirmationCardProps {
   ticket: Ticket;
   busy: boolean;
+  disabled: boolean;
   onApprove: (ticket: Ticket) => void;
   onReject: (ticket: Ticket) => void;
+  onRetry: (ticket: Ticket) => void;
 }
 
 const STATUS_STYLE: Record<TicketStatus, string> = {
@@ -36,11 +38,12 @@ function PreviewValue({ value }: { value: unknown }) {
   return <pre className="overflow-x-auto rounded bg-panel/80 p-2 font-mono text-xs">{prettyJson(value)}</pre>;
 }
 
-export function ConfirmationCard({ ticket, busy, onApprove, onReject }: ConfirmationCardProps) {
+export function ConfirmationCard({ ticket, busy, disabled, onApprove, onReject, onRetry }: ConfirmationCardProps) {
   const { t } = useTranslation();
   const remaining = useRemainingSeconds(ticket.expires_at);
   const expired = ticket.status === 'expired' || remaining === 0;
   const pending = ticket.status === 'pending' && !expired;
+  const retryable = ticket.status === 'approved' && !expired;
 
   return (
     <div className={`rounded-xl border p-4 shadow-sm ${pending ? 'border-warn/50 bg-warn-soft/40' : 'border-border bg-panel'}`}>
@@ -77,24 +80,39 @@ export function ConfirmationCard({ ticket, busy, onApprove, onReject }: Confirma
       </dl>
       {ticket.reject_reason ? <div className="mt-2 text-xs text-bad">{ticket.reject_reason}</div> : null}
       <div className="mt-3 flex gap-2">
-        <button
-          type="button"
-          disabled={!pending || busy}
-          onClick={() => onApprove(ticket)}
-          className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-          {t('chat.confirmApprove')}
-        </button>
-        <button
-          type="button"
-          disabled={!pending || busy}
-          onClick={() => onReject(ticket)}
-          className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm font-medium text-ink-2 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <X className="h-3.5 w-3.5" />
-          {t('chat.confirmReject')}
-        </button>
+        {pending ? (
+          <>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onApprove(ticket)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              {t('chat.confirmApprove')}
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onReject(ticket)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm font-medium text-ink-2 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <X className="h-3.5 w-3.5" />
+              {t('chat.confirmReject')}
+            </button>
+          </>
+        ) : null}
+        {retryable ? (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => onRetry(ticket)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm font-medium text-ink-2 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            {t('chat.confirmRetry')}
+          </button>
+        ) : null}
       </div>
     </div>
   );

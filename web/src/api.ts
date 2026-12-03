@@ -136,6 +136,7 @@ export const api = {
   },
 
   confirmations: {
+    list: (projectId?: number) => request<{ items: Ticket[] }>(`/api/confirmations${buildQuery({ project_id: projectId })}`).then((r) => r.items),
     approve: (id: string) => request<Ticket>(`/api/confirmations/${id}/approve`, { method: 'POST' }),
     reject: (id: string, reason?: string) => request<Ticket>(`/api/confirmations/${id}/reject`, { method: 'POST', ...(reason ? { body: JSON.stringify({ reason }), headers: { 'Content-Type': 'application/json' } } : {}) }),
   },

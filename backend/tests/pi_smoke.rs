@@ -108,15 +108,24 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
     };
     let server = spawn_server().await;
     let state = &server.state;
-    // 内置 provider + 测试 Key（ADR-021：只落自管目录的 models.json）→ Pi 列出模型 → Ready；health 命令不调用模型
+    // 内置 provider + 测试 Key（ADR-021：只落自管目录的 models.json）→ Pi 列出模型。
+    // 仍需通过真实 set_model 显式选择，测试不得把 Pi 自动选择当作用户选择。
     configure_models(state);
     assert!(server.dir.path().join("agent").join("pi").join("models.json").is_file(), "models.json 应在 <HOME>/agent/pi 下");
     let trust_file = state.paths.agent_pi.join("trust.json");
     let trust_before = std::fs::read(&trust_file).ok();
     let project = create_project(state, "冒烟", json!({})).await.expect("create project").0;
     state.pi.start_current(state).await.expect("start pi");
-    let snap = common::wait_status(state, PiStatus::Ready).await;
+    let snap = common::wait_status(state, PiStatus::NoModel).await;
     assert_eq!(snap.project_id, Some(project.id));
+    assert!(snap.model.is_none());
+    let available = state.pi.get_available_models().await.expect("available models");
+    let selected = available.first().expect("provider configured above must expose a model");
+    let provider = selected["provider"].as_str().expect("model provider");
+    let model_id = selected["id"].as_str().expect("model id");
+    state.pi.set_model(state, provider, model_id).await.expect("explicitly select model");
+    let snap = common::wait_status(state, PiStatus::Ready).await;
+    assert_eq!(snap.model.as_ref().and_then(|m| m["id"].as_str()), Some(model_id));
 
     // 扩展已被加载：命令可见且来源为扩展；加载阶段没有 extension_error
     let mut events = state.bus.subscribe();

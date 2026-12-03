@@ -68,7 +68,9 @@ async fn wait_started(state: &bossagent_backend::state::AppState, before: i64) {
         assert!(std::time::Instant::now() < deadline, "等待 Pi 重启超时，状态 {:?}", state.pi.snapshot().status);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    wait_status(state, PiStatus::Ready).await;
+    // 审计在状态发布之后写入；NoModel 也是本轮启动成功的终态。
+    let snap = state.pi.snapshot();
+    assert!(matches!(snap.status, PiStatus::Ready | PiStatus::NoModel), "启动后状态应为 Ready/NoModel：{:?}，error={:?}", snap.status, snap.error);
 }
 
 #[tokio::test]
@@ -135,7 +137,7 @@ async fn no_model_gate_models_and_provider_configuration() {
     }
     let dir = tempfile::tempdir().unwrap();
     let state = mock_state(dir.path(), "nomodel").await;
-    let p = project(&state, "方向C").await;
+    let p = project_without_model(&state, "方向C").await;
     state.pi.start_current(&state).await.unwrap();
     wait_status(&state, PiStatus::NoModel).await;
 
@@ -163,7 +165,7 @@ async fn no_model_gate_models_and_provider_configuration() {
     assert!(body["data"]["builtin"].as_array().unwrap().iter().any(|v| v == "anthropic"));
     assert_eq!(body["data"]["pi_status"], json!("no_model"));
 
-    // 先切剧本为 ready，保存 provider 触发重启后应进入 Ready
+    // 先切剧本为 ready：保存 provider 后有可用模型，但用户尚未选择时仍为 NoModel。
     set_scenario(&state, "ready");
     let n0 = started_count(&state).await;
     let (status, body) =
@@ -182,6 +184,17 @@ async fn no_model_gate_models_and_provider_configuration() {
     wait_started(&state, n0).await;
     let snap = state.pi.snapshot();
     assert_eq!(snap.project_id, Some(p.id), "重启后仍是当前方向");
+    assert_eq!(snap.status, PiStatus::NoModel);
+    assert!(snap.model.is_none(), "Pi 自动返回的首个模型不代表用户选择");
+    let (status, body) = get(&state, "/api/agent/models").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["models"].as_array().unwrap().len(), 2);
+    assert!(body["data"]["current"].is_null());
+
+    // 通过真实模型选择 API 显式选择后才进入 Ready；后续重启恢复该选择。
+    let (status, body) = call(&state, Method::PUT, "/api/agent/model", Some(&json!({ "provider": "mock", "model_id": "mock-sonnet" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_status(&state, PiStatus::Ready).await;
 
     // 只改 Key 不带 models → 沿用已保存的模型列表
     let n1 = started_count(&state).await;
@@ -298,6 +311,7 @@ async fn sessions_rest_list_create_rename_delete_switch() {
     let (status, body) = call(&state, Method::PATCH, &format!("/api/sessions/{first_id}"), Some(&json!({ "title": "第一轮" }))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["title"], json!("第一轮"));
+    assert_eq!(body["data"]["is_current"], json!(false), "重命名非当前会话不得把它标成当前");
     assert_eq!(state.pi.snapshot().session.unwrap().name.as_deref(), Some("第二轮"), "当前会话名不受影响");
     // 空名 / 过长 / 不存在 → 400 / 400 / 404
     let (status, _) = call(&state, Method::PATCH, &format!("/api/sessions/{first_id}"), Some(&json!({ "title": "  " }))).await;

@@ -3,13 +3,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, FolderOpen, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { errorMessage } from '../api';
+import { confirmAndAbortStreaming } from '../agentGuard';
 import type { useProjects } from '../hooks/useProjects';
+import type { PiStatus } from '../types';
 
 interface ProjectSwitcherProps {
   projects: ReturnType<typeof useProjects>;
+  status: PiStatus;
 }
 
-export function ProjectSwitcher({ projects }: ProjectSwitcherProps) {
+export function ProjectSwitcher({ projects, status }: ProjectSwitcherProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -54,6 +58,20 @@ export function ProjectSwitcher({ projects }: ProjectSwitcherProps) {
     const ok = await projects.rename(id, trimmed);
     setBusy(false);
     if (ok) reset();
+  };
+
+  const switchProject = async (id: number) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (!(await confirmAndAbortStreaming(status, t('common.interruptStreamingConfirm')))) return;
+      const ok = await projects.switchTo(id);
+      if (ok) reset();
+    } catch (e) {
+      projects.setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const remove = async (id: number) => {
@@ -107,13 +125,7 @@ export function ProjectSwitcher({ projects }: ProjectSwitcherProps) {
                     <button
                       type="button"
                       disabled={busy || project.is_current}
-                      onClick={() => {
-                        setBusy(true);
-                        void projects.switchTo(project.id).then((ok) => {
-                          setBusy(false);
-                          if (ok) reset();
-                        });
-                      }}
+                      onClick={() => void switchProject(project.id)}
                       className={`flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left ${project.is_current ? 'text-accent' : 'text-ink-2'} disabled:cursor-default`}
                     >
                       <Check className={`h-3.5 w-3.5 shrink-0 ${project.is_current ? '' : 'invisible'}`} />

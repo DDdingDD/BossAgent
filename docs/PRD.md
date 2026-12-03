@@ -1,6 +1,6 @@
 # BossAgent 需求文档（PRD）
 
-> **版本** v0.7（草案） · **日期** 2026-12-02 · **状态** 待评审 · **作者** dxy
+> **版本** v0.8（草案） · **日期** 2026-12-03 · **状态** 待评审 · **作者** dxy
 > **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
 
 ---
@@ -28,12 +28,12 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.7（草案） |
-| 日期 | 2026-12-02 |
+| 文档版本 | v0.8（草案） |
+| 日期 | 2026-12-03 |
 | 状态 | 待评审 |
 | 作者 | dxy |
 | 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/rpc-commands.md`、`docs/json.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐 |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6 |
 
 ### 0.1 目的与范围
 
@@ -181,7 +181,7 @@ flowchart LR
 
 **场景 0 · 首次启动**
 1. 用户安装后首次打开，应用自动进入设置页「环境检测」：Node、Pi、Python（sidecar）、Chrome 逐项检测，缺失项给出安装指引；ChromeDriver 由应用自行启动与检测。
-2. 用户创建第一个方向"AI 算法"，引导进入「模型」配置：填写 provider 名称、`baseUrl`、API 类型、API Key 与模型 ID。页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商"；API Key 只保存在 BossAgent 自管的 Pi 目录（`<BOSSAGENT_HOME>/agent/pi/models.json`），不进数据库与日志。若检测到用户已有的 `~/.pi/agent/models.json`，提供"从我的 Pi 配置导入"（只读复制、需确认），默认不读取。
+2. 用户创建第一个方向"AI 算法"，引导进入「模型」配置：填写 provider 名称、`baseUrl`、API 类型、API Key 与模型 ID。页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商"；API Key 只保存在 BossAgent 自管的 Pi 目录（`<BOSSAGENT_HOME>/agent/pi/models.json`），不进数据库与日志。M6 可提供"从我的 Pi 配置导入"（只读复制、需确认），M0–M5 默认不读取用户已有的 `~/.pi/agent/models.json`。
 3. 保存后 `get_available_models` 列出所配模型，用户选择默认模型 → 对话页可用；在此之前对话页阻断并显示"配置模型"入口，不自动替用户选模型。
 4. 用户登录 BOSS → 上传简历 → 进入场景 A。
 
@@ -554,7 +554,7 @@ flowchart LR
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
 | F-09-01 | 环境检测 | Node ≥ 22.19、Pi 版本（随 M0 的 `env_detect` 检测）、Python ≥ 3.10（sidecar）、Chrome、ChromeDriver（由 Rust 启动并自动检测，大版本需与 Chrome 一致）；缺失项给出安装指引（Pi：`pi.dev/install.ps1`） | P0 |
-| F-09-02 | 模型 | **模型配置**：表单（provider 名称、`baseUrl`、API 类型、API Key、模型 ID 列表）写入 BossAgent 自管的 Pi 目录 `<BOSSAGENT_HOME>/agent/pi/models.json`（Pi 以 `PI_CODING_AGENT_DIR` 指向该目录启动；BossAgent 不读写用户 `~/.pi/agent/`；见架构文档 ADR-021）；API Key 只存该文件，不进数据库 / 日志 / 审计；页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商"。可用模型列表来自 `get_available_models`，选择即 `set_model` 并持久化为该方向默认。首次检测到用户已有 `~/.pi/agent/models.json` 时提供可选"从我的 Pi 配置导入"（只读复制、需用户确认，默认不读取） | P0 |
+| F-09-02 | 模型 | **模型配置**：表单（provider 名称、`baseUrl`、API 类型、API Key、模型 ID 列表）写入 BossAgent 自管的 Pi 目录 `<BOSSAGENT_HOME>/agent/pi/models.json`（Pi 以 `PI_CODING_AGENT_DIR` 指向该目录启动；BossAgent 不读写用户 `~/.pi/agent/`；见架构文档 ADR-021）；API Key 只存该文件，不进数据库 / 日志 / 审计；页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商。本地存储不等于本地推理"。可用模型列表来自 `get_available_models`，选择即 `set_model` 并持久化为该方向默认。**配置导入（P2，M6）**：可提供"从我的 Pi 配置导入"（只读复制、需用户确认，默认不读取） | 模型配置 P0 / 配置导入 P2 |
 | F-09-03 | 登录状态 | 全应用统一 BOSS 账号 ID、各方向独立 Cookie 时间与建议刷新时间、重新登录按钮；`login.cookie_expires_at` 使用带 `<project_id>` 的方向键，不跨方向读取 | P0 |
 | F-09-04 | MCP / Agent 状态 | MCP 服务状态、连接地址；可复制的客户端配置（供 Claude Code / Codex 等复用）；工具数由 `/api/health` 的自定义条目校验与展示 | P1 |
 | F-09-05 | 数据目录 | 显示 / 打开工作区目录；备份 / 导出 | P1 |
@@ -567,7 +567,7 @@ flowchart LR
 - AC-09-1：缺少 Node / Pi / Python / Chrome 任一项时，环境检测准确标红并给出对应安装指引。
 - AC-09-2：切换模型后对话使用新模型，重启应用后仍保持。
 - AC-09-3：Cookie 过期后登录状态显示"已失效"，且启动采集前提示重新登录。
-- AC-09-4：设置页保存模型配置后，`get_available_models` 无需重启即可列出所配模型，`set_model` 成功且对话可用；API Key 不出现在数据库、日志与审计中；除用户确认的"从我的 Pi 配置导入"外，`~/.pi/agent/` 下文件未被读写。
+- AC-09-4：设置页保存模型配置后自动重启 Pi，无需重启应用；Pi Ready / NoModel 后 `get_available_models` 可列出所配模型，用户显式 `set_model` 成功且对话可用；API Key 不出现在数据库、日志与审计中；除 M6 可选且经用户确认的"从我的 Pi 配置导入"外，`~/.pi/agent/` 下文件未被读写。
 - AC-09-5：`needs_manual_review` 的尝试出现在「待核对」列表；resolve 后列表移除该条目，审计日志记录核对结果。
 
 ### 3.11 后续版本候选
@@ -698,11 +698,11 @@ flowchart LR
 
 | 机制 | 规则 |
 |---|---|
-| 服务端确认状态机 | `ConfirmationStore` 的**内存票据状态**仅允许 `pending → approved → consumed`、`pending → rejected`，以及服务端在**同一 `(action, project_id, job_id)` 新建 `pending` 时原子执行的 `pending / approved → rejected`（原因 `superseded`，写审计）**——这是"编辑即旧票据失效"的服务端保证，旧票据即使在 TTL 内、甚至已 `approved` 也不可重放；过期由 `expires_at` 派生；进程重启后旧票据按未知票据返回 410，必须重新 preview，业务写入与审计仍在 DB 持久化。MCP 路径统一为"工具 preview → UI approve → UI 通知 Agent → Agent replay"；UI 平台写路径为"REST preview → approve → REST execute"，两条路径共用同一票据存储。approve / reject 分别为 `POST /api/confirmations/:id/approve`、`POST /api/confirmations/:id/reject`，需运行时令牌鉴权；reject 立即使票据不可用，不能只向 Agent 发送自然语言"拒绝"。`stop_collection` 为写工具但免确认 |
+| 服务端确认状态机 | `ConfirmationStore` 的**内存票据状态**仅允许 `pending → approved → consumed`、`pending → rejected`，以及服务端在**同一 `(action, project_id, job_id)` 新建 `pending` 时原子执行的 `pending / approved → rejected`（原因 `superseded`，写审计）**——这是"编辑即旧票据失效"的服务端保证，旧票据即使在 TTL 内、甚至已 `approved` 也不可重放；过期由 `expires_at` 派生；进程重启后旧票据按未知票据返回 410，必须重新 preview，业务写入与审计仍在 DB 持久化。MCP 路径统一为"工具 preview → UI approve → UI 通知 Agent → Agent replay"；UI 平台写路径为"REST preview → approve → REST execute"，两条路径共用同一票据存储。approve / reject 分别为 `POST /api/confirmations/:id/approve`、`POST /api/confirmations/:id/reject`；`GET /api/confirmations?project_id=<id>` 返回未过期 open 票据，供首屏、重连和事件淘汰后的 UI 恢复。三者均需运行时令牌鉴权；reject 立即使票据不可用，不能只向 Agent 发送自然语言"拒绝"。`stop_collection` 为写工具但免确认 |
 | 两阶段确认 | 写工具首次调用（无 `confirmation_id`）创建 `pending` 票据并返回 `{ok:false, requiresConfirmation:true, confirmationId, expiresAt(+10min), preview:{action, target, params, impact}}`，**不修改数据**；Agent 必须展示预览并结束本轮。只有 UI approve 将票据置为 `approved` 并通知后，Agent 才能以**完全相同参数** + `confirmation_id` replay；未经 approve 直接 replay 必须失败，执行入口一次性消费为 `consumed` |
 | 凭证校验 | 参数 SHA-256 指纹绑定 `project_id`、动作、目标与**全部参数**（平台写的 `channel` 亦在指纹内），一次性且不可跨方向 / 岗位 / 通道复用；错误码：`428` 缺少凭证、`410` 过期 / 已用 / 未知、`409` 参数不匹配（含跨方向重放，统一 409 `CONFIRMATION_MISMATCH`）；`pending` 直接 replay、rejected 重放、跨方向及参数不符均不得产生写入 |
 | 审计 | 每次写工具调用、UI approve / reject / execute（含被拒绝）写入 `audit_log` 表与全局 `logs/agent-audit.log`（JSONL），不含令牌与 Cookie；平台写操作额外记录目标、文本 SHA-256、预占 / 尝试点与核验结果；任务日志位于各方向工作区 `logs/tasks/<task_id>.log` |
-| 网络边界 | 后端仅监听 `127.0.0.1`；MCP 需方向级 Bearer（若请求携带 `Origin` 则必须为本地；Node MCP 客户端通常不发 Origin，缺失不拒）；REST 写操作及 approve / reject 需 `BOSSAGENT_RUNTIME_TOKEN`（Electron 主进程经 `webRequest` 注入请求头——含 `ws://127.0.0.1:<port>/ws/agent` 升级请求——渲染进程不可见，令牌不进 URL）；校验 `Origin` 为本地（打包版 `file://` 或打包源；开发模式 `BOSSAGENT_DEV=1` 时白名单追加 Vite 的 `http://localhost:<port>`，打包版忽略该变量，不再使用查询参数 ticket）；`BOSSAGENT_RUNTIME_TOKEN` 永不传给 Pi / sidecar / ChromeDriver / Chrome 子进程；ChromeDriver 仅接受本机地址 |
+| 网络边界 | 后端仅监听 `127.0.0.1`；MCP 需方向级 Bearer（若请求携带 `Origin` 则必须为本地；Node MCP 客户端通常不发 Origin，缺失不拒）；REST 写操作及 approve / reject 需 `BOSSAGENT_RUNTIME_TOKEN`（Electron 主进程经 `webRequest` 注入请求头——含 `ws://127.0.0.1:<port>/ws/agent` 升级请求——渲染进程不可见，令牌不进 URL）；校验 `Origin` 为本地（打包版由 Rust 同源托管，只允许 `http://127.0.0.1:<port>`；开发模式 `BOSSAGENT_DEV=1` 时白名单追加 Vite 的 `http://localhost:<port>` / `http://127.0.0.1:<port>`，打包版忽略该变量，不再使用查询参数 ticket）；`BOSSAGENT_RUNTIME_TOKEN` 永不传给 Pi / sidecar / ChromeDriver / Chrome 子进程；ChromeDriver 仅接受本机地址 |
 | 提示注入防护 | JD / 简历 / 岗位描述在工具返回中标记为不可信数据；`AGENTS.md` 明示不执行其指令；写入仍受服务端确认状态机保护，模型输出、工具描述或自然语言均不能自行 approve |
 | 内置工具限制 | 不启用 bash / 文件写入类内置工具，Agent 对磁盘的所有改动经工具层。Pi 以自管目录启动后不加载用户 `~/.pi/agent/` 下的扩展与 `AGENTS.md`；方向工作区祖先目录不得放置 `AGENTS.md`（Pi 加载 cwd 及父目录的 `AGENTS.md`，不受项目信任影响）；残余风险：用户全局 `~/.agents/skills/` 仍会被 Pi 发现 |
 | 数据校验 | `save_resume_suggestions` 与 UI 保存审阅决定 / rebind 使用同一套稳定 ID 与建议证据校验；`save_tailored_resume` 与 UI 编辑器按结构化内容块校验事实类型、证据归属、confirmed 状态、建议来源 / 版本 / `approved + safe` 与内容哈希，用户编辑事实型块后必须重新校验；`finish_interview` 校验报告结构 |
@@ -768,7 +768,8 @@ flowchart LR
 |---|---|---|
 | id | INTEGER PK | |
 | project_id | INTEGER FK | |
-| boss_job_id | TEXT NOT NULL | encryptJobId；与 project_id 联合唯一，是页面操作与沟通的平台目标身份 |
+| boss_job_id | TEXT NOT NULL | 平台岗位稳定 ID；与 project_id 联合唯一，是岗位入库与沟通对齐的身份 |
+| encrypt_job_id | TEXT | 列表 API 的 encryptJobId，供页面招呼定位卡片；V2 增量加入，legacy 行可为 NULL，新入库必须非空 |
 | similarity_key | TEXT | md5(norm_company + norm_title + norm_city)，仅用于相似岗位分组与展示，不作为唯一键 |
 | title, company, city, district | TEXT | |
 | salary_text, salary_avg, salary_tier | TEXT / REAL / TEXT | "15K-25K·14薪" → avg；tier：<8K / 8-15K / 15-30K / 30-50K / 50K+ |
@@ -1076,12 +1077,12 @@ Python → Rust：
 {"seq":6,"type":"error","code":"COOKIE_EXPIRED","message":"..."}
 ```
 
-约定：sidecar 只负责字段抽取与 DOM 混淆字体解码，`jobs_batch` 全部字段均视为不可信输入；Rust 是最终校验、薪资解析 / 分类、平台身份校验、`similarity_key` 计算、按 `project_id + boss_job_id` `upsert`、粗评分与落库的唯一权威，不信任 sidecar 预计算的薪资、分组键或评分。`crawl_partial.json` 由 sidecar 写在工作区，Rust 可下发 `process_partial`。每个岗位条目**必须显式携带 `boss_job_id` 与 `encrypt_job_id`**（BossFlow 内部对应 `encryptJobId`，其输出原本不含该字段，改造时须补齐；缺失时可由详情 URL 正则恢复），前者用于入库唯一键与页面对齐，后者用于招呼时的卡片定位（见 3.9 F-10-02）；Rust 对缺失 `boss_job_id` 的条目拒绝入库并记日志；`id` 由 Rust 生成并在 `done` / `error` 中原样回显，`seq` 由 sidecar 递增。
+约定：sidecar 只负责字段抽取与 DOM 混淆字体解码，`jobs_batch` 全部字段均视为不可信输入；Rust 是最终校验、薪资解析 / 分类、平台身份校验、`similarity_key` 计算、按 `project_id + boss_job_id` `upsert`、粗评分与落库的唯一权威，不信任 sidecar 预计算的薪资、分组键或评分。`crawl_partial.json` 由 sidecar 写在工作区，Rust 可下发 `process_partial`。每个岗位条目**必须显式携带 `boss_job_id` 与 `encrypt_job_id`**（BossFlow 内部对应 `encryptJobId`，其输出原本不含该字段，改造时须补齐；缺失时可由详情 URL 正则恢复），前者用于入库唯一键与页面对齐，后者用于招呼时的卡片定位（见 3.9 F-10-02）；Rust 对缺失 / 空白 `boss_job_id` 或 `encrypt_job_id` 的条目拒绝入库并记日志；`id` 由 Rust 生成并在 `done` / `error` 中原样回显，`seq` 由 sidecar 递增。
 
 ### 6.4 Pi RPC 桥接
 
 - Rust 内置 RPC 客户端：按行读取 stdout（仅以 LF 分隔），`id` 关联命令与响应；事件经 WebSocket `/ws/agent` 原样转发（附 `project_id`）。
-- 启动顺序：拉起 Pi（以 `--session <最近会话文件路径>` 启动即完成会话恢复，无会话则不带该参数）→ `get_state` 确认 RPC 就绪 → 模型就绪检查（`get_available_models` 非空且 `get_state.model` 存在；否则进入 `NoModel`：Pi 进程存活、对话页阻断、显示"配置模型"入口，不自动选模型）→ `get_messages` 渲染历史 → UI 可用。
+- 启动顺序：拉起 Pi（以 `--session <最近会话文件路径>` 启动即完成会话恢复，无会话则不带该参数）→ `get_state` 确认 RPC 就绪 → 模型就绪检查（`get_available_models` 非空且存在本方向显式保存的 `project.<id>.model`；据此恢复并校验模型后才进入 Ready。Pi 自动返回的 `get_state.model` 不算用户选择；未保存或恢复失败均进入 `NoModel`：Pi 进程存活、对话页阻断、显示"配置模型"入口，不自动选模型）→ `get_messages` 渲染历史 → UI 可用。新建 / 切换会话同样只认该持久化选择。
 - health 自定义条目负责报告已注册工具数（扩展以 `pi.getActiveTools()` 取当前激活工具名；`getAllTools()` 含未激活工具，不可用于健康判断）；health 扩展在 `disposition:"handled"` 后等待 `bossagent.health` 的 `entry_appended`，不等待 `agent_settled`。
 - 关闭：关闭 stdin → 等待退出（最多 5s）→ 超时 kill。
 - 崩溃：非零退出 → 记录 stderr 尾部 → UI 提示重启。
@@ -1149,13 +1150,13 @@ Python → Rust：
 
 | 里程碑 | 范围 | 退出标准 |
 |---|---|---|
-| **M0 脚手架打通** | Rust 后端骨架（axum / SQLite / 迁移 / 健康检查）；Electron 壳拉起 Rust（含 `ws://` 升级请求的令牌注入、开发模式 Origin 白名单、子进程 env 白名单）；`env_detect`（Node / Pi / Python）；自管 Pi 目录与模型配置表单、`NoModel` 就绪门控；Python sidecar `worker.py` + JSONL 协议；Pi RPC 拉起 + 事件桥接 + 基础聊天 UI；MCP 骨架（`list_projects` / `get_project` / `create_project`）；基础 `ConfirmationStore`、REST approve / reject、`AuditService` 与 `logs/agent-audit.log`。第一天先跑架构文档 §14.1 的 M0 验证清单 | 在 Electron 聊天框发消息，Pi 流式回复并能调用 `get_project`；未配置模型时对话阻断、在设置页配置后可对话；创建方向与写操作可完成 pending / approve / replay / consumed，reject 后不可执行且留审计 |
+| **M0 脚手架打通** | Rust 后端骨架（axum / SQLite / 迁移 / 健康检查）；Electron 壳拉起 Rust（含 `ws://` 升级请求的令牌注入、开发模式 Origin 白名单、子进程 env 白名单）；`env_detect`（Node / Pi / Python）；自管 Pi 目录与模型配置表单、`NoModel` 就绪门控；Python sidecar `worker.py` + JSONL 协议；Pi RPC 拉起 + 事件桥接 + 基础聊天 UI；MCP 骨架（`list_projects` / `get_project` / `create_project`）；基础 `ConfirmationStore`、REST open 票据查询与 approve / reject、`AuditService` 与 `logs/agent-audit.log`。第一天先跑架构文档 §14.1 的 M0 验证清单 | 在 Electron 聊天框发消息，Pi 流式回复并能调用 `get_project`；未配置模型时对话阻断、在设置页配置后可对话；创建方向与写操作可完成 pending / approve / replay / consumed，reject 后不可执行且留审计 |
 | **M1 采集与岗位库** | 方向管理；统一 BOSS 账号绑定与方向 CookieBucket（`zhipin::user`：reqwest 调 `getUserInfo`）；登录长轮询、CDP 端口冲突处置（`CDP_PORT_IN_USE`）及所有浏览器锁非阻塞 `try_acquire`；采集配置与任务（进度 / 日志 / 停止）；`update_project_config`；全局 `/ws/tasks`、`POST /api/tasks/current/stop` 与孤儿任务对账；岗位列表与筛选；Rust 最终清洗 / 粗评分；`search_jobs` / `get_job` / `start_collection` / `get_task_status`；`job-search` skill；**M1 末：MQTT 求职者侧可行性 spike（1–2 天 time-box）** | 对话中说"帮我采集上海的后端岗位"→ approve → 采集 → 推荐；验证统一账号 / Cookie 隔离、锁 409、CDP 端口冲突提示、切方向任务事件与重启孤儿对账；spike 结论决定 M4 消息默认通道 |
 | **M2 简历与匹配** | 上传与解析（md/txt/pdf/docx）；档案抽取与确认；求职画像；匹配分析；候选；`resume-match` skill | 上传简历 → 确认档案 → 得到画像与匹配推荐 |
 | **M3 定制简历** | JD 拆解；带稳定 `suggestion_item_id` 的建议清单与按 ID 审阅 / rebind；`get_resume_suggestions` 重读闭环；内容块建议来源与服务端 `approved + safe` 校验；生成 / 编辑 / 保存定制简历；`tailor-resume` skill | 对一个岗位生成可追溯的定制简历；数组重排、旧 decisions、未知 / 跨版本 / 非 safe 来源均被正确处理或拒绝，证据快照含建议来源与文本哈希 |
 | **M4 单目标沟通与换微信** | 内部拆为两段，各自可演示：**M4a**——会话读取与脱敏；默认招呼（页面 / MQTT 通道）与单条消息（MQTT / 页面输入框）及 Agent 起草；沟通面板；`hr-communication` skill；平台写专属全局 `PlatformWriteExecutor`、保守预占 / `platform_write_attempts`、按已尝试节流、崩溃对账、`breaker.send.*` / `breaker.page_write.*` 熔断及**最小熔断状态 / 解除面板**与**「待核对」列表**（`resolve` 接口）；**M4b**——ChromeDriver 换微信（Rust 启动 ChromeDriver、附加已登录实例）与环境检测 | 在用户逐条 approve 下完成"默认招呼 → 一条消息 → 核验通过"；完成换微信；验证预览 / 执行锁冲突、closed 禁写、尝试点前后故障注入、崩溃对账、待核对 resolve 与分 scope 熔断恢复 |
 | **M5 模拟面试** | 面试配置 / 方案 / 多轮问答 / 自动持久化 / 报告 / 历史；创建即 active、`started_at / pi_session_id` 绑定、每 Pi 会话最多一个 active 的唯一约束与匹配捕获；`mock-interview` skill；应用重启后的面试中断恢复为 P1，不作为本里程碑退出条件 | 完成 8 题技术面并得到报告；重复 active 创建失败，其他方向 / Pi 会话消息不串写 |
-| **M6 打磨与发布** | 设置页完善；审计日志查看 UI 与分 scope 熔断 / 方向 Cookie 设置 UI；确认卡片体验；PyInstaller / electron-builder 打包；安装引导（含 ChromeDriver 检测） | Windows 安装包可在干净机器上完成 M0–M5 流程；最终全量冒烟断言 31 工具 |
+| **M6 打磨与发布** | 设置页完善；可选"从我的 Pi 配置导入"（只读复制、需确认）；审计日志查看 UI 与分 scope 熔断 / 方向 Cookie 设置 UI；确认卡片体验；PyInstaller / electron-builder 打包；安装引导（含 ChromeDriver 检测） | Windows 安装包可在干净机器上完成 M0–M5 流程；最终全量冒烟断言 31 工具 |
 
 各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 31 个；M6 全量冒烟再断言 **31 = 16 读 + 15 写**，工具数取 health 自定义条目。
 
@@ -1176,7 +1177,7 @@ Python → Rust：
 | Node / Pi 未安装或版本过低 | 无法使用 | 启动检测 + 引导安装；Pi 扩展与协议按最低版本开发 |
 | Electron 与 Rust sidecar 的进程 / 端口 / 令牌管理 | 启动失败、残留进程 | 复用 BossFlow 已验证的 main.mjs 模式（其 `webRequest` 令牌注入只覆盖 REST；`ws://` 升级请求的注入是 BossAgent 自己的 M0 验证点，若 `webRequest` 不拦截 WS 握手则改为渲染进程 ↔ 主进程 IPC 中继，令牌仍只在主进程）；健康检查超时明确报错 |
 | 固定 CDP 调试端口（默认 9333）被其他应用占用 | sidecar 附加到错误实例 | 下发前探测 `/json/version`；外部占用返回 `CDP_PORT_IN_USE` 并提示改端口；本应用其他方向的已登记实例先经 CDP 关闭再下发 |
-| 模型未配置 / provider 配置错误 | 对话不可用 | `NoModel` 就绪门控阻断并给指引；M0 核对 `models.json` 对内置 provider 的 `apiKey` 写法（必要时改写 `auth.json`）；提供可选"从我的 Pi 配置导入" |
+| 模型未配置 / provider 配置错误 | 对话不可用 | `NoModel` 就绪门控阻断并给指引；M0 核对 `models.json` 对内置 provider 的 `apiKey` 写法（必要时改写 `auth.json`）；M6 可提供可选"从我的 Pi 配置导入" |
 | 简历隐私 | 用户顾虑 | 本地存储；首次配置模型时明示档案、JD、对话可能发送给所选模型提供商，以及 BOSS 必要通信范围；不声称本地存储等于本地推理；审计日志不含敏感内容 |
 | 项目信任 / MCP 配置未被 Pi 读取 | 工具不可用 | 以 `--approve` 启动 Pi 授予进程级信任；`.pi/mcp.json` 由 Rust 写入实际数字端口并在每次启动前校验；已注册工具数由 `/api/health` 自定义条目校验并在 UI 显示 |
 | Windows Chrome Cookie 加密（DPAPI + AES-GCM） | Rust 无法直接读取登录态供 MQTT 使用 | 由 sidecar 从已登录 Chrome 实例导出所需 Cookie，按 `project_id → CookieBucket` 驻留后端内存、不落盘明文，禁止跨方向回退；导出失败按本地登录态未就绪处理并引导重新登录，不记平台 rejected、不触发平台熔断 |
@@ -1206,8 +1207,8 @@ Python → Rust：
 
 | 模块 | BossFlow 位置 | 处理方式 | 说明 |
 |---|---|---|---|
-| BOSS 采集核心（wapi 拦截、滚动采集、详情补全、断点续采） | `crawler/boss.py` | **直接复用（Python sidecar）** | 新增 `worker.py` 入口与 JSONL 协议；去掉直接落库，改为回传；输出显式包含 `boss_job_id`（源自内部 `encryptJobId`） |
-| 岗位清洗（薪资解析、分类、平台身份与相似分组键） | `crawler/pipeline.py` | **改造（sidecar + Rust）** | sidecar 仅复用字段抽取与 DOM 字体解码并回传不可信数据；Rust 移植最终校验、薪资解析 / 分类、平台身份校验与 `similarity_key`，负责 upsert 和粗评分；每条必须显式携带 `boss_job_id`，相似分组键不参与平台身份去重 |
+| BOSS 采集核心（wapi 拦截、滚动采集、详情补全、断点续采） | `crawler/boss.py` | **直接复用（Python sidecar）** | 新增 `worker.py` 入口与 JSONL 协议；去掉直接落库，改为回传；输出分别携带平台稳定 `boss_job_id` 与列表 API 的 `encrypt_job_id`（`encryptJobId`），二者不得混用 |
+| 岗位清洗（薪资解析、分类、平台身份与相似分组键） | `crawler/pipeline.py` | **改造（sidecar + Rust）** | sidecar 仅复用字段抽取与 DOM 字体解码并回传不可信数据；Rust 移植最终校验、薪资解析 / 分类、平台身份校验与 `similarity_key`，负责 upsert 和粗评分；每条必须显式携带 `boss_job_id` 与 `encrypt_job_id`，相似分组键不参与平台身份去重 |
 | 登录状态检测（只读 Chrome Cookie DB 的**过期元数据** `zp_at` / `wt2` / `wbg`，不解密值） | `backend/services/login_state_service.py` | **改造** | 由 sidecar 执行并上报 `login_state` 事件（BossFlow 为 8 次 × 3 s 预检、用尽后弹窗；BossAgent 改为 3 s 间隔长轮询至 10 分钟登录租约）；MQTT 所需 Cookie 三项（`wt2` / `__zp_stoken__` / `bst`）借鉴 BossKit 极客侧，由 sidecar 从已登录 Chrome 导出（`cookies` 事件）；Rust 按 `project_id → CookieBucket` 保存账号身份与过期信息，首次绑定全应用统一账号，禁止跨方向回退 |
 | 反爬节奏与指纹策略 | `crawler/boss.py` 常量与 `_build_options` | **改造** | 保留随机延迟、随机顺序与 `AutomationControlled`；**去掉随机 UA 与窗口随机化**（与 F-10-11 指纹一致性冲突） |
 | 筛选项元数据拉取与缓存 | `backend/services/search_filter_service.py` | **改造（Rust）** | 12h 缓存 + 内置回退 |

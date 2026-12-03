@@ -6,6 +6,18 @@ import { Check, ChevronDown, LoaderCircle, ShieldAlert, X } from 'lucide-react';
 import type { ToolRun } from '../hooks/useAgentStream';
 import { prettyJson } from '../util';
 
+const DISPLAY_LIMIT_BYTES = 20 * 1024;
+const utf8 = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+/** 工具参数 / 结果最多展示 20 KB；按 UTF-8 字节截断且去掉末尾不完整的码点。 */
+function truncateForDisplay(text: string): { text: string; truncated: boolean } {
+  const bytes = utf8.encode(text);
+  if (bytes.length <= DISPLAY_LIMIT_BYTES) return { text, truncated: false };
+  const prefix = utf8Decoder.decode(bytes.slice(0, DISPLAY_LIMIT_BYTES)).replace(/�+$/u, '');
+  return { text: prefix, truncated: true };
+}
+
 interface ToolCardProps {
   run?: ToolRun;
   /** toolCall 块中的名称（历史消息可能没有对应 run）。 */
@@ -28,6 +40,8 @@ export function ToolCard({ run, name, args }: ToolCardProps) {
   const envelope = run?.envelope;
   const needsConfirmation = envelope?.details?.requiresConfirmation === true;
   const resultText = envelope ? prettyJson(needsConfirmation ? envelope.details?.preview ?? envelope.details : envelope.ok ? envelope.data : envelope.details ?? envelope.message) : prettyJson(run?.result ?? null);
+  const resultDisplay = truncateForDisplay(resultText);
+  const argsDisplay = truncateForDisplay(prettyJson(run?.args ?? args));
 
   const tone = isError && !needsConfirmation ? 'border-bad/40 bg-bad-soft/40' : needsConfirmation ? 'border-warn/40 bg-warn-soft/50' : 'border-border bg-raised/60';
 
@@ -49,13 +63,15 @@ export function ToolCard({ run, name, args }: ToolCardProps) {
           {args !== undefined || run?.args !== undefined ? (
             <div>
               <div className="mb-1 text-xs text-ink-3">{t('tool.args')}</div>
-              <pre className="overflow-x-auto rounded bg-panel/80 p-2 font-mono text-xs text-ink-2">{prettyJson(run?.args ?? args)}</pre>
+              <pre className="overflow-x-auto rounded bg-panel/80 p-2 font-mono text-xs text-ink-2">{argsDisplay.text}</pre>
+              {argsDisplay.truncated ? <div className="mt-1 text-xs text-warn">{t('tool.truncated')}</div> : null}
             </div>
           ) : null}
           {run && run.status !== 'running' ? (
             <div>
               <div className="mb-1 text-xs text-ink-3">{t('tool.result')}</div>
-              <pre className="max-h-64 overflow-auto rounded bg-panel/80 p-2 font-mono text-xs text-ink-2">{resultText}</pre>
+              <pre className="max-h-64 overflow-auto rounded bg-panel/80 p-2 font-mono text-xs text-ink-2">{resultDisplay.text}</pre>
+              {resultDisplay.truncated ? <div className="mt-1 text-xs text-warn">{t('tool.truncated')}</div> : null}
             </div>
           ) : null}
         </div>

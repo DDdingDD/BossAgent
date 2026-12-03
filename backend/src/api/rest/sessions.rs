@@ -90,15 +90,14 @@ async fn rename(
         })
         .await?;
     // 当前会话：同步到 Pi 会话文件（Pi 未运行时只改索引，下次扫描以本地名称为准）
-    if current_session_id(&state).as_deref() == Some(row.pi_session_id.as_str())
-        && let Err(e) = state.pi.rename_session(&state, title).await
-    {
+    let is_current = current_session_id(&state).as_deref() == Some(row.pi_session_id.as_str());
+    if is_current && let Err(e) = state.pi.rename_session(&state, title).await {
         tracing::warn!(error = %e, "rename current session in pi failed");
     }
     let _ = state.audit.record("session.rename", Some(&id.to_string()), Some(project.id), None, "ok", json!({ "chars": title.chars().count() })).await;
     let mut row = row;
     row.title = Some(title.to_owned());
-    Ok(ok(view(&row, true)))
+    Ok(ok(view(&row, is_current)))
 }
 
 async fn delete(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {

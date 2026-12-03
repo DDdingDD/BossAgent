@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import { initialState, reducer } from './useAgentStream';
+import type { ConfirmationResolved, Ticket } from '../types';
+
+function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
+  return {
+    id,
+    action: 'create_project',
+    project_id: 1,
+    job_id: null,
+    status,
+    fingerprint: 'fingerprint',
+    reject_reason: null,
+    expires_at: '2026-12-03T12:00:00Z',
+    preview: {
+      action: 'create_project',
+      title: 'Create direction',
+      target: null,
+      params: {},
+      impact: '',
+      warnings: [],
+    },
+  };
+}
+
+function resolution(id: string, status: ConfirmationResolved['status']): ConfirmationResolved {
+  return { id, action: 'create_project', status, result: '', reason: null };
+}
+
+describe('confirmation hydration ordering', () => {
+  it('keeps a resolution that arrives before an older open-ticket response', () => {
+    let state = reducer(initialState, { type: 'confirmationCreated', ticket: ticket('t1') });
+    state = reducer(state, { type: 'confirmationResolved', payload: resolution('t1', 'consumed'), seq: 12 });
+    state = reducer(state, { type: 'confirmationsHydrated', tickets: [ticket('t1')], knownIds: ['t1'] });
+
+    expect(state.confirmations.t1.status).toBe('consumed');
+    expect(state.confirmationResolutions.t1.seq).toBe(12);
+  });
+
+  it('does not let a late Created event resurrect a rejected ticket', () => {
+    let state = reducer(initialState, {
+      type: 'confirmationResolved',
+      payload: { ...resolution('t1', 'rejected'), reason: 'user_rejected' },
+      seq: 8,
+    });
+    state = reducer(state, { type: 'confirmationCreated', ticket: ticket('t1') });
+
+    expect(state.confirmations.t1.status).toBe('rejected');
+    expect(state.confirmations.t1.reject_reason).toBe('user_rejected');
+  });
+
+  it('only removes open tickets known when hydration started', () => {
+    let state = reducer(initialState, { type: 'confirmationsHydrated', tickets: [ticket('old')], knownIds: [] });
+    state = reducer(state, { type: 'confirmationCreated', ticket: ticket('new') });
+    state = reducer(state, { type: 'confirmationsHydrated', tickets: [], knownIds: ['old'] });
+
+    expect(state.confirmations.old).toBeUndefined();
+    expect(state.confirmations.new.status).toBe('pending');
+  });
+
+  it('ignores an older resolution sequence and preserves approved over pending', () => {
+    let state = reducer(initialState, { type: 'confirmationCreated', ticket: ticket('t1', 'approved') });
+    state = reducer(state, { type: 'confirmationResolved', payload: resolution('t1', 'consumed'), seq: 20 });
+    state = reducer(state, { type: 'confirmationResolved', payload: resolution('t1', 'rejected'), seq: 19 });
+    state = reducer(state, { type: 'confirmationCreated', ticket: ticket('t1', 'pending') });
+
+    expect(state.confirmations.t1.status).toBe('consumed');
+    expect(state.confirmationResolutions.t1.seq).toBe(20);
+  });
+});

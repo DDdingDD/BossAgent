@@ -80,7 +80,7 @@ export function App() {
             </button>
           ))}
         </nav>
-        <ProjectSwitcher projects={projects} />
+        <ProjectSwitcher projects={projects} status={status} />
         <SessionList
           projectId={projects.projectId}
           sessionKey={sessionKey}

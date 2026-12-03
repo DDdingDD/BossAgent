@@ -3,10 +3,12 @@
 //
 // - stdin/stdout JSONL：**严格按字节 \n 分帧**，剥离前导 CR，忽略空行；响应按 id 关联，可乱序。
 // - 剧本在启动时从 `<PI_CODING_AGENT_DIR>/mock-scenario` 读取（模拟 Pi 启动时读取配置、无热重载）：
-//     ready（默认）：模型清单非空且已选模型 → BossAgent 状态 Ready
+//     ready（默认）  ：模型清单非空；是否 Ready 由 Rust 侧是否持久化用户模型选择决定
 //     nomodel        ：模型清单为空、未选模型 → NoModel
 //     exit           ：写一行 stderr 后以退出码 3 结束（启动即崩溃）
 //     handled        ：prompt 直接返回 disposition:"handled"（斜杠命令）
+//     ready-start-gate / ready-stop-gate：在启动 / stdin EOF 退出处等待测试写入门闩文件，
+//                    用于确定性地让两个生命周期操作重叠（文件位于 PI_CODING_AGENT_DIR）。
 // - 特殊消息：含 "tool" → 发出 tool_execution_* 事件；含 "confirm" → 工具结果为确认信封（isError:true）；
 //   含 "health" → entry_appended(bossagent.health)；含 "slow" → 拉长流式时间（abort 测试）；含 "boom" → 中途 exit(7)。
 // - get_state 额外回显 env 键名 / argv / cwd，供白名单测试断言。
@@ -20,6 +22,14 @@ const emit = (record) => new Promise((resolve) => process.stdout.write(JSON.stri
 const err = (line) => process.stderr.write(`[mock-pi] ${line}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toISOString();
+
+async function waitForGate(kind) {
+  const dir = process.env.PI_CODING_AGENT_DIR;
+  if (!dir) throw new Error(`${kind} gate requires PI_CODING_AGENT_DIR`);
+  writeFileSync(join(dir, `mock-${kind}-entered`), String(process.pid));
+  const release = join(dir, `mock-${kind}-release`);
+  while (!existsSync(release)) await sleep(10);
+}
 
 // ---------- argv ----------
 const argv = process.argv.slice(2);
@@ -263,6 +273,11 @@ const commands = {
 };
 
 async function handleLine(line) {
+  // 顶层 await 不会暂停 stdin 回调；启动门闩必须同时挡住 RPC，才能让 Rust start 保持在途。
+  if (scenario === "ready-start-gate") {
+    const release = join(agentDir, "mock-start-release");
+    while (!existsSync(release)) await sleep(10);
+  }
   let msg;
   try {
     msg = JSON.parse(line);
@@ -299,8 +314,9 @@ process.stdin.on("data", (chunk) => {
     handleLine(s);
   }
 });
-process.stdin.on("end", () => {
+process.stdin.on("end", async () => {
   err("stdin closed; exiting");
+  if (scenario === "ready-stop-gate") await waitForGate("stop");
   process.exit(0);
 });
 
@@ -320,3 +336,4 @@ if (currentFile) {
   sessionName = name;
 }
 err(`ready scenario=${scenario} cwd=${cwd} tools=${toolsPattern} model=${modelArg ?? "-"}`);
+if (scenario === "ready-start-gate") await waitForGate("start");

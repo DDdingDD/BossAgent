@@ -17,7 +17,8 @@
     "copied": "Copied",
     "refresh": "Refresh",
     "none": "None",
-    "errorPrefix": "Request failed"
+    "errorPrefix": "Request failed",
+    "interruptStreamingConfirm": "The agent is still generating a response. Continuing will stop the current response first. Continue?"
   },
   "status": {
     "idle": "Not started",
@@ -65,7 +66,7 @@
     "send": "Send",
     "stop": "Stop",
     "noModelTitle": "No model configured",
-    "noModelBody": "Chat is blocked. Go to Settings → Model, fill in the provider, API key and pick a model; everything stays on this machine.",
+    "noModelBody": "Chat is blocked. Go to Settings → Model, enter the provider and API key, and pick a model. Profiles, job descriptions (JDs), and conversation content will be sent to your selected model provider. Local storage does not mean local inference.",
     "goToSettings": "Open settings",
     "empty": "Talk to BossAgent about your job search.",
     "crashedTitle": "The agent process exited",
@@ -74,6 +75,7 @@
     "confirmationTitle": "The agent asks for confirmation",
     "confirmApprove": "Approve and continue",
     "confirmReject": "Reject",
+    "confirmRetry": "Retry notification",
     "confirmExpiresAt": "Valid",
     "confirmStatus": {
       "pending": "Pending",
@@ -86,7 +88,13 @@
     "rejectedPrompt": "[BossAgent] The user rejected confirmation ticket {{id}} ({{action}}). Do not perform this action; tell the user they can change the request and retry.",
     "resynced": "An event gap was repaired from the backend.",
     "reloaded": "The event gap was too large; the message list was reloaded.",
-    "waitingReady": "Approved. Waiting for the agent to become ready before notifying it…"
+    "waitingReady": "Approved. Waiting for the agent to become ready before notifying it…",
+    "readyWaitTimeout": "Timed out while waiting for the agent to become ready.",
+    "readyWaitUnavailable": "The agent is currently unavailable ({{detail}}).",
+    "approvedWaitFailed": "The approval notification was not sent: {{reason}} The ticket remains approved; click “Retry notification” when the agent is ready.",
+    "approvedNotifyFailed": "Failed to send the approval notification: {{message}}. The ticket remains approved; click “Retry notification” when the agent is ready.",
+    "rejectedWaitFailed": "The rejection notification was not sent: {{reason}} The ticket is rejected and will not be retried automatically.",
+    "rejectedNotifyFailed": "Failed to send the rejection notification: {{message}}. The ticket is rejected and will not be retried automatically."
   },
   "tool": {
     "running": "Running",
@@ -95,7 +103,8 @@
     "args": "Arguments",
     "result": "Result",
     "duration": "{{ms}} ms",
-    "needsConfirmation": "Runs only after you confirm"
+    "needsConfirmation": "Runs only after you confirm",
+    "truncated": "Content exceeds 20 KB and has been truncated."
   },
   "message": {
     "thinking": "Thinking",
@@ -125,7 +134,7 @@
     "apiType": "API type",
     "models": "Model ids",
     "modelsHint": "One model id per line, optionally id|display name. Required for custom providers; built-in providers use their built-in list when empty.",
-    "privacy": "The API key is written only to the local models.json and sent only to the provider you choose; BossAgent never routes through its own servers.",
+    "privacy": "The API key is written only to the local models.json and sent only to the provider you choose; BossAgent never routes through its own servers. Profiles, job descriptions (JDs), and conversation content will be sent to your selected model provider. Local storage does not mean local inference.",
     "saveProvider": "Save and restart Pi",
     "saving": "Saving…",
     "providerSaved": "Saved. Waiting for Pi to restart and refresh the model list…",

@@ -8,6 +8,7 @@ use std::time::Duration;
 use bossagent_backend::agent::{models, PiStatus, SessionInfo};
 use bossagent_backend::error::ErrorCode;
 use bossagent_backend::storage::repos::sessions::{AgentSession, AgentSessionRepo};
+use bossagent_backend::storage::repos::settings::{project_model_key, SettingsRepo};
 use bossagent_backend::util::now_iso;
 use common::*;
 use serde_json::json;
@@ -154,6 +155,40 @@ async fn new_session_is_confirmed_by_get_state_and_index_follows() {
     assert_eq!(listed.iter().map(|r| r.file_path.as_str()).collect::<Vec<_>>(), vec![foreign.as_str()]);
     assert_eq!(listed[0].title.as_deref(), Some("别的方向"));
     assert!(models::list_providers(&state.paths).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn automatic_pi_model_stays_no_model_across_new_and_switch_session() {
+    if skip_without_node() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = mock_state(dir.path(), "ready").await;
+    let p = project_without_model(&state, "未选模型").await;
+    state.pi.start_current(&state).await.unwrap();
+
+    // mock 的 get_state 会自动返回首个模型，且 available 非空；这不构成用户选择。
+    let snap = wait_status(&state, PiStatus::NoModel).await;
+    assert!(snap.model.is_none());
+    assert_eq!(state.pi.raw_state().await.unwrap()["model"]["id"], json!("mock-sonnet"));
+    assert_eq!(state.pi.get_available_models().await.unwrap().len(), 2);
+    let first_file = snap.session.as_ref().unwrap().file.clone().unwrap();
+
+    let second = state.pi.new_session(&state).await.unwrap();
+    assert_ne!(second.file.as_deref(), Some(first_file.as_str()));
+    let snap = state.pi.snapshot();
+    assert_eq!(snap.status, PiStatus::NoModel);
+    assert!(snap.model.is_none());
+
+    let restored = state.pi.switch_session(&state, &first_file).await.unwrap();
+    assert_eq!(restored.file.as_deref(), Some(first_file.as_str()));
+    let snap = state.pi.snapshot();
+    assert_eq!(snap.status, PiStatus::NoModel);
+    assert!(snap.model.is_none());
+    let key = project_model_key(p.id);
+    assert_eq!(state.db.with_conn(move |c| SettingsRepo::get(c, &key)).await.unwrap(), None, "会话变化不得伪造持久化选择");
+
+    state.pi.stop(&state).await.unwrap();
 }
 
 #[tokio::test]

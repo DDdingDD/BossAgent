@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, LoaderCircle, Trash2 } from 'lucide-react';
 import { api, errorMessage } from '../api';
+import { confirmAndAbortStreaming } from '../agentGuard';
 import type { PiStatus, ProviderModel, ProviderUpsertBody, ProviderView } from '../types';
 
 const CUSTOM = '__custom__';
@@ -46,6 +47,7 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -85,6 +87,7 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
   const isBuiltin = builtin.includes(providerId);
 
   const save = async () => {
+    if (phase !== 'idle' || deleting) return;
     setError(null);
     setNotice(null);
     if (!providerId) {
@@ -103,6 +106,7 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
 
     setPhase('saving');
     try {
+      if (!(await confirmAndAbortStreaming(status, t('common.interruptStreamingConfirm')))) return;
       await api.agent.upsertProvider(providerId, body);
       setForm((f) => ({ ...f, apiKey: '', clearKey: false }));
       setNotice(t('settings.providerSaved'));
@@ -143,16 +147,22 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
   };
 
   const removeProvider = async (id: string) => {
+    if (phase !== 'idle' || deleting) return;
+    setDeleting(id);
     setError(null);
+    setNotice(null);
     try {
+      if (!(await confirmAndAbortStreaming(status, t('common.interruptStreamingConfirm')))) return;
       await api.agent.deleteProvider(id);
       await refresh();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setDeleting(null);
     }
   };
 
-  const waiting = phase !== 'idle';
+  const waiting = phase !== 'idle' || deleting !== null;
 
   return (
     <section className="rounded-xl border border-border bg-panel p-5">
@@ -223,7 +233,7 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
 
       <div className="mt-3 flex items-center gap-3">
         <button type="button" disabled={waiting} onClick={() => void save()} className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50">
-          {waiting ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+          {phase !== 'idle' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
           {phase === 'waiting' ? t('settings.providerSaved') : phase === 'saving' ? t('settings.saving') : t('settings.saveProvider')}
         </button>
       </div>
@@ -270,7 +280,7 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
                 <span className={`text-xs ${provider.api_key_set ? 'text-ok' : 'text-ink-3'}`}>{provider.api_key_set ? provider.api_key_masked : t('settings.apiKeyUnset')}</span>
                 <span className="text-xs text-ink-3">· {t('settings.modelCount', { count: provider.models.length })}</span>
                 <button type="button" disabled={waiting} onClick={() => void removeProvider(provider.id)} className="ml-auto rounded p-1 text-ink-3 hover:bg-bad-soft hover:text-bad" title={t('settings.deleteProvider')}>
-                  <Trash2 className="h-3.5 w-3.5" />
+                  {deleting === provider.id ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
                 </button>
               </li>
             ))}

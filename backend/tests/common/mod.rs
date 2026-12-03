@@ -8,7 +8,7 @@ use bossagent_backend::agent::{models, PiStatus};
 use bossagent_backend::api::rest::projects::create_project;
 use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::projects::Project;
-use bossagent_backend::storage::repos::settings::{SettingsRepo, KEY_PI_PACKAGE_DIR};
+use bossagent_backend::storage::repos::settings::{project_model_key, SettingsRepo, KEY_PI_PACKAGE_DIR};
 use bossagent_backend::test_support::make_state;
 use serde_json::Value;
 
@@ -64,12 +64,32 @@ pub async fn mock_state_on(home: &Path, scenario: &str, port: u16) -> AppState {
     state
 }
 
-/// 创建一个方向并设为当前（首个方向自动成为当前）。
-pub async fn project(state: &AppState, name: &str) -> Project {
+/// 创建一个未显式选择模型的方向（首个方向自动成为当前）。
+/// 领域函数本身不会拉起 Pi；调用方可覆盖“Pi 自动返回首个模型，但用户尚未选择”的路径。
+pub async fn project_without_model(state: &AppState, name: &str) -> Project {
     create_project(state, name, Value::Object(Default::default()))
         .await
         .expect("create project")
         .0
+}
+
+/// 在启动对应方向的 Pi 之前写入用户模型选择。
+pub async fn set_project_model(state: &AppState, project_id: i64, model: &str) {
+    let key = project_model_key(project_id);
+    let value = model.to_owned();
+    let ts = bossagent_backend::util::now_iso();
+    state
+        .db
+        .with_conn(move |c| SettingsRepo::set(c, &key, &value, &ts))
+        .await
+        .expect("set project model");
+}
+
+/// 创建一个普通测试方向，并在显式启动/切换前保存 mock 模型选择。
+pub async fn project(state: &AppState, name: &str) -> Project {
+    let project = project_without_model(state, name).await;
+    set_project_model(state, project.id, "mock/mock-sonnet").await;
+    project
 }
 
 /// 轮询直到状态为 `want`（默认 25 s：启动超时 20 s + 余量）。

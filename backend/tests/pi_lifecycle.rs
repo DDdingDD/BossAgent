@@ -11,7 +11,7 @@ use bossagent_backend::agent::{models, PiStatus};
 use bossagent_backend::error::ErrorCode;
 use bossagent_backend::storage::repos::settings::{project_model_key, SettingsRepo};
 use common::*;
-use serde_json::{json, Value};
+use serde_json::json;
 
 fn skip_without_node() -> bool {
     if has_node() {
@@ -23,6 +23,35 @@ fn skip_without_node() -> bool {
 
 fn model_ref(snap: &bossagent_backend::agent::PiSnapshot) -> Option<String> {
     snap.model.as_ref().and_then(models::model_ref)
+}
+
+fn mock_gate(state: &bossagent_backend::state::AppState, kind: &str, suffix: &str) -> std::path::PathBuf {
+    state.paths.agent_pi.join(format!("mock-{kind}-{suffix}"))
+}
+
+async fn wait_mock_gate(state: &bossagent_backend::state::AppState, kind: &str) {
+    let entered = mock_gate(state, kind, "entered");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entered.exists() {
+        if Instant::now() >= deadline {
+            // 即使等待失败也不要把一个永久卡在门闩上的 Node 进程留给测试进程清理。
+            let _ = std::fs::write(mock_gate(state, kind, "release"), "timeout cleanup");
+            panic!("等待 mock {kind} 门闩超时");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn release_mock_gate(state: &bossagent_backend::state::AppState, kind: &str) {
+    std::fs::write(mock_gate(state, kind, "release"), "release").expect("release mock gate");
+}
+
+async fn queued_operation_must_wait<T>(state: &bossagent_backend::state::AppState, kind: &str, task: &tokio::task::JoinHandle<T>, operation: &str) {
+    // 让第二个任务充分运行到公共 lifecycle 锁；无论断言结果如何都先释放进程门闩。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let finished_early = task.is_finished();
+    release_mock_gate(state, kind);
+    assert!(!finished_early, "{operation} 在前一个生命周期操作被门闩阻塞时提前完成");
 }
 
 /// (action, target, params_hash, detail_json)
@@ -124,7 +153,7 @@ async fn no_model_blocks_prompt_until_configured() {
     }
     let dir = tempfile::tempdir().unwrap();
     let state = mock_state(dir.path(), "nomodel").await;
-    let p = project(&state, "方向B").await;
+    let p = project_without_model(&state, "方向B").await;
     state.pi.start_current(&state).await.unwrap();
     let snap = wait_status(&state, PiStatus::NoModel).await;
     assert!(snap.model.is_none(), "不自动替用户选模型（ADR-021）");
@@ -138,14 +167,17 @@ async fn no_model_blocks_prompt_until_configured() {
     assert_eq!(err.code, ErrorCode::Validation);
     assert!(state.pi.get_available_models().await.unwrap().is_empty());
 
-    // 设置页写入 models.json（Key 只落该文件）→ 重启 → Ready
+    // 设置页写入 models.json（Key 只落该文件）→ 重启后有可用模型，但仍须显式选择才 Ready
     configure_models(&state);
     let raw = models::read_raw(&state.paths).unwrap();
     assert_eq!(raw["providers"]["anthropic"]["apiKey"], "sk-test-1234");
     set_scenario(&state, "ready");
     state.pi.restart(&state).await.unwrap();
-    let snap = wait_status(&state, PiStatus::Ready).await;
+    let snap = wait_status(&state, PiStatus::NoModel).await;
     assert_eq!(snap.project_id, Some(p.id));
+    assert!(!state.pi.get_available_models().await.unwrap().is_empty());
+    state.pi.set_model(&state, "mock", "mock-sonnet").await.unwrap();
+    wait_status(&state, PiStatus::Ready).await;
     assert_eq!(state.pi.prompt(&state, "配置好了").await.unwrap(), "started");
     wait_status(&state, PiStatus::Ready).await;
 
@@ -302,10 +334,7 @@ async fn switch_project_restarts_in_new_workspace_and_revokes_old_token() {
     let dir = tempfile::tempdir().unwrap();
     let state = mock_state(dir.path(), "ready").await;
     let p1 = project(&state, "方向H").await;
-    let p2 = bossagent_backend::api::rest::projects::create_project(&state, "方向I", Value::Object(Default::default()))
-        .await
-        .unwrap()
-        .0;
+    let p2 = project(&state, "方向I").await;
     state.pi.start_current(&state).await.unwrap();
     wait_status(&state, PiStatus::Ready).await;
     let old_token = state.pi.raw_state().await.unwrap()["agent_token"].as_str().unwrap().to_owned();
@@ -368,6 +397,142 @@ async fn stop_is_graceful_and_idempotent() {
 }
 
 #[tokio::test]
+async fn concurrent_start_start_is_single_flight() {
+    if skip_without_node() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = mock_state(dir.path(), "ready-start-gate").await;
+    let p = project(&state, "并发 start/start").await;
+    let first = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.start_current(&state).await }
+    });
+    wait_mock_gate(&state, "start").await;
+    let second = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.start_current(&state).await }
+    });
+    queued_operation_must_wait(&state, "start", &second, "第二个 start").await;
+
+    let (first, second) = tokio::join!(first, second);
+    first.expect("first start join").expect("first start");
+    second.expect("second start join").expect("second start");
+    let snap = wait_ready_for(&state, p.id).await;
+    assert_eq!(model_ref(&snap).as_deref(), Some("mock/mock-sonnet"));
+    assert_eq!(audit_rows(&state, "pi.started").await.len(), 1, "start/start 只能拉起一代进程");
+    state.pi.stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_start_restart_serializes_and_latest_restart_wins() {
+    if skip_without_node() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = mock_state(dir.path(), "ready-start-gate").await;
+    let p = project(&state, "并发 start/restart").await;
+    let first = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.start_current(&state).await }
+    });
+    wait_mock_gate(&state, "start").await;
+    let first_pid = state.pi.diagnostics().await["pid"].as_u64().expect("gated first pid");
+    let second = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.restart(&state).await }
+    });
+    queued_operation_must_wait(&state, "start", &second, "restart").await;
+
+    let (first, second) = tokio::join!(first, second);
+    first.expect("start join").expect("gated start must complete");
+    second.expect("restart join").expect("queued restart");
+    wait_ready_for(&state, p.id).await;
+    assert_eq!(audit_rows(&state, "pi.started").await.len(), 2);
+    assert_ne!(state.pi.diagnostics().await["pid"].as_u64(), Some(first_pid), "最终进程来自 restart");
+    let token = state.pi.raw_state().await.unwrap()["agent_token"].as_str().unwrap().to_owned();
+    assert_eq!(state.agent_tokens.resolve(&token).unwrap().project_id, Some(p.id));
+    state.pi.stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_restart_switch_serializes_and_switch_wins_without_token_pollution() {
+    if skip_without_node() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = mock_state(dir.path(), "ready").await;
+    let p1 = project(&state, "并发 restart").await;
+    let p2 = project(&state, "并发 switch").await;
+    state.pi.start_current(&state).await.unwrap();
+    wait_ready_for(&state, p1.id).await;
+    let original_token = state.pi.raw_state().await.unwrap()["agent_token"].as_str().unwrap().to_owned();
+
+    set_scenario(&state, "ready-start-gate");
+    let restart = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.restart(&state).await }
+    });
+    wait_mock_gate(&state, "start").await;
+    state.set_current_project(p2.id).await.unwrap();
+    let switch = tokio::spawn({
+        let state = state.clone();
+        let p2 = p2.clone();
+        async move { state.pi.switch_to(&state, &p2).await }
+    });
+    queued_operation_must_wait(&state, "start", &switch, "switch").await;
+
+    let (restart, switch) = tokio::join!(restart, switch);
+    restart.expect("restart join").expect("gated restart must complete");
+    switch.expect("switch join").expect("queued switch");
+    let snap = wait_ready_for(&state, p2.id).await;
+    assert_eq!(snap.project_id, Some(p2.id));
+    assert_eq!(audit_rows(&state, "pi.started").await.len(), 3, "初始 + restart + switch 各一代");
+    assert!(state.agent_tokens.resolve(&original_token).is_none(), "旧 generation token 必须失效");
+    let current = state.pi.raw_state().await.unwrap();
+    let token = current["agent_token"].as_str().unwrap();
+    assert_eq!(state.agent_tokens.resolve(token).unwrap().project_id, Some(p2.id));
+    assert_eq!(key_path(std::path::Path::new(current["cwd"].as_str().unwrap())), key_path(&state.workspace_for(&p2)));
+    state.pi.stop(&state).await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_stop_restart_serializes_and_restart_wins() {
+    if skip_without_node() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = mock_state(dir.path(), "ready-stop-gate").await;
+    let p = project(&state, "并发 stop/restart").await;
+    state.pi.start_current(&state).await.unwrap();
+    wait_ready_for(&state, p.id).await;
+    let old_token = state.pi.raw_state().await.unwrap()["agent_token"].as_str().unwrap().to_owned();
+
+    let stop = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.stop(&state).await }
+    });
+    wait_mock_gate(&state, "stop").await;
+    let restart = tokio::spawn({
+        let state = state.clone();
+        async move { state.pi.restart(&state).await }
+    });
+    queued_operation_must_wait(&state, "stop", &restart, "restart").await;
+
+    let (stop, restart) = tokio::join!(stop, restart);
+    stop.expect("stop join").expect("gated stop must complete");
+    restart.expect("restart join").expect("queued restart");
+    let snap = wait_ready_for(&state, p.id).await;
+    assert_eq!(snap.status, PiStatus::Ready, "后排 restart 的结果不能被先到的 stop 覆盖");
+    assert_eq!(audit_rows(&state, "pi.started").await.len(), 2);
+    assert!(state.agent_tokens.resolve(&old_token).is_none());
+    let token = state.pi.raw_state().await.unwrap()["agent_token"].as_str().unwrap().to_owned();
+    assert_ne!(token, old_token);
+    assert_eq!(state.agent_tokens.resolve(&token).unwrap().project_id, Some(p.id));
+    state.pi.stop(&state).await.unwrap();
+}
+
+#[tokio::test]
 async fn rest_create_switch_delete_drive_pi() {
     if skip_without_node() {
         return;
@@ -379,17 +544,29 @@ async fn rest_create_switch_delete_drive_pi() {
     let state = mock_state(dir.path(), "ready").await;
     let h = headers(Some("test-token"), "127.0.0.1:43127");
 
-    // 首个方向 → 自动成为当前 → 后台拉起 Pi（§7.3）
+    // 首个方向 → 自动成为当前 → 后台拉起 Pi（§7.3）。创建后不能竞态补写设置：
+    // 即使 mock 自动选了首个模型，未保存用户选择时也必须先进入 NoModel。
     let resp = oneshot(app(state.clone()), json_request(Method::POST, "/api/projects", h.clone(), &json!({ "name": "A" }))).await;
     assert_eq!(resp.status(), 200);
     let created = body_json(resp).await;
     let a = created["data"]["id"].as_i64().unwrap();
+    let snap = wait_status(&state, PiStatus::NoModel).await;
+    assert_eq!(snap.project_id, Some(a));
+    assert!(snap.model.is_none());
+    assert!(!state.pi.get_available_models().await.unwrap().is_empty());
+    let resp = oneshot(
+        app(state.clone()),
+        json_request(Method::PUT, "/api/agent/model", h.clone(), &json!({ "provider": "mock", "model_id": "mock-sonnet" })),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
     let snap = wait_status(&state, PiStatus::Ready).await;
     assert_eq!(snap.project_id, Some(a));
 
-    // 第二个方向：不是当前方向，不重启 Pi
+    // 第二个方向：不是当前方向，不重启 Pi；尚无该方向的进程，可安全预写其模型选择。
     let resp = oneshot(app(state.clone()), json_request(Method::POST, "/api/projects", h.clone(), &json!({ "name": "B" }))).await;
     let b = body_json(resp).await["data"]["id"].as_i64().unwrap();
+    set_project_model(&state, b, "mock/mock-sonnet").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(state.pi.snapshot().project_id, Some(a));
 

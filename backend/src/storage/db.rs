@@ -102,10 +102,47 @@ mod tests {
                 "tailored_resumes", "tasks",
             ]
         );
+        let job_columns: Vec<String> = db
+            .with_conn_blocking(|c| {
+                let mut stmt = c.prepare("PRAGMA table_info(jobs)")?;
+                let rows = stmt.query_map([], |r| r.get(1))?;
+                rows.collect()
+            })
+            .unwrap();
+        assert!(job_columns.iter().any(|name| name == "encrypt_job_id"), "V2 应给 jobs 增加 encrypt_job_id");
         let fk: i64 = db
             .with_conn_blocking(|c| c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)))
             .unwrap();
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn migrations_upgrade_legacy_v1_with_job_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        embedded::migrations::runner().run(&mut conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE jobs DROP COLUMN encrypt_job_id;
+             DELETE FROM refinery_schema_history WHERE version = 2;
+             INSERT INTO projects(id, name, workspace_dir, created_at, updated_at)
+             VALUES(1, 'legacy', '/legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO jobs(project_id, boss_job_id, title) VALUES(1, 'boss-1', '旧岗位');",
+        )
+        .unwrap();
+
+        let db = Db::init(conn).unwrap();
+        let (boss_job_id, encrypt_job_id): (String, Option<String>) = db
+            .with_conn_blocking(|c| {
+                c.query_row("SELECT boss_job_id, encrypt_job_id FROM jobs WHERE id = 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })
+            .unwrap();
+        assert_eq!(boss_job_id, "boss-1");
+        assert_eq!(encrypt_job_id, None);
+        let version: i64 = db
+            .with_conn_blocking(|c| c.query_row("SELECT MAX(version) FROM refinery_schema_history", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(version, 2);
     }
 
     #[tokio::test]

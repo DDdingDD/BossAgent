@@ -1,6 +1,7 @@
 // `/ws/agent` 事件流（ARCH §9.3、ADR-009）：连接 → 快照 → 逐条信封。
 // - 记录 last_seq；重连或服务端提示 `hint=resync` 时用 `GET /api/agent/state?since=` 补偿，
-//   `events_complete=false` 则改为重载消息列表（不假装事件完整）。
+//   `events_complete=false` 则重载消息列表并水合权威 open 确认票据（不假装事件完整）。
+// - 首次连接与每次重连都会水合 open 票据，按 id 合并，不重建消息流。
 // - 流式消息按 Pi 规则重建：message_update 的 delta 进 pending，message_end 的 message 为准。
 // - 工具卡片状态由 tool_execution_* 驱动，重载消息时从历史 toolCall / toolResult 重建。
 
@@ -35,6 +36,11 @@ export interface ToolRun {
   envelope?: ToolEnvelope;
 }
 
+export interface ConfirmationResolution {
+  payload: ConfirmationResolved;
+  seq: number;
+}
+
 export interface StreamState {
   snapshot: PiSnapshot | null;
   messages: PiMessage[];
@@ -42,26 +48,30 @@ export interface StreamState {
   pendingBlocks: ContentBlock[] | null;
   toolRuns: Record<string, ToolRun>;
   confirmations: Record<string, Ticket>;
+  /** resolved 可早于 Created / REST 水合到达；保留它以防旧 open 快照回滚状态。 */
+  confirmationResolutions: Record<string, ConfirmationResolution>;
   lastSeq: number;
   connection: ConnectionState;
 }
 
-type Action =
+export type Action =
   | { type: 'connection'; value: ConnectionState }
   | { type: 'reset' }
   | { type: 'snapshot'; payload: PiSnapshot }
   | { type: 'messages'; messages: PiMessage[] }
   | { type: 'agentEvent'; event: PiAgentEvent }
   | { type: 'confirmationCreated'; ticket: Ticket }
-  | { type: 'confirmationResolved'; payload: ConfirmationResolved }
+  | { type: 'confirmationResolved'; payload: ConfirmationResolved; seq?: number }
+  | { type: 'confirmationsHydrated'; tickets: Ticket[]; knownIds: string[] }
   | { type: 'seq'; seq: number };
 
-const initialState: StreamState = {
+export const initialState: StreamState = {
   snapshot: null,
   messages: [],
   pendingBlocks: null,
   toolRuns: {},
   confirmations: {},
+  confirmationResolutions: {},
   lastSeq: 0,
   connection: 'connecting',
 };
@@ -151,6 +161,29 @@ function withToolRun(state: StreamState, id: string, run: ToolRun): StreamState 
   return { ...state, toolRuns: { ...state.toolRuns, [id]: run } };
 }
 
+function isOpenTicket(ticket: Ticket): boolean {
+  return ticket.status === 'pending' || ticket.status === 'approved';
+}
+
+function statusRank(status: Ticket['status']): number {
+  if (status === 'pending') return 0;
+  if (status === 'approved') return 1;
+  return 2;
+}
+
+function mergeTicket(existing: Ticket | undefined, incoming: Ticket, resolution?: ConfirmationResolution): Ticket {
+  let merged = incoming;
+  if (existing && statusRank(existing.status) > statusRank(incoming.status)) {
+    merged = { ...incoming, status: existing.status, reject_reason: existing.reject_reason };
+  }
+  if (!resolution) return merged;
+  return {
+    ...merged,
+    status: resolution.payload.status,
+    reject_reason: resolution.payload.reason ?? merged.reject_reason,
+  };
+}
+
 function applyAgentEvent(state: StreamState, event: PiAgentEvent): StreamState {
   switch (event.type) {
     case 'message_start': {
@@ -221,7 +254,7 @@ function applyAgentEvent(state: StreamState, event: PiAgentEvent): StreamState {
   }
 }
 
-function reducer(state: StreamState, action: Action): StreamState {
+export function reducer(state: StreamState, action: Action): StreamState {
   switch (action.type) {
     case 'connection':
       return { ...state, connection: action.value };
@@ -234,18 +267,37 @@ function reducer(state: StreamState, action: Action): StreamState {
       return { ...state, messages: action.messages, pendingBlocks: null, toolRuns: toolRunsFromMessages(action.messages) };
     case 'seq':
       return action.seq > state.lastSeq ? { ...state, lastSeq: action.seq } : state;
-    case 'confirmationCreated':
-      return { ...state, confirmations: { ...state.confirmations, [action.ticket.id]: action.ticket } };
+    case 'confirmationCreated': {
+      const id = action.ticket.id;
+      const ticket = mergeTicket(state.confirmations[id], action.ticket, state.confirmationResolutions[id]);
+      return { ...state, confirmations: { ...state.confirmations, [id]: ticket } };
+    }
     case 'confirmationResolved': {
-      const existing = state.confirmations[action.payload.id];
-      if (!existing) return state;
+      const id = action.payload.id;
+      const previous = state.confirmationResolutions[id];
+      if (previous && action.seq !== undefined && action.seq <= previous.seq) return state;
+      const resolution = { payload: action.payload, seq: action.seq ?? previous?.seq ?? 0 };
+      const existing = state.confirmations[id];
       return {
         ...state,
-        confirmations: {
-          ...state.confirmations,
-          [action.payload.id]: { ...existing, status: action.payload.status, reject_reason: action.payload.reason ?? existing.reject_reason },
-        },
+        confirmations: existing
+          ? { ...state.confirmations, [id]: mergeTicket(existing, existing, resolution) }
+          : state.confirmations,
+        confirmationResolutions: { ...state.confirmationResolutions, [id]: resolution },
       };
+    }
+    case 'confirmationsHydrated': {
+      const serverIds = new Set(action.tickets.map((ticket) => ticket.id));
+      const knownIds = new Set(action.knownIds);
+      const confirmations = { ...state.confirmations };
+      // 只清理请求发出前已知的 open 项；请求期间 WS 新见到的票据不受旧快照影响。
+      for (const [id, ticket] of Object.entries(state.confirmations)) {
+        if (knownIds.has(id) && isOpenTicket(ticket) && !serverIds.has(id)) delete confirmations[id];
+      }
+      for (const ticket of action.tickets) {
+        confirmations[ticket.id] = mergeTicket(confirmations[ticket.id], ticket, state.confirmationResolutions[ticket.id]);
+      }
+      return { ...state, confirmations };
     }
     case 'agentEvent':
       return applyAgentEvent(state, action.event);
@@ -262,10 +314,17 @@ function parseEnvelopeMessage(data: unknown): Envelope | null {
 }
 
 /** 补偿时只重放确认票据事件（按 id 幂等）；消息一律以 Pi 的权威记录重载，避免与实时流交错产生重复。 */
-function dispatchReplayedConfirmation(dispatch: (action: Action) => void, env: Envelope) {
+function dispatchReplayedConfirmation(dispatch: (action: Action) => void, env: Envelope, knownIds: Set<string>) {
   dispatch({ type: 'seq', seq: env.seq });
-  if (env.kind === 'confirmation.created') dispatch({ type: 'confirmationCreated', ticket: env.payload as Ticket });
-  else if (env.kind === 'confirmation.resolved') dispatch({ type: 'confirmationResolved', payload: env.payload as ConfirmationResolved });
+  if (env.kind === 'confirmation.created') {
+    const ticket = env.payload as Ticket;
+    knownIds.add(ticket.id);
+    dispatch({ type: 'confirmationCreated', ticket });
+  } else if (env.kind === 'confirmation.resolved') {
+    const payload = env.payload as ConfirmationResolved;
+    knownIds.add(payload.id);
+    dispatch({ type: 'confirmationResolved', payload, seq: env.seq });
+  }
 }
 
 export function useAgentStream(projectId: number | null) {
@@ -275,12 +334,16 @@ export function useAgentStream(projectId: number | null) {
   const everConnectedRef = useRef(false);
   const readyRef = useRef(false);
   const sessionKeyRef = useRef<string | null>(null);
+  const streamGenerationRef = useRef(0);
+  const confirmationRequestRef = useRef(0);
+  const confirmationIdsRef = useRef(new Set<string>());
   const resyncRef = useRef<(since: number) => Promise<void>>(async () => {});
+  const hydrateConfirmationsRef = useRef<() => void>(() => {});
 
-  const loadMessages = useCallback(async () => {
+  const loadMessages = useCallback(async (generation = streamGenerationRef.current) => {
     try {
       const messages = await api.agent.messages();
-      dispatch({ type: 'messages', messages });
+      if (generation === streamGenerationRef.current) dispatch({ type: 'messages', messages });
     } catch {
       // Pi 未运行（Idle / Crashed）：保留现有列表，下次就绪时再加载
     }
@@ -288,13 +351,17 @@ export function useAgentStream(projectId: number | null) {
 
   const resync = useCallback(
     async (since: number) => {
+      const generation = streamGenerationRef.current;
       try {
         const result = await api.agent.state(since);
+        if (generation !== streamGenerationRef.current) return;
         for (const env of result.events) {
           // REST 往返期间实时流可能已送到更新的 seq：只补还没见过的
-          if (env.seq > lastSeqRef.current) dispatchReplayedConfirmation(dispatch, env);
+          if (env.seq > lastSeqRef.current) dispatchReplayedConfirmation(dispatch, env, confirmationIdsRef.current);
         }
-        await loadMessages();
+        await loadMessages(generation);
+        if (generation !== streamGenerationRef.current) return;
+        if (!result.events_complete) hydrateConfirmationsRef.current();
         setResyncNotice(result.events_complete ? 'resynced' : 'reloaded');
       } catch {
         // 补偿失败：下一次快照 / 重连再试
@@ -319,12 +386,18 @@ export function useAgentStream(projectId: number | null) {
       case 'agent.event':
         dispatch({ type: 'agentEvent', event: env.payload as PiAgentEvent });
         break;
-      case 'confirmation.created':
-        dispatch({ type: 'confirmationCreated', ticket: env.payload as Ticket });
+      case 'confirmation.created': {
+        const ticket = env.payload as Ticket;
+        confirmationIdsRef.current.add(ticket.id);
+        dispatch({ type: 'confirmationCreated', ticket });
         break;
-      case 'confirmation.resolved':
-        dispatch({ type: 'confirmationResolved', payload: env.payload as ConfirmationResolved });
+      }
+      case 'confirmation.resolved': {
+        const payload = env.payload as ConfirmationResolved;
+        confirmationIdsRef.current.add(payload.id);
+        dispatch({ type: 'confirmationResolved', payload, seq: env.seq });
         break;
+      }
       default:
         break;
     }
@@ -338,10 +411,29 @@ export function useAgentStream(projectId: number | null) {
     let socket: WebSocket | null = null;
 
     // 方向变化（含首次挂载）：清空上一方向的状态；本次连接视为"首次"，不触发缺口补偿提示
+    const generation = ++streamGenerationRef.current;
     dispatch({ type: 'reset' });
+    confirmationIdsRef.current.clear();
     everConnectedRef.current = false;
     readyRef.current = false;
     sessionKeyRef.current = null;
+
+    const hydrateConfirmations = () => {
+      const requestId = ++confirmationRequestRef.current;
+      const knownIds = Array.from(confirmationIdsRef.current);
+      void api.confirmations
+        .list(projectId ?? undefined)
+        .then((tickets) => {
+          // 只接收当前方向、最新一次水合；effect cleanup 后的迟到 Promise 直接丢弃。
+          if (closed || generation !== streamGenerationRef.current || requestId !== confirmationRequestRef.current) return;
+          for (const ticket of tickets) confirmationIdsRef.current.add(ticket.id);
+          dispatch({ type: 'confirmationsHydrated', tickets, knownIds });
+        })
+        .catch(() => {
+          // 快照补偿或下次重连会重试；保留 WS 已送到的票据。
+        });
+    };
+    hydrateConfirmationsRef.current = hydrateConfirmations;
 
     const connect = () => {
       if (closed) return;
@@ -357,12 +449,14 @@ export function useAgentStream(projectId: number | null) {
         const first = !everConnectedRef.current;
         everConnectedRef.current = true;
         dispatch({ type: 'connection', value: 'open' });
+        hydrateConfirmations();
         // 服务端随后发送最新快照；重连时先记下旧 seq，再用 REST 补齐缺口
         if (!first && since > 0) {
           resyncTimer = window.setTimeout(() => void resyncRef.current(since), 50);
         }
       };
       socket.onmessage = (event) => {
+        if (closed) return;
         const env = parseEnvelopeMessage(event.data);
         if (env) handleEnvelope(env);
       };
@@ -382,6 +476,11 @@ export function useAgentStream(projectId: number | null) {
     return () => {
       closed = true;
       everConnectedRef.current = false;
+      confirmationRequestRef.current += 1;
+      if (streamGenerationRef.current === generation) {
+        streamGenerationRef.current += 1;
+        hydrateConfirmationsRef.current = () => {};
+      }
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(resyncTimer);
       socket?.close();

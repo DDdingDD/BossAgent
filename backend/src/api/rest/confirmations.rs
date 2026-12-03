@@ -1,25 +1,32 @@
-//! 确认票据 REST（ARCH §8.5、§9.2）：`POST /api/confirmations/:id/approve|reject`。
+//! 确认票据 REST（ARCH §8.5、§9.2）：`GET /api/confirmations` 与 `POST /api/confirmations/:id/approve|reject`。
 //!
 //! 位于运行时令牌层之下——只有 UI 能批准 / 拒绝，Agent 没有这条通道。批准 / 拒绝后发
 //! `confirmation.resolved` 事件，UI 据此更新卡片，Agent 重放 MCP 工具时才会真正执行。
 
 use axum::body::Bytes;
-use axum::extract::{FromRequest, FromRequestParts, Path as AxumPath, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, Path as AxumPath, Query, Request, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::{routing::post, Json, Router};
+use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::ok;
+use super::{ok, query_project_id};
 use crate::error::AppError;
 use crate::mcp::{announce_resolved, AUDIT_APPROVE, AUDIT_REJECT};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/confirmations/{id}/approve", post(approve))
-        .route("/confirmations/{id}/reject", post(reject))
+        .route("/confirmations", get(list))
+        .route("/confirmations/{id}/approve", axum::routing::post(approve))
+        .route("/confirmations/{id}/reject", axum::routing::post(reject))
+}
+
+async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<Json<Value>, AppError> {
+    let project_id = query_project_id(&q)?;
+    let items = state.confirm.list_open(project_id).iter().map(|ticket| ticket.to_value()).collect::<Vec<_>>();
+    Ok(ok(json!({ "items": items })))
 }
 
 /// 路径参数中的票据 UUID；非法值 → 400 VALIDATION。

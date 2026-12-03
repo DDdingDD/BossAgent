@@ -1,7 +1,7 @@
 # BossAgent 软件架构文档
 
-> **版本** v0.4（M0 实现回写） · **日期** 2026-12-03 · **状态** M0 已按本版实现 · **作者** dxy
-> **依据** 《BossAgent 需求文档（PRD）》v0.7 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
+> **版本** v0.5（M0 审核修复回写） · **日期** 2026-12-03 · **状态** M0 功能测试与构建通过，真实模型验收待闭环 · **作者** dxy
+> **依据** 《BossAgent 需求文档（PRD）》v0.8 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
 
 ---
 
@@ -64,7 +64,9 @@
 
 PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档时核对了 Pi 1.6.0 随包文档与三个参考项目源码，发现 PRD v0.4 §4.1 / §6.3 / §6.5 若干条目与实际能力不符，已在 **PRD v0.5** 中修正（见 PRD §0 变更记录）；本文档 §15 的 ADR-002 ~ ADR-005、ADR-011、ADR-012 记录了这些偏差的背景、候选与决定。v0.2 评审修订进一步把用户批准、统一账号、平台写预占、建议审阅与任务恢复落实为服务端强制契约，并同步 **PRD v0.6**（ADR-016 ~ ADR-020）。**v0.3 开发就绪评审修订**（同步 **PRD v0.7**）逐条复核了 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码：补齐 M0 第一天即会碰到的缺口（子进程 env 白名单与令牌隔离 §6.1、开发模式 Origin 白名单 §5.4 / §9.1、自管 Pi 目录与模型就绪门控 ADR-021、`ws://` 注入验证项与回退 §14.1 / ADR-009、Pi 包目录定位 §6.1、会话目录递归扫描 §6.7、`tool_execution_end.result` 包装形状 §6.6）；修正被源码推翻的断言（CDP 9333 为 BossAgent 自有默认而非来自 BossFlow、BossFlow `webRequest` 只覆盖 REST、BossFlow MCP 工具 38 个、BossKit `normalize_message` 不含电话规则、视口归因、Cookie 过期检测归因）；落实平台写安全 20 项（`superseded`、`channel` 入指纹、`attempted` 在 CONNACK 后、`already_sent` 5 分钟窗口、`already_greeted` upsert、待核对 `resolve` 与 `not_sent`、熔断 scope 矩阵、未登录不熔断、明确身份不一致一律熔断（尝试点前 `released`、点后 `rejected`）、页面会话身份探针、`rejected` 收窄、`get_conversation` 本地优先、ADR-022 ChromeDriver 启动归属、招呼卡片导航、MQTT spike 提前、M4 拆分、换微信判定统一、交换卡片占位、错误码补全、`pending` 行生命周期、执行器等待 `WRITE_IN_PROGRESS`）。两者后续若再冲突：需求以 PRD 为准，实现以本文档为准，并补 ADR。
 
-**v0.4 M0 实现回写**（2026-12-03）：M0「脚手架打通」已按本架构落地并实机联调（Windows 11 · Electron 37.10 · Rust 后端 · React 渲染进程 · Pi 1.6.0 · Python sidecar），§14.1 十二项清单逐项记录结论。据此修订：§5.3 / §5.4 / §7.1 / §9.1 / ADR-009（**打包版渲染进程改为 Rust 同源托管**，原 `file://` 方案作废——Chromium 对 `file://` 页面发出 `Origin: null`，无法做精确 Origin 白名单；同源后 REST 与 `ws://` 升级请求均由一个 URL 前缀覆盖注入，M0 实测无需 IPC 中继回退）、ADR-021（清单 #12 结论：表单写 `models.json`；重启生效；Pi 自选默认模型的行为说明）、§6.1 / §6.7 / §6.9 / 附录 A（Pi 实测行为：显式 `--session-dir` 下会话文件**不**按 cwd 分子目录且懒创建；未指定模型时 Pi 自行默认选中首个可用模型；重启先进入 `Stopping`；`registerCommand` handler 返回 void）、§9.2（M0 新增 provider / messages / diagnostics / restart 202 端点）、§9.3（快照字段）、§10.5 / §12.2 / §12.3（日志文件命名 `app.<YYYY-MM-DD>.log`、环境变量全集、health 实际形状）、§5.8（实际仓库结构）、§16（两项风险关闭，新增技术债）。
+**v0.4 M0 实现回写**（2026-12-03）：M0「脚手架打通」已按本架构落地并实机联调（Windows 11 · Electron 37.10 · Rust 后端 · React 渲染进程 · Pi 1.6.0 · Python sidecar），§14.1 十二项清单逐项记录结论。据此修订：§5.3 / §5.4 / §7.1 / §9.1 / ADR-009（**打包版渲染进程改为 Rust 同源托管**，原 `file://` 方案作废——Chromium 对 `file://` 页面发出 `Origin: null`，无法做精确 Origin 白名单；同源后 REST 与 `ws://` 升级请求均由一个 URL 前缀覆盖注入，M0 实测无需 IPC 中继回退）、ADR-021（清单 #12 结论：表单写 `models.json`；重启生效；Pi 自选默认模型的行为说明）、§6.1 / §6.7 / §6.9 / 附录 A（Pi 实测行为：显式 `--session-dir` 下会话文件**不**按 cwd 分子目录且懒创建；未指定模型时 Pi 自行默认选中首个可用模型；重启先进入 `Stopping`；`registerCommand` handler 返回 void）、§9.2（M0 新增 provider / messages / diagnostics / restart 202 端点）、§9.3（快照字段）、§10.5 / §12.2 / §12.3（日志文件命名 `app.<YYYY-MM-DD>.log`、环境变量全集、health 实际形状）、§5.8（实际仓库结构）、§16（两项风险关闭，新增技术债）。其中测试数字与验收结论仅属于当次执行记录。
+
+**v0.5 M0 审核修复回写**（2026-12-03，同步 PRD v0.8）：修复生命周期重叠操作与旧 monitor 误伤新进程、Pi 自动模型绕过显式选择、open 票据刷新丢失、批准通知不可恢复、streaming 静默中断、`models.json` 非原子写及 jobs 基线缺列；新增 `GET /api/confirmations`、V2 增量迁移与共享 streaming 确认守卫。可选 Pi 配置导入明确排至 M6。真实 provider 端到端、Windows 手工场景仍待闭环，不能以历史测试数字替代本轮验证。
 
 ---
 
@@ -513,9 +515,10 @@ BossAgent/
                         src/mcp/{mod, context, confirm, envelope}.rs · src/mcp/tools/projects.rs
                         src/agent/{locate, pi_proc, rpc_client, events, session_store, models, manager}.rs · src/tasks/sidecar.rs
                         src/storage/{db, migrations}.rs · src/storage/repos/{projects, sessions, settings, audit}.rs
-                        migrations/V1__baseline.sql · tests/{rpc_framing, pi_lifecycle, new_session, rest_api, mcp_tools, sidecar_contract, workspace, pi_smoke}.rs · tests/mock/pi-mock.mjs
+                        migrations/V1__baseline.sql · V2__jobs_encrypt_job_id.sql
+                        tests/{rpc_framing, pi_lifecycle, new_session, agent_rest, mcp_tools, sidecar_contract, workspace, pi_smoke}.rs · tests/mock/pi-mock.mjs
   desktop/              Electron（独立 npm 项目）：main.mjs · preload.cjs · package.json（含 electron-builder `build` 配置）· scripts/{run-desktop-dev.mjs, build-backend.mjs, build-sidecar.mjs}
-  web/                  React + Vite 6 + Tailwind 4（独立 npm 项目）：src/{pages, components, hooks} · api.ts · types.ts · desktop.d.ts · theme.ts · i18n/ · styles/ · vite.config.ts
+  web/                  React + Vite 6 + Tailwind 4（独立 npm 项目）：src/{pages, components, hooks} · api.ts · agentGuard.ts · types.ts · desktop.d.ts · theme.ts · i18n/ · styles/ · vite.config.ts；hooks/useAgentStream.test.ts（Vitest 水合竞态回归）
   crawler/              Python：worker.py（M0 仅 ping）· golden/ · requirements.txt（DrissionPage 自 M1 安装）；boss.py · pipeline.py · ocr/ 随 M1 加入
   resources/            pi-extensions/bossagent.ts · skills/
   scripts/              check-pi.mjs（读全局 Pi package.json，版本 ≠ 1.6.x 退出码 1）
@@ -523,7 +526,7 @@ BossAgent/
   .gitignore            target/ · node_modules/ · dist/ · release/ · *.db* · logs/ · __pycache__/
 ```
 
-`desktop/` 与 `web/` 是两个独立 npm 项目（BossFlow 模式），不引入 electron-vite；开发入口 `npm run dev`（仓库根或 `desktop/`）。代码为手写格式，**不运行 `cargo fmt`**。
+`desktop/` 与 `web/` 是两个独立 npm 项目（BossFlow 模式），不引入 electron-vite；开发入口 `npm run dev`（仓库根或 `desktop/`）。格式化基线整理与功能修复分开进行，避免无关重排；当前格式门禁结果见 §14.1。
 
 ---
 
@@ -702,9 +705,11 @@ stateDiagram-v2
 
 同一时刻只有一个活动 Pi 进程；后台任务（采集 / OCR）不依赖 Pi。
 
-**`NoModel`（ADR-021）**：模型就绪 = `get_available_models` 非空 **且** `get_state.model` 存在（未配置时 Pi 省略该字段）。`NoModel` 下 Pi 进程存活并响应 RPC，但对话页阻断、显示"配置模型"入口与数据范围说明；系统**不自动替用户选择模型**。模型配置由设置页写入自管 Pi 目录后，Rust 重新调用 `get_available_models`，用户选定即 `set_model` 并持久化为方向默认（§12.3）。**实测细节（M0）**：Pi 在未指定 `--model` 且清单非空时会**自行**默认选中首个可用模型，因此保存首个 provider 并重启后状态可直接变为 `Ready`——这是 Pi 的行为，BossAgent 不把该默认写入 `project.<id>.model`（仅用户显式选定才持久化）。
+**`NoModel`（ADR-021）**：模型就绪 = `get_available_models` 非空 **且** 当前方向存在持久化的 `project.<id>.model` 显式选择，并且该模型已成功恢复。未保存选择、保存值非法或 `set_model` 失败均进入 / 保持 `NoModel`；即使 Pi 自动返回 `get_state.model`，也不得据此进入 `Ready`，新建与切换会话同样不回退到 Pi 自动模型。`NoModel` 下 Pi 进程存活并响应 RPC，但对话页阻断、显示“配置模型”入口与数据范围说明（档案 / JD / 对话发送给所选 provider，本地存储不等于本地推理）。用户经 `PUT /api/agent/model` 显式选定后，Rust 调用 `set_model` 并持久化为方向默认（§12.3）。**Pi 行为说明**：未指定 `--model` 且清单非空时 Pi 会自行选中首个可用模型，但该自动选择既不代表用户授权，也不持久化为方向默认。
 
-**重启语义（M0）**：`restart`（设置页保存 / 删除 provider、修改 `pi.package_dir`、手动重启）先**同步**置 `Stopping`，再在后台停进程、重新拉起；期间 `GET /api/agent/models` / `PUT /api/agent/model` / `prompt` 返回 503 `PI_UNAVAILABLE`，前端轮询 `GET /api/agent/state` 直到状态离开 `spawning / switching / stopping`；`POST /api/agent/restart` 立即返回 **202** + 当前快照，进度经 `pi.state` 事件推送。无方向（`Idle`）时 provider 变更不触发重启。
+**重启语义（M0）**：`restart`（设置页保存 / 删除 provider、修改 `pi.package_dir`、手动重启）先**同步**置 `Stopping`，再在后台停进程、重新拉起；期间 `GET /api/agent/models` / `PUT /api/agent/model` / `prompt` 返回 503 `PI_UNAVAILABLE`，前端轮询 `GET /api/agent/state` 直到状态离开 `spawning / switching / stopping`；`POST /api/agent/restart` 立即返回 **202** + 当前快照，进度经 `pi.state` 事件推送。无方向（`Idle`）时 provider 变更不触发重启。方向切换与上述任一重启入口若处于 `Streaming`，前端必须先提示；用户取消则不改变状态，用户同意则先成功 `abort()` 再执行原操作，abort 失败不得继续切换或重启。
+
+**生命周期互斥（v0.5）**：`start_current / restart / switch_to / stop` 共用一个独立 lifecycle `tokio::sync::Mutex`，入口持锁到整个停旧 / 起新流程完成；普通 RPC 与 exit monitor **不获取**该锁，避免持锁等待进程退出与 monitor 反向等锁形成死锁。每次启动递增 generation，exit monitor 只有在“generation 仍当前且 running 槽位仍属于该 generation”的同一临界区内才能接管槽位、撤销方向 token 并发布 `Crashed`；旧 generation 只能报告退出，不能清理新进程或覆盖新状态。
 
 ### 6.10 安全边界声明
 
@@ -732,9 +737,9 @@ sequenceDiagram
   alt 已有当前方向
     B->>P: node cli.js --mode rpc … --session 最近会话（env 白名单 + PI_CODING_AGENT_DIR）
     P-->>B: get_state
-    alt 模型就绪（get_available_models 非空 且 get_state.model 存在）
+    alt 存在方向默认模型且 set_model 恢复成功
       P-->>B: Ready
-    else 未配置模型
+    else 未显式选择 / 恢复失败（不采用 Pi 自动模型）
       P-->>B: NoModel（进程存活，对话阻断）
     end
   else 无方向
@@ -804,8 +809,9 @@ sequenceDiagram
   UI->>B: POST /api/projects/:idB/switch
   B->>B: settings.current_project = B
   alt Pi 正在生成
-    B->>UI: 提示"正在生成，切换将停止"
-    B->>PA: abort
+    UI->>U: 提示"正在生成，切换将停止"
+    U->>UI: 同意（取消则不切换）
+    UI->>B: POST /api/agent/abort（成功后才继续）
     PA-->>B: agent_settled
   end
   B->>PA: 关闭 stdin
@@ -1306,7 +1312,7 @@ stateDiagram-v2
 
 | 项 | 规则 |
 |---|---|
-| 存储 | `ConfirmationStore{HashMap<Id, Ticket>}` 内存态（ADR-008）；重启丢失 → 410 → UI"已过期，请重新发起"（与 PRD §3.4 既有 UX 一致）；平台写的 attempted 记录另持久化 |
+| 存储 / 恢复 | `ConfirmationStore{HashMap<Id, Ticket>}` 内存态（ADR-008）；后端进程重启丢失 → 410 → UI“已过期，请重新发起”。渲染进程刷新 / WS 重连 / 事件淘汰不丢服务端票据：`GET /api/confirmations?project_id=` 返回 open（pending / approved 且未过期）票据；前端幂等水合并保留 resolution / tombstone，迟到 GET / Created 不得把已 resolved 卡片恢复为 pending。平台写的 attempted 记录另持久化 |
 | `Ticket` | `{id, action, project_id, job_id?, status, fingerprint, reject_reason?, expires_at, text_sha256?}`；`status = pending / approved / rejected / consumed`，过期由 `expires_at` 派生 |
 | 指纹 | `SHA-256(canonical_json({action, project_id, params}))`，键排序、无空白；`params` 含岗位、消息全文、`channel`（PRD §4.5）——改通道即新指纹 |
 | 状态机 | `pending → approved → consumed`；`pending → rejected`；服务端补充：同一 `(action, project_id, job_id)` 新建 `pending` 时，原子把旧的 `pending / approved` 置 `rejected`（`reject_reason = superseded`，审计），使“编辑即旧票据失效”不依赖客户端；仅 UI 经运行时令牌调用 `/api/confirmations/:id/approve` 或 `/reject` 改状态，Agent 无 approve 能力 |
@@ -1373,6 +1379,7 @@ stateDiagram-v2
 | 面试 | `POST /api/interviews/:id/action` | 提示 / 跳过 / 结束 → 组装 prompt（F-04-10） | 是 | NOT_FOUND |
 | 面试 | `POST /api/interviews/:id/abort` | 用户放弃 → `aborted` | 是 | — |
 | 面试 | `POST /api/interviews/:id/to-suggestions` | 报告建议转入简历建议草案 | 是 | — |
+| 确认 | `GET /api/confirmations?project_id=<id>` | open 票据恢复：pending / approved 且未过期；可按方向过滤，供首连、重连与事件淘汰后的 UI 水合 | 否 | VALIDATION |
 | 确认 | `POST /api/confirmations/:id/approve` · `POST /api/confirmations/:id/reject` | UI 批准 / 拒绝 MCP 与 REST 平台写确认票据；运行时令牌鉴权；Agent 不可调用 | 是 | CONFIRMATION_* |
 | Agent | `GET /api/agent/state?since=<seq>&project_id=` | 快照（`status` · `model?` · `session?{id,file,name?}` · `is_streaming` · `project_id?` · `health_tools?` · `error?` · `last_seq`）+ 环形缓冲中 `seq > since` 的事件与 `events_complete`（§9.3 补偿；`false` 表示更早事件已淘汰，客户端应刷新消息列表） | 否 | VALIDATION |
 | Agent | `POST /api/agent/prompt` | 发送消息（可带 `pinned_job_id`，M0 仅记录；F-04-08）；`NoModel` → 400 `VALIDATION` + `{no_model:true}` 指引，`Streaming` → 409 `WRITE_IN_PROGRESS`，其余非 Ready → 503 | 是 | VALIDATION · WRITE_IN_PROGRESS · PI_UNAVAILABLE |
@@ -1426,7 +1433,7 @@ stateDiagram-v2
 | tasks · `attempt.update` | `{attempt_id, action, job_id, project_id, status, result?}` | attempt 状态变化（含进入 `needs_manual_review`，驱动「待核对」列表） |
 | agent · `profile.updated` / `jobs.updated` | 批量变更摘要 | 档案确认 / 重评分 / 采集 |
 
-Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/state?since=<seq>` 返回快照 + 环形缓冲中 `> seq` 的事件。任务补偿：连接建立先发送 `{current, latest_seq}` 快照，客户端记录全局 `last_seq`；重连调 `GET /api/tasks/events?since=<seq>`，再取 current / history 校准。任一通道超出环形缓冲则返回对应快照并要求刷新相关页面数据，不假装事件完整。
+Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/state?since=<seq>` 返回快照 + 环形缓冲中 `> seq` 的事件。首次连接、每次重连及 `events_complete=false` 时还调用 `GET /api/confirmations?project_id=` 恢复 open 票据；按 id 幂等合并，resolved / tombstone 优先于旧快照和迟到 Created，重叠 GET 只接受最新响应，切方向使旧 Promise 失效。任务补偿：连接建立先发送 `{current, latest_seq}` 快照，客户端记录全局 `last_seq`；重连调 `GET /api/tasks/events?since=<seq>`，再取 current / history 校准。任一通道超出环形缓冲则返回对应快照并要求刷新相关页面数据，不假装事件完整。
 
 ### 9.4 MCP 服务
 
@@ -1590,7 +1597,8 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 |---|---|---|
 | id | I | PK |
 | project_id | I | FK |
-| boss_job_id | T | NOT NULL；`UNIQUE(project_id, boss_job_id)` |
+| boss_job_id | T | 平台岗位稳定 ID；NOT NULL；`UNIQUE(project_id, boss_job_id)` |
+| encrypt_job_id | T | 平台加密岗位 ID，供 URL / 后续平台操作使用；V2 增量列，legacy 行可 NULL，M1 新写入必须非空白 |
 | similarity_key | T | md5(norm_company + norm_title + norm_city)；仅分组 |
 | title · company · city · district | T | |
 | salary_text · salary_avg · salary_tier | T · R · T | tier：<8K / 8-15K / 15-30K / 30-50K / 50K+ |
@@ -1767,7 +1775,7 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 
 ### 10.4 迁移策略
 
-- refinery `embed_migrations!`，文件 `backend/migrations/V1__baseline.sql`（16 张表与索引）、`V2__seed_filters.sql`（向 `settings` 写入内置筛选项回退数据，不新增表）（ADR-014）。
+- refinery `embed_migrations!`，文件 `backend/migrations/V1__baseline.sql`（16 张表与索引）、`V2__jobs_encrypt_job_id.sql`（`ALTER TABLE jobs ADD COLUMN encrypt_job_id TEXT`）（ADR-014）。V1 历史基线不可修改；legacy jobs 行允许新列为 NULL，M1 新写入仍必须非空白。
 - 连接 PRAGMA：`journal_mode=WAL`、`foreign_keys=ON`、`busy_timeout=5000`、`synchronous=NORMAL`。
 - 发布后只做增量 `Vn__*.sql`，不改历史迁移；启动时迁移失败 → health 标红并阻止写入。
 - `settings` 中保存 `schema_version` 仅供诊断。
@@ -1945,7 +1953,7 @@ STRIDE 简表：
 | **T** 篡改：用户 / 其他进程改写工作区 `.pi/mcp.json` 指向其他 MCP server | B2 | 后端在每次启动 Pi 前**重新渲染**该文件；差异写入审计；`--approve` 信任的只是本工作区（本机用户权限等价，接受） |
 | **T** 篡改：sidecar 输出畸形 / 超长字段 | B3 | serde 严格类型 + 字段长度上限（如 `desc` ≤ 200 KB）；解析失败计数超限即 `stop` |
 | **R** 抵赖：否认发送过某条消息 | B5 | `audit_log` 记录 `text_sha256` + 目标 + 核验结果（AC-10-8） |
-| **I** 泄漏：令牌 / Cookie 进入日志、审计、错误体 | 全部 | `log_filter` 对 `token` / `cookie` / `wt2` / `stoken` / `Authorization` 字段脱敏；错误体 `details` 不含敏感值；审计不含明文 |
+| **I** 泄漏：令牌 / Cookie 进入日志、审计、错误体 | 全部 | `audit::sanitize` 递归脱敏审计 detail；调用方对日志 / 错误体只记录布尔标记、哈希或白名单字段，不直接格式化秘密。当前没有全局日志过滤器，新增日志必须逐点审查 |
 | **I** 泄漏：A 方向数据经 Agent 流向 B 方向 | B2 | token 作用域 + SQL 强制 `project_id`；跨方向 id → `EVIDENCE_CROSS_PROJECT` |
 | **D** 拒绝服务：渲染进程 / Pi 大量并发写 | B1 · B2 | 写工具 `Mutex` 串行；WS 慢消费者 `Lagged` → 快照；DB `busy_timeout` |
 | **E** 提权：JD / 会话 / 简历文本中的提示注入驱动工具链 | B2 | 见 §11.4 |
@@ -2102,7 +2110,7 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 |---|---|---|
 | 环境变量 | 进程 env | Rust 读取：`BOSSAGENT_HOME`（默认 `<文档>/BossAgent`，按 PRD §5.3）、`BOSSAGENT_PORT`（0 = 自动，由 Electron 传入）、`BOSSAGENT_RUNTIME_TOKEN`（缺失时令牌校验跳过并告警，仅限手工调试）、`BOSSAGENT_RESOURCE_DIR`（随包扩展与 Skills 资源目录；缺省回退仓库 `resources/`）、`BOSSAGENT_WEB_DIR`（打包版：Rust 以 `ServeDir` 托管 `web/dist`，SPA 回落 `index.html`，`/api/*` 与 `/ws/*` 不回落）、`BOSSAGENT_DEV`（=1 时 Origin 白名单追加 Vite 源；端口取 `BOSSAGENT_VITE_PORT`，缺省 5173；打包版忽略）。Electron 主进程在 dev 下另读 `BOSSAGENT_BACKEND_PORT` / `BOSSAGENT_BACKEND_BIN`（由 `run-desktop-dev.mjs` 注入；打包版用 `resources/backend/bossagent-backend.exe`）。Rust 自身 env 中的令牌**不继承**给任何子进程（§6.1 白名单） |
 | `settings` 表 | SQLite | 运行时可变项，键与校验见附录 F；写入前按 schema 校验上下限 |
-| Pi agent 目录 | `<HOME>/agent/pi/`（`PI_CODING_AGENT_DIR`，ADR-021） | BossAgent **自管**：`models.json` 由设置页「模型」表单写入（含 API Key；继承用户目录 ACL，整文件原子替换 `models.json.tmp → rename`）；Pi 自行在该目录创建空的 `auth.json` / `models-store.json`，BossAgent 不读写。用户 `~/.pi/agent/` **不读写**（可选"从我的 Pi 配置导入"为只读复制，需确认）。无热重载：写入后重启 Pi 生效（§6.9） |
+| Pi agent 目录 | `<HOME>/agent/pi/`（`PI_CODING_AGENT_DIR`，ADR-021） | BossAgent **自管**：`models.json` 由设置页「模型」表单写入（含 API Key；继承用户目录 ACL）。upsert / remove 共用进程内同步写锁，锁内重读最新 JSON；同目录 `tempfile::NamedTempFile` 唯一临时文件 + `write_all` + `sync_all` + `persist` 原子替换，失败保留旧文件。Pi 自行创建空的 `auth.json` / `models-store.json`，BossAgent 不读写。用户 `~/.pi/agent/` 默认不读写；可选只读导入排至 M6。无热重载：写入后重启 Pi 生效（§6.9） |
 | Pi 项目级配置 | 方向工作区 `.pi/mcp.json` / `AGENTS.md` | 后端生成；不在 agent 目录内，不受 `PI_CODING_AGENT_DIR` 影响；启动 Pi 前校验 `mcp.json`、不一致则重渲染（§11.1） |
 | `AGENTS.md` | 方向工作区 | 后端生成模板，首行标记含渲染内容 SHA-256；仅当标记及当前内容哈希均匹配时更新，否则保留用户文件并提示"可重新生成"，不覆盖用户修改 |
 | Pi 包目录 | `%APPDATA%\npm\node_modules\@earendil-works\pi-coding-agent\package.json`（ADR-003） | 首选位置；未找到时用设置项 `pi.package_dir` 覆盖；最后兜底 `cmd /c npm root -g`（Windows 下 `npm` 是 `.cmd` 垫片，不能直接 `Command::new("npm")`）。启动时读 `version`，≠ 1.6.x 警告 |
@@ -2136,7 +2144,7 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | 可靠性：消息以权威历史核验，未核验不重发 | §7.12 `unverified` 不自动重发；attempt 转 `needs_manual_review`，人工刷新核验后再终结 | AC-10-5 |
 | 可靠性：触发风控即持久化熔断 | `settings` 键 `breaker.*`（§8.4） | AC-10-12 |
 | 安全：仅 127.0.0.1 | axum bind；ChromeDriver host 白名单（§9.7） | 端口扫描冒烟 |
-| 安全：令牌不入日志 | `log_filter` | 单测 |
+| 安全：令牌不入日志 | 调用方白名单日志 + `audit::sanitize`；无全局日志过滤器 | 单测 + 日志 / 审计 / DB / 响应走查 |
 | 安全：渲染进程不接触令牌 | 主进程 `webRequest` 注入（ADR-009） | 代码审查 + 渲染进程全局对象检查 |
 | 安全：首次配置模型明示发送范围 | 设置页文案（PRD §3.10） | 走查 |
 | 合规：仅本人登录态、限频、不绕过验证、不批量 | 采集随机延迟；节流；验证页即熔断；单目标 | 代码审查 |
@@ -2180,11 +2188,11 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | 7 | dev 模式 Origin 白名单与 `/mcp` 无 `Origin` 放行 | Vite 页面可连 REST / WS；外部 MCP 客户端无 `Origin` 可连 | §5.4、§9.4 |
 | 8 | 子进程 env 中不存在 `BOSSAGENT_RUNTIME_TOKEN` | 见上表"子进程 env" | §6.1、§11.1 |
 | 9 | `%APPDATA%\npm\node_modules` 定位 Pi 并读到 `version` 1.6.x | 不依赖 `npm root -g` | ADR-003 |
-| 10 | 未配置模型时对话页阻断并给指引 | `get_available_models` 为空 → `NoModel` | ADR-021 |
+| 10 | 未显式选择模型时对话页阻断并给指引 | `get_available_models` 为空，或清单非空但没有持久化的 `project.<id>.model`，均为 `NoModel`；恢复失败也不得采用 Pi 自动模型 | ADR-021 |
 | 11 | `PI_CODING_AGENT_DIR=<HOME>/agent/pi` 启动后 Pi 不加载 `~/.pi/agent/{extensions,skills}`；设置页表单写入的 `models.json` 被 `get_available_models` 列出并可 `set_model` | 确认隔离与配置链路 | ADR-021 |
 | 12 | 对照 Pi 文档核对 `models.json` 对内置 provider 的 `apiKey` 写法（字面值 / `$ENV` / `!command`），决定表单写 `models.json` 还是 `auth.json` | 结论写入 ADR-021"评审修订" | ADR-021 |
 
-**M0 验证结论**（2026-12-03；实机 Windows 11 · Electron 37.10.3 · Node 24.12.0 · Pi 1.6.0 · Python 3.14.3；`cargo test --no-fail-fast` 84 项通过 + `pi_smoke` 实机 1 项（`--ignored` 单独运行）通过，`worker.py --self-test` 与 `check-pi.mjs` 通过；dev 与 `electron-builder --dir` 打包版各跑一遍完整链路）：
+**v0.4 历史验证记录**（2026-12-03；实机 Windows 11 · Electron 37.10.3 · Node 24.12.0 · Pi 1.6.0 · Python 3.14.3；当时 `cargo test --no-fail-fast` 84 项通过 + `pi_smoke` 实机 1 项（`--ignored` 单独运行）通过，`worker.py --self-test` 与 `check-pi.mjs` 通过；dev 与 `electron-builder --dir` 打包版各跑一遍完整链路）。以下数字只证明当时版本，不代表 v0.5 修改后的结果：
 
 | # | 结论 | 证据 |
 |---|---|---|
@@ -2202,6 +2210,10 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | 12 | ✅ 结论：表单写 **`models.json`**。`providers` 为对象（按 provider id 键），内置 provider 也可用 `apiKey` 覆盖（字面值 / `$ENV` / `!command`），优先级 `--api-key` > `auth.json` > `models.json` > 环境变量；无需写 `auth.json` | Pi `models-configuration.md` + 实测自定义 provider `apiKey` 被 `get_available_models` 列出（ADR-021 回写） |
 
 M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_project`——流式链路实机打通（假端点下 Pi 返回 `Connection error`，UI 正确渲染用户消息、4 次重试错误与自动会话标题）；**真实模型下的流式文本与 `get_project` 工具卡片待用户配置真实 Key 后验证**。无模型阻断 → 设置页配置 → 可对话：实机闭环。`create_project` pending / approve / replay / consumed 与 reject 留审计：契约测试闭环。
+
+**v0.5 审核修复验证记录**（2026-12-03）：`cargo clippy --all-targets -- -D warnings` 通过；`cargo test --no-fail-fast` **94 项通过、0 失败、1 项 ignored**；另显式执行 `pi_smoke --ignored`，真实 Pi 1.6.0 扩展 / MCP / 显式选模型流程 **1 项通过**。`npm --prefix web test`（Vitest）**4 项通过**，直接覆盖 resolved 先于旧 GET、迟到 Created、水合期间 WS 新票据与旧 seq；`npm --prefix web run build`、根 `npm run build`、`npm run check:pi`、`python crawler/worker.py --self-test` 均通过；中英文 locale JSON 与 161 个键对齐检查通过。新增回归还覆盖 available 非空但未显式选择仍为 `NoModel`、新 / 切会话不泄漏自动模型、可控 gate 下 start/start、start/restart、restart/switch、stop/restart、不同 provider 并发写、fresh 与模拟 legacy V1 → V2、confirmations GET 过滤。非请求退出的旧 monitor 被精确延迟到新 Ready 之后的交错时序尚无确定性测试，不以有序退出用例冒充该覆盖。
+
+`cargo fmt --check` **未通过**：输出同时包含本轮文件与 `agent/events.rs`、`agent/locate.rs` 等未改文件的历史格式差异；本轮未对全仓做无关重排，因此格式门禁仍待单独整理。Windows 手工仍需覆盖 pending / approved 分别刷新恢复、通知失败重试、streaming 取消 / 确认 / abort 失败、快速重启切换，以及真实 V1 文件升级。**真实 provider 的 NoModel → 显式选模型 → 流式 + `get_project` → create_project 批准重放 / 拒绝仍是最终签核前置条件。**
 
 ### 14.2 证据校验单测
 
@@ -2470,8 +2482,8 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
   - **目录**：Pi 以 `PI_CODING_AGENT_DIR=<BOSSAGENT_HOME>/agent/pi` 启动（§6.1）。BossAgent **不读写** `~/.pi/agent/` 下任何文件。方向工作区的 `.pi/mcp.json` / `AGENTS.md` 是项目级配置，不在 agent 目录内，不受影响。
   - **模型配置入口**：设置页「模型」表单（provider 名称、`baseUrl`、`api` 类型、API Key、模型 ID 列表）→ Rust 写 `<HOME>/agent/pi/models.json`（Pi 允许 `apiKey` 为字面值 / `$ENV` / `!command`，`models.md`）。Key 只写该文件（ACL 限当前用户），不进 DB / 日志 / 审计 / `GET /api/agent/models` 响应；`get_available_models` / `set_model` 仍经 RPC，选定模型持久化到 `settings project.<id>.model`。内置 provider 的配置方式见下方"评审修订（v0.4）"。
   - **首启引导顺序**：环境检测 → 创建方向 → **配置模型**（含数据范围明示：档案 / JD / 对话将发送给所选 provider；BOSS 通信范围）→ 登录 → 上传简历（PRD §2.4 场景 0）。
-  - **就绪门控**：§6.9 状态机在 `Ready` 前检查 `get_available_models` 非空且 `get_state.model` 存在，否则进入 `NoModel`——Pi 进程存活、对话页阻断、显示"配置模型"入口与数据范围说明；不自动选模型。`PUT /api/agent/model` 在 `NoModel` 下 400 `VALIDATION`。
-  - **可选导入**：首次检测到 `~/.pi/agent/models.json` 存在时，提供"从我的 Pi 配置导入"（只读复制、需用户确认），默认不读。
+  - **就绪门控（v0.5 修正）**：§6.9 状态机在 `Ready` 前要求 `get_available_models` 非空、存在持久化的 `project.<id>.model` 显式选择且恢复成功，否则进入 `NoModel`。Pi 自动返回的 `get_state.model` 不是用户选择，不能解除门控；新会话 / 切会话同样适用。`NoModel` 下仍允许用户调用 `PUT /api/agent/model` 从 available 清单中显式选定，成功后持久化并进入 `Ready`；无 available 时 400 `VALIDATION`。
+  - **可选导入（M6）**：可提供“从我的 Pi 配置导入”（只读复制、需用户确认），默认不读；M0 不实现，PRD v0.8 已统一里程碑归属。
   - **隔离收益**：`~/.pi/agent/{extensions,skills,AGENTS.md,settings.json}` 不再被加载（§5.7、§6.10）。残余：`~/.agents/skills/`（Agent Skills 用户全局目录）仍会被 Pi 发现，列入已知残余风险。
 - **未选原因**：(a) 首启依赖用户会配 Pi，M0 退出标准不可控，且用户全局扩展会进入执行体；(b) 改动用户环境，违背"不碰 `~/.pi/agent`"原则。
 - **后果**：BossAgent 多一个自管目录与一张表单；Pi 行为不随用户全局配置漂移，可复现。`--approve` 的信任（ADR-004）即便落盘也在自管目录内。
@@ -2479,7 +2491,7 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
   - **表单写 `models.json`，不写 `auth.json`**：Pi `models-configuration.md` 中 `providers` 是**对象**（按 provider id 键），内置 provider（`anthropic` / `openai` / `google` / `openrouter` / `groq` / `xai` / `mistral` / `cerebras` / `deepseek`）可用 `apiKey`（字面值 / `$ENV` / `!command`）、`baseUrl`、`api`、`models[{id,name?}]` 覆盖；优先级 `--api-key` > `auth.json` > `models.json` > 环境变量。实测自定义 provider 的 `apiKey` 写入后立即被 `get_available_models` 列出。Pi 会在自管目录自行创建空的 `auth.json` / `models-store.json`，BossAgent 不读写。
   - **端点**：`GET /api/agent/providers`（视图 `{id,builtin,api_key_set,api_key_masked,base_url,api,models}`，掩码 `••••` + 末 4 位）· `PUT /api/agent/providers/:id`（`api_key` / `clear_api_key` / `base_url` / `api` / `models`，未提交字段沿用现值；整文件原子替换，保留该 provider 未触及的 `headers` / `compat` 等字段与文件内其他 provider）· `DELETE /api/agent/providers/:id`。审计只记 `pi.provider.upsert {api_key_set}`，`audit::sanitize` 对含 apikey 的键强制 `***`。
   - **无热重载 → 写后重启**：有 Pi 进程时后台重启（先置 `Stopping`，§6.9），前端轮询 `GET /api/agent/state` 至非 busy 后刷新模型列表；`Idle` 时不重启。
-  - **Pi 自选默认模型**：未指定 `--model` 且清单非空时 Pi 自行默认选中首个可用模型，保存首个 provider 后状态可直接变为 `Ready`；BossAgent 仍**不**把该默认持久化为 `project.<id>.model`（仅显式 `PUT /api/agent/model`）。
+  - **Pi 自选默认模型（历史发现，v0.5 已封堵）**：未指定 `--model` 且清单非空时 Pi 自行默认选中首个可用模型；v0.4 曾因此直接进入 `Ready`，v0.5 起该值不能代替持久化显式选择，保存 provider 但未选择模型仍为 `NoModel`。
   - **隔离实测**：`pi_smoke` 断言 health 条目的 `agentDir` 指向 `<HOME>/agent/pi`；Key 仅存在于 `models.json`，DB（含 `-wal`）/ 日志 / 审计 / 全部响应均无。
   - **待办**：可选"从我的 Pi 配置导入"未做（§16）。
 - **PRD**：§2.3、§2.4 场景 0、F-04-06、F-09-02、AC-04-7、AC-09-4、§7、§8 M0。
@@ -2533,7 +2545,7 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
 | 外部 MCP 客户端 P1 | 只读 token 设计已预留 | 需求确认 |
 | 多实例 | 不支持同时运行两个 BossAgent（端口 / DB / 浏览器 profile 冲突） | 不计划 |
 | 父进程死亡后的孤儿 Pi / sidecar | M0 依赖 `kill_on_drop`（Rust 正常退出时生效）；Rust 被 `taskkill /f`（不经过 `/api/tasks/current/stop`）时 Pi 与 sidecar 可能残留，§12.5 的"残留进程按 PID 文件清理"尚未实现（仅 `bossagent.pid` 单实例检查） | M1 实现启动对账清理 + Pi 侧父进程存活监测 | §12.5 |
-| 可选"从我的 Pi 配置导入" | ADR-021 的只读导入入口未做 | 用户反馈需要 | ADR-021 |
+| 可选"从我的 Pi 配置导入"（M6） | ADR-021 的只读导入入口未做 | M6 打磨；默认不读用户全局配置 | ADR-021 |
 | 应用图标 / 签名 | electron-builder 使用默认 Electron 图标，未配置代码签名 | M6 | §17 |
 
 ---
@@ -2542,13 +2554,13 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
 
 | 里程碑 | 新增模块（§5.1） | 接口子集（§9） | Skills | 验证 |
 |---|---|---|---|---|
-| **M0 脚手架打通**（已交付 2026-12-03，结论见 §14.1） | `config` `error` `state` `bus` `storage{db,migrations,repos/projects}` `workspace` `audit` 基础 `api{auth,rest/{health,projects,confirmations,agent,settings},ws}` `agent{pi_proc,rpc_client,events,session_store,models}` `env_detect`（Node · Pi · Python；Chrome 探测在 M1，ChromeDriver 在 M4）`mcp{mod,context,confirm,envelope,tools/projects}`；Electron 主进程（`webRequest` 注入 REST + WS；打包版 Rust 同源托管渲染进程）+ 聊天 UI + 设置页「模型」表单；`worker.py` 的 `ping` | `GET /api/health` · env · projects CRUD · confirmations approve / reject · `POST /api/agent/prompt` `abort` `restart` · `GET /api/agent/state` · models · providers（M0 新增）· `/ws/agent` · MCP `list_projects` `get_project` `create_project` | — | §14.1 M0 第一天验证清单 12 项（全部记录，#5 真实模型端到端待补）；pending / approve / replay / consumed；reject 不可执行且留审计；未配置模型时对话阻断（`NoModel`）→ 设置页配置后可对话；PRD §8 M0 |
+| **M0 脚手架打通**（v0.5 审核修复中；真实 provider 签核待闭环，§14.1） | `config` `error` `state` `bus` `storage{db,migrations,repos/projects}` `workspace` `audit` 基础 `api{auth,rest/{health,projects,confirmations,agent,settings},ws}` `agent{pi_proc,rpc_client,events,session_store,models}` `env_detect`（Node · Pi · Python；Chrome 探测在 M1，ChromeDriver 在 M4）`mcp{mod,context,confirm,envelope,tools/projects}`；Electron 主进程（`webRequest` 注入 REST + WS；打包版 Rust 同源托管渲染进程）+ 聊天 UI + 设置页「模型」表单；`worker.py` 的 `ping` | `GET /api/health` · env · projects CRUD · confirmations GET · approve / reject · `POST /api/agent/prompt` `abort` `restart` · `GET /api/agent/state` · models · providers（M0 新增）· `/ws/agent` · MCP `list_projects` `get_project` `create_project` | — | §14.1 M0 第一天验证清单 12 项（全部记录，#5 真实模型端到端待补）；pending / approve / replay / consumed；reject 不可执行且留审计；未配置模型时对话阻断（`NoModel`）→ 设置页配置后可对话；PRD §8 M0 |
 | **M1 采集与岗位库** | `tasks{sidecar,collection,login}` `browser_lock` `browser::instance` `zhipin::{cookies,filters,user}`（`getUserInfo` HTTPS 客户端）`jobs{query,normalize}` `scoring::coarse` `api/rest/{tasks,jobs,login}`；`TaskEventBus` 与启动孤儿对账；`env_detect`（Chrome） | tasks · current/stop · `/ws/tasks` · login-state · jobs · filters/meta · MCP `update_project_config` `get_login_state` `get_task_status` `request_login` `start_collection` `stop_collection` `search_jobs` `get_job` | `job-search` | 统一账号 / Cookie 隔离、登录长轮询、CDP 端口冲突、全部锁 409、切方向任务事件、孤儿对账；对话发起采集 → 推荐；**末尾 MQTT 可行性 spike**（结论决定 M4 消息默认通道） |
 | **M2 简历与匹配** | `resumes::parser` `profile` `scoring::profile_summary` `evidence` `api/rest/{resumes,profile}` | resumes · profile · MCP `get_resume` `get_profile` `upsert_profile_items` `confirm_profile_items` `list_candidates` `set_candidate_status` | `resume-match` | 上传 → 确认 → 画像 |
 | **M3 定制简历** | `resumes::{suggestions,tailored}` `api/rest/{suggestions,tailored}`；稳定 item ID / revision 与建议证据校验 | suggestions · 按 item ID decisions / rebind · tailored · MCP `get_resume_suggestions` `save_resume_suggestions` `save_tailored_resume` `list_tailored_resumes` `get_tailored_resume` | `tailor-resume` | UI 审阅后重读；approved + safe / 同版本 / 文本哈希闭环；可追溯定制简历 |
 | **M4 单目标沟通与换微信**（内部拆 **M4a**：招呼 / 消息 / 执行器 / 预占 / 熔断 / 待核对；**M4b**：换微信；各自可演示） | `messaging::PlatformWriteExecutor` `conversations` `zhipin::{mqtt,protocol,history,mask,throttle,breaker}` `browser::{webdriver,scripts,greet,wechat,driver}`（`driver` = Rust 启动 ChromeDriver）；`platform_write_attempts` 预占 / 对账；`api/rest/{conversations,messaging,attempts}`；`env_detect`（ChromeDriver） | conversations · conversation/sync · greeting / message / wechat preview + approve + execute · attempts 待核对列表 + resolve · settings breaker + 最小熔断面板 · MCP `get_conversation` `list_conversations` `send_greeting` `send_message` `exchange_wechat` | `hr-communication` | 用户逐条 approve 下完成"默认招呼 → 一条消息 → 核验通过"；完成换微信；锁冲突、closed 禁写、尝试点前后故障注入、崩溃对账、待核对 resolve、执行器争用与分 scope 熔断恢复 |
 | **M5 模拟面试** | `interviews::{capture,report}` `agent::extension_ui` `api/rest/interviews`；active 部分唯一索引与 Pi 会话匹配捕获 | interviews · MCP `create_interview` `finish_interview` `list_interviews` `get_interview` | `mock-interview` | 创建即 active；重复创建失败；8 题技术面 + 报告；跨会话不串写 |
-| **M6 打磨与发布** | `audit` 查看 UI · `api/rest/{settings,audit}` 完整 · 打包 | settings 全量 · audit · diagnostics | — | 干净机器安装包跑通 M0–M5；全量冒烟 31 = 16 读 + 15 写 |
+| **M6 打磨与发布** | `audit` 查看 UI · `api/rest/{settings,audit}` 完整 · 可选 Pi 配置只读导入 · 打包 | settings 全量 · audit · diagnostics | — | 干净机器安装包跑通 M0–M5；全量冒烟 31 = 16 读 + 15 写 |
 
 ---
 

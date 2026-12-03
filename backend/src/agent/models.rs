@@ -4,7 +4,9 @@
 //! google / openrouter…）只覆盖传入字段，自定义 provider 需 `baseUrl` + `api`；`apiKey` 可为字面值 / `$ENV` / `!command`。
 //! Pi 无热重载，写后必须重启。Key 不进 DB / 日志 / 审计 / 响应：对外只暴露 `api_key_set` 与掩码。
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -13,6 +15,9 @@ use crate::config::Paths;
 use crate::error::AppError;
 
 pub const BUILTIN_PROVIDERS: &[&str] = &["anthropic", "openai", "google", "openrouter", "groq", "xai", "mistral", "cerebras", "deepseek"];
+
+/// models.json 的读-改-写必须在同一进程内串行，避免互相覆盖其他线程的更新。
+static MODELS_JSON_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 设置页表单提交的一组 provider 配置。
 #[derive(Debug, Clone, Default)]
@@ -101,6 +106,9 @@ pub fn validate_input(input: &ProviderInput) -> Result<(), AppError> {
 /// 文件位于用户目录下（继承当前用户的 ACL）；写入为整文件原子替换。
 pub fn upsert_provider(paths: &Paths, input: &ProviderInput) -> Result<(), AppError> {
     validate_input(input)?;
+    let _guard = MODELS_JSON_WRITE_LOCK
+        .lock()
+        .map_err(|_| AppError::internal("models.json 写锁已中毒"))?;
     let mut root = read_raw(paths)?;
     let providers = root
         .entry("providers")
@@ -135,17 +143,14 @@ pub fn upsert_provider(paths: &Paths, input: &ProviderInput) -> Result<(), AppEr
     providers.insert(input.id.clone(), Value::Object(entry));
 
     let path = models_json_path(paths);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| AppError::internal(e.to_string()))? + "\n";
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    atomic_write(&path, text.as_bytes())
 }
 
 pub fn remove_provider(paths: &Paths, id: &str) -> Result<bool, AppError> {
+    let _guard = MODELS_JSON_WRITE_LOCK
+        .lock()
+        .map_err(|_| AppError::internal("models.json 写锁已中毒"))?;
     let mut root = read_raw(paths)?;
     let Some(providers) = root.get_mut("providers").and_then(|p| p.as_object_mut()) else {
         return Ok(false);
@@ -154,9 +159,20 @@ pub fn remove_provider(paths: &Paths, id: &str) -> Result<bool, AppError> {
     if removed {
         let path = models_json_path(paths);
         let text = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| AppError::internal(e.to_string()))? + "\n";
-        std::fs::write(&path, text)?;
+        atomic_write(&path, text.as_bytes())?;
     }
     Ok(removed)
+}
+
+/// 同目录临时文件 + persist 原子替换；任一步失败均不截断或删除旧文件。
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let parent = path.parent().ok_or_else(|| AppError::internal("models.json 路径缺少父目录"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| AppError::from(e.error))?;
+    Ok(())
 }
 
 /// 全部 provider 的脱敏视图（按 id 排序）。
@@ -284,6 +300,92 @@ mod tests {
         )
         .unwrap();
         assert!(read_raw(&paths).unwrap()["providers"]["openai"].get("apiKey").is_none());
+    }
+
+    #[test]
+    fn concurrent_upserts_preserve_every_provider() {
+        const THREADS: usize = 12;
+        let (_dir, paths) = tmp_paths();
+        let barrier = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in 0..THREADS {
+                let paths = &paths;
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    upsert_provider(
+                        paths,
+                        &ProviderInput {
+                            id: format!("provider-{i}"),
+                            base_url: Some("https://proxy.example.com/v1".into()),
+                            api: Some("openai-completions".into()),
+                            models: vec![(format!("model-{i}"), None)],
+                            ..Default::default()
+                        },
+                    )
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+
+        let root = read_raw(&paths).unwrap();
+        let providers = root["providers"].as_object().unwrap();
+        assert_eq!(providers.len(), THREADS);
+        for i in 0..THREADS {
+            assert_eq!(providers[&format!("provider-{i}")]["models"][0]["id"], format!("model-{i}"));
+        }
+    }
+
+    #[test]
+    fn concurrent_upserts_and_removes_leave_complete_json() {
+        const THREADS: usize = 8;
+        let (_dir, paths) = tmp_paths();
+        upsert_provider(
+            &paths,
+            &ProviderInput { id: "openai".into(), api_key: Some("$OPENAI_KEY".into()), ..Default::default() },
+        )
+        .unwrap();
+        let barrier = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in 0..THREADS {
+                let paths = &paths;
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..12 {
+                        upsert_provider(
+                            paths,
+                            &ProviderInput {
+                                id: "contested".into(),
+                                base_url: Some("https://proxy.example.com/v1".into()),
+                                api: Some("openai-completions".into()),
+                                models: vec![(format!("model-{i}-{round}"), None)],
+                                ..Default::default()
+                            },
+                        )?;
+                        remove_provider(paths, "contested")?;
+                    }
+                    Ok::<(), AppError>(())
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+
+        let root = read_raw(&paths).unwrap();
+        assert!(root["providers"].is_object());
+        assert_eq!(root["providers"]["openai"]["apiKey"], "$OPENAI_KEY");
+        if let Some(contested) = root["providers"].get("contested") {
+            assert_eq!(contested["baseUrl"], "https://proxy.example.com/v1");
+            assert!(contested["models"][0]["id"].as_str().is_some_and(|id| id.starts_with("model-")));
+        }
     }
 
     #[test]

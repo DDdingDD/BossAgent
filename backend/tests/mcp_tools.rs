@@ -364,3 +364,56 @@ async fn reject_and_supersede_block_execution() {
     let (_, list) = rest(st, Method::GET, "/api/projects", None).await;
     assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn list_confirmations_filters_project_and_returns_only_open_tickets() {
+    let server = spawn_server().await;
+    let st = &server.state;
+    create_project_via_rest(st, "后端").await;
+    create_project_via_rest(st, "前端").await;
+
+    let issue = |action: &str, project_id: i64| {
+        let params = json!({ "action": action });
+        let preview = json!({ "action": action, "title": action, "target": null, "params": params, "impact": "", "warnings": [] });
+        (st.confirm.issue(action, project_id, None, &params, preview, None).ticket, params)
+    };
+    let (pending, _) = issue("test.pending", 1);
+    let (approved, _) = issue("test.approved", 1);
+    let (rejected, _) = issue("test.rejected", 1);
+    let (consumed, consumed_params) = issue("test.consumed", 1);
+    let (other_project, _) = issue("test.other_project", 2);
+
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{}/approve", approved.id), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{}/reject", rejected.id), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    st.confirm.approve(consumed.id).unwrap();
+    st.confirm
+        .consume(consumed.id, &McpScope::pi(1), "test.consumed", 1, None, &consumed_params)
+        .unwrap();
+
+    let (status, body) = rest(st, Method::GET, "/api/confirmations?project_id=1", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true));
+    let items = body["data"]["items"].as_array().unwrap();
+    let ids = items.iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids, [pending.id.to_string(), approved.id.to_string()].into_iter().collect());
+    assert_eq!(items.iter().find(|item| item["id"] == json!(pending.id)).unwrap()["status"], json!("pending"));
+    assert_eq!(items.iter().find(|item| item["id"] == json!(approved.id)).unwrap()["status"], json!("approved"));
+    for id in [rejected.id, consumed.id, other_project.id] {
+        assert!(!ids.contains(&id.to_string()));
+    }
+
+    let (_, body) = rest(st, Method::GET, "/api/confirmations", None).await;
+    let ids = body["data"]["items"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids, [pending.id, approved.id, other_project.id].into_iter().map(|id| id.to_string()).collect());
+    let (_, body) = rest(st, Method::GET, "/api/confirmations?project_id=2", None).await;
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"]["items"][0]["id"], json!(other_project.id));
+
+    let (status, body) = rest(st, Method::GET, "/api/confirmations?project_id=0", None).await;
+    assert_eq!((status, body["code"].clone()), (StatusCode::BAD_REQUEST, json!("VALIDATION")));
+    let host = format!("127.0.0.1:{}", server.port);
+    let resp = oneshot(app(st.clone()), request(Method::GET, "/api/confirmations", headers(None, &host))).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

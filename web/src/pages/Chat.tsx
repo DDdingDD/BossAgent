@@ -4,9 +4,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
+import { confirmAndAbortStreaming } from '../agentGuard';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
-import type { Ticket } from '../types';
+import type { PiStatus, Ticket } from '../types';
 import { ChatInput } from '../components/ChatInput';
 import { ConfirmationCard } from '../components/ConfirmationCard';
 import { MessageList } from '../components/MessageList';
@@ -20,6 +21,10 @@ interface ChatProps {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+const WAITABLE_STATUSES: PiStatus[] = ['spawning', 'streaming', 'stopping', 'switching'];
+
+type ReadyWaitFailure = { ok: false; reason: 'timeout' | 'unavailable'; detail?: string };
+type ReadyWaitResult = { ok: true } | ReadyWaitFailure;
 
 export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) {
   const { t } = useTranslation();
@@ -30,6 +35,7 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
   const [error, setError] = useState<string | null>(null);
   const [commands, setCommands] = useState<{ name: string; description: string }[]>([]);
   const [busyTicket, setBusyTicket] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
 
   useEffect(() => {
     if (!ready) return;
@@ -69,6 +75,20 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
     [canSend],
   );
 
+  const restart = async () => {
+    if (restarting) return;
+    setRestarting(true);
+    setError(null);
+    try {
+      if (!(await confirmAndAbortStreaming(status, t('common.interruptStreamingConfirm')))) return;
+      await api.agent.restart();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setRestarting(false);
+    }
+  };
+
   const placeholder = !projects.projectId
     ? t('project.none')
     : status === 'no_model'
@@ -79,28 +99,61 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
           ? t('chat.placeholderNotReady')
           : t('chat.placeholder');
 
-  /** 等待 Pi 回到 Ready（票据批准时 Pi 可能仍在收尾），超时则按当前状态继续。 */
-  const waitForReady = async () => {
+  /** 只在 Pi 明确 Ready 后允许通知；超时、异常与不可恢复状态都必须阻断 prompt。 */
+  const waitForReady = async (): Promise<ReadyWaitResult> => {
     for (let i = 0; i < 20; i += 1) {
       try {
         const snap = await api.agent.state();
-        if (snap.status === 'ready') return;
-        if (snap.status !== 'streaming' && snap.status !== 'stopping') return;
-      } catch {
-        return;
+        if (snap.status === 'ready') return { ok: true };
+        if (!WAITABLE_STATUSES.includes(snap.status)) return { ok: false, reason: 'unavailable', detail: t(`status.${snap.status}`) };
+      } catch (e) {
+        return { ok: false, reason: 'unavailable', detail: errorMessage(e) };
       }
       await sleep(300);
+    }
+    return { ok: false, reason: 'timeout' };
+  };
+
+  const readyFailureReason = (result: ReadyWaitFailure) =>
+    result.reason === 'timeout'
+      ? t('chat.readyWaitTimeout')
+      : t('chat.readyWaitUnavailable', { detail: result.detail ?? t('chat.placeholderNotReady') });
+
+  /** approved 票据只补发通知，不再次 approve；失败保留票据状态并允许用户手动重试。 */
+  const notifyApproved = async (ticket: Ticket) => {
+    onNotice(t('chat.waitingReady'));
+    const waited = await waitForReady();
+    if (!waited.ok) {
+      setError(t('chat.approvedWaitFailed', { reason: readyFailureReason(waited) }));
+      return;
+    }
+    try {
+      await api.agent.prompt(t('chat.approvedPrompt', { id: ticket.id, action: ticket.action }));
+    } catch (e) {
+      setError(t('chat.approvedNotifyFailed', { message: errorMessage(e) }));
     }
   };
 
   const approve = async (ticket: Ticket) => {
+    if (busyTicket) return;
     setBusyTicket(ticket.id);
     setError(null);
     try {
       await api.confirmations.approve(ticket.id);
-      onNotice(t('chat.waitingReady'));
-      await waitForReady();
-      await api.agent.prompt(t('chat.approvedPrompt', { id: ticket.id, action: ticket.action }));
+      await notifyApproved(ticket);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusyTicket(null);
+    }
+  };
+
+  const retryApproved = async (ticket: Ticket) => {
+    if (busyTicket) return;
+    setBusyTicket(ticket.id);
+    setError(null);
+    try {
+      await notifyApproved(ticket);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -109,12 +162,21 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
   };
 
   const reject = async (ticket: Ticket) => {
+    if (busyTicket) return;
     setBusyTicket(ticket.id);
     setError(null);
     try {
       await api.confirmations.reject(ticket.id, 'user_rejected');
-      await waitForReady();
-      await api.agent.prompt(t('chat.rejectedPrompt', { id: ticket.id, action: ticket.action }));
+      const waited = await waitForReady();
+      if (!waited.ok) {
+        setError(t('chat.rejectedWaitFailed', { reason: readyFailureReason(waited) }));
+        return;
+      }
+      try {
+        await api.agent.prompt(t('chat.rejectedPrompt', { id: ticket.id, action: ticket.action }));
+      } catch (e) {
+        setError(t('chat.rejectedNotifyFailed', { message: errorMessage(e) }));
+      }
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -129,7 +191,7 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
     return (
       <div className="flex h-full flex-col">
         <Header projectLabel={projects.current?.name ?? null} stream={stream} />
-        <NoProject onCreate={projects.create} />
+        {projects.loading ? <div className="flex flex-1 items-center justify-center text-sm text-ink-3">{t('common.loading')}</div> : <NoProject onCreate={projects.create} />}
       </div>
     );
   }
@@ -158,10 +220,11 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
             <span className="font-medium text-ink">{t('chat.crashedTitle')}</span>
             <button
               type="button"
-              onClick={() => api.agent.restart().catch((e) => setError(errorMessage(e)))}
+              disabled={restarting}
+              onClick={() => void restart()}
               className="ml-auto inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2 py-1 text-xs text-ink-2 hover:bg-hover"
             >
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className={`h-3 w-3 ${restarting ? 'animate-spin' : ''}`} />
               {t('chat.restart')}
             </button>
           </div>
@@ -188,7 +251,15 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
       {pendingTickets.length > 0 ? (
         <div className="mx-6 mb-2 max-h-72 space-y-2 overflow-y-auto">
           {pendingTickets.map((ticket) => (
-            <ConfirmationCard key={ticket.id} ticket={ticket} busy={busyTicket === ticket.id} onApprove={approve} onReject={reject} />
+            <ConfirmationCard
+              key={ticket.id}
+              ticket={ticket}
+              busy={busyTicket === ticket.id}
+              disabled={busyTicket !== null}
+              onApprove={approve}
+              onReject={reject}
+              onRetry={retryApproved}
+            />
           ))}
         </div>
       ) : null}
