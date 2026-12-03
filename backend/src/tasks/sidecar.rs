@@ -320,8 +320,8 @@ impl JobItem {
 // 进程与环境
 // ---------------------------------------------------------------------------
 
-/// sidecar 程序位置：打包版 `<资源目录>/crawler/worker.exe`（PyInstaller，M1）或 `worker.py`；
-/// 开发态回退到仓库内 `crawler/worker.py`（`<资源目录>/../crawler`）。
+/// sidecar 程序位置：打包版 `<资源目录>/crawler/worker.exe`（PyInstaller，M6 打包时才产出，ADR-023）或 `worker.py`；
+/// M1–M5 与开发态直接运行仓库内 `crawler/worker.py`（本机 Python；`<资源目录>/../crawler`）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerTarget {
     Exe(PathBuf),

@@ -7,6 +7,8 @@ use tokio::sync::{watch, RwLock};
 
 use crate::agent::PiManager;
 use crate::audit::AuditService;
+use crate::browser::BrowserInstances;
+use crate::browser_lock::BrowserLock;
 use crate::bus::EventBus;
 use crate::config::{EnvConfig, Paths};
 use crate::env_detect::EnvReport;
@@ -46,6 +48,10 @@ pub struct AppState {
     pub task_events: Arc<TaskEventBus>,
     /// 任务日志环形缓冲 + 文件（ARCH §8.2）。
     pub task_logs: Arc<TaskLogs>,
+    /// 全局浏览器互斥锁：登录 / 采集 / 页面写全部 `try_acquire`，忙即 409（ARCH §8.3、ADR-007）。
+    pub browser_lock: Arc<BrowserLock>,
+    /// 由本应用启动的 Chrome 实例登记（ARCH §4.4）；只结束已登记的 pid。
+    pub browsers: Arc<BrowserInstances>,
 }
 
 impl AppState {
@@ -76,6 +82,8 @@ impl AppState {
             tasks: Arc::new(TaskQueue::new()),
             task_events: Arc::new(TaskEventBus::new()),
             task_logs: Arc::new(TaskLogs::new()),
+            browser_lock: BrowserLock::new(),
+            browsers: Arc::new(BrowserInstances::new()),
         }
     }
 

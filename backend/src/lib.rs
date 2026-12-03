@@ -1,10 +1,13 @@
 //! BossAgent Rust 后端库。模块划分见 ARCH §5.1：
 //! `config` / `error` / `state` / `bus` 为基础设施；`api` / `mcp` 为入口；
-//! `agent` / `jobs` / `tasks` / `zhipin` / `workspace` / `env_detect` 为领域服务；`storage` / `audit` 为持久化。
+//! `agent` / `browser` / `browser_lock` / `jobs` / `tasks` / `zhipin` / `workspace` / `env_detect` 为领域服务；
+//! `storage` / `audit` 为持久化。
 
 pub mod agent;
 pub mod api;
 pub mod audit;
+pub mod browser;
+pub mod browser_lock;
 pub mod bus;
 pub mod config;
 pub mod env_detect;

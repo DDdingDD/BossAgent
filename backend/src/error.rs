@@ -225,6 +225,13 @@ impl AppError {
         Self::new(ErrorCode::TaskRunning, message).with_details(json!({ "current": current }))
     }
 
+    /// 409 `BROWSER_BUSY`：全局浏览器锁被占用（ARCH §8.3）；`details.holder` 为持有者（用途 / 任务 / 方向 / 租约）。
+    pub fn browser_busy(holder: crate::browser_lock::Owner) -> Self {
+        let task = holder.task_id.map(|id| format!("（任务 #{id}）")).unwrap_or_default();
+        let message = format!("浏览器正被「{}」{task}占用，请等待其结束后重试", holder.kind.label());
+        Self::new(ErrorCode::BrowserBusy, message).with_details(json!({ "holder": holder }))
+    }
+
     pub fn confirmation(code: ErrorCode, message: impl Into<String>) -> Self {
         debug_assert!(matches!(
             code,
@@ -326,5 +333,17 @@ mod tests {
         conn.execute_batch("CREATE TABLE t(x TEXT UNIQUE); INSERT INTO t VALUES('a');").unwrap();
         let err: AppError = conn.execute("INSERT INTO t VALUES('a')", []).unwrap_err().into();
         assert_eq!(err.code, ErrorCode::RevConflict);
+    }
+
+    #[test]
+    fn browser_busy_renders_409_with_holder() {
+        let holder = crate::browser_lock::Owner::new(crate::browser_lock::LockKind::Collection, 3, Some(41), None);
+        let err = AppError::browser_busy(holder);
+        assert_eq!(err.code, ErrorCode::BrowserBusy);
+        assert_eq!(err.code.http_status(), StatusCode::CONFLICT);
+        let body = err.body();
+        assert_eq!(body["code"], "BROWSER_BUSY");
+        assert_eq!(body["details"]["holder"], json!({ "kind": "collection", "task_id": 41, "project_id": 3, "acquired_at": body["details"]["holder"]["acquired_at"], "lease_expires_at": null }));
+        assert_eq!(err.message, "浏览器正被「采集岗位」（任务 #41）占用，请等待其结束后重试");
     }
 }
