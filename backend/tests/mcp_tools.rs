@@ -1,107 +1,17 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 3（读 / 写注解、`confirmation_id` 可选）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 4（读 / 写注解、`confirmation_id` 可选）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
+//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` 的闭环见 `mcp_collection.rs`。
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::time::Duration;
+mod common;
 
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use bossagent_backend::mcp::{McpScope, ScopeKind};
-use bossagent_backend::state::AppState;
 use bossagent_backend::test_support::*;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::{service::RunningService, RoleClient, ServiceExt};
+use common::mcp::{call, connect, create_project_via_rest, next_event, pi_token, rest, spawn_server, TOKEN};
 use serde_json::{json, Value};
-
-const TOKEN: &str = "t0k";
-
-/// `().serve(transport)` 的结果：请求方法经 `Deref<Target = Peer<RoleClient>>` 提供。
-type Client = RunningService<RoleClient, ()>;
-
-struct Server {
-    dir: tempfile::TempDir,
-    state: AppState,
-    port: u16,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-
-/// 真实监听回环端口的服务（`StreamableHttpClientTransport` 需要真正的 HTTP 服务）。
-async fn spawn_server() -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let state = make_state(dir.path(), Some(TOKEN), Some(5173), port);
-    let app = app(state.clone());
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    Server { dir, state, port, handle }
-}
-
-/// 以 Bearer 令牌初始化一个 MCP 客户端；鉴权失败时初始化即返回错误。
-async fn connect(port: u16, bearer: &str) -> anyhow::Result<Client> {
-    let mut headers = HashMap::new();
-    headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
-    let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp")).custom_headers(headers),
-    );
-    let client = tokio::time::timeout(Duration::from_secs(10), ().serve(transport))
-        .await
-        .map_err(|_| anyhow::anyhow!("mcp initialize timed out"))?
-        .map_err(|e| anyhow::anyhow!("mcp initialize failed: {e:?}"))?;
-    Ok(client)
-}
-
-async fn rest(state: &AppState, method: Method, uri: &str, body: Option<&Value>) -> (StatusCode, Value) {
-    let host = format!("127.0.0.1:{}", state.actual_port);
-    let h = headers(Some(TOKEN), &host);
-    let req = match body {
-        Some(b) => json_request(method, uri, h, b),
-        None => request(method, uri, h),
-    };
-    let resp = oneshot(app(state.clone()), req).await;
-    let status = resp.status();
-    (status, body_json(resp).await)
-}
-
-async fn create_project_via_rest(state: &AppState, name: &str) -> Value {
-    let (status, body) = rest(state, Method::POST, "/api/projects", Some(&json!({ "name": name }))).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    body["data"].clone()
-}
-
-/// 解析工具结果：`(is_error, 信封 JSON, text 内容)`。
-fn unpack(result: &rmcp::model::CallToolResult) -> (Option<bool>, Value, Value) {
-    let envelope = result.structured_content.clone().expect("structuredContent");
-    let text = match &result.content[0] {
-        ContentBlock::Text(t) => serde_json::from_str::<Value>(&t.text).expect("content[0].text is JSON"),
-        other => panic!("unexpected content block {other:?}"),
-    };
-    (result.is_error, envelope, text)
-}
-
-async fn call(client: &Client, name: &str, args: Value) -> (Option<bool>, Value, Value) {
-    let result = client
-        .call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone()))
-        .await
-        .unwrap_or_else(|e| panic!("call {name}: {e}"));
-    unpack(&result)
-}
-
-fn pi_token(state: &AppState, project_id: i64) -> String {
-    state.agent_tokens.issue_pi(project_id)
-}
 
 #[tokio::test]
 async fn tools_catalogue_and_scope_rules() {
@@ -136,7 +46,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 3);
+    assert_eq!(listed.tools.len(), 4);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -149,6 +59,36 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!(required, &vec![json!("name")]);
     assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
     assert_eq!(schema["properties"]["name"]["type"], json!("string"));
+
+    // 写工具 `update_project_config`：全部字段可选（含 confirmation_id，留空即预览），只改传入的字段
+    let update = by_name("update_project_config");
+    let annotations = update.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(true)));
+    assert_eq!(annotations.title.as_deref(), Some("更新采集配置"));
+    assert!(update.description.as_deref().unwrap().contains("confirmation_id"));
+    let schema = &update.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    for key in ["keywords", "cities", "filters", "limits", "min_salary", "blacklist", "confirmation_id"] {
+        assert!(props.get(key).is_some_and(Value::is_object), "schema property {key}");
+    }
+    assert_eq!(props.len(), 7);
+    assert_eq!(schema["properties"]["keywords"]["type"], json!(["array", "null"]));
+    // 嵌套结构经 `$defs` 引用：筛选项键名与平台一致（`jobType`，别名不进 schema），城市接受名称数组或码表对象
+    let deref = |v: &Value| -> Value {
+        let name = v["$ref"].as_str().unwrap().trim_start_matches("#/$defs/").to_owned();
+        schema["$defs"][name.as_str()].clone()
+    };
+    assert_eq!(schema["properties"]["filters"]["anyOf"][1]["type"], json!("null"));
+    let filters = deref(&schema["properties"]["filters"]["anyOf"][0]);
+    assert!(filters["properties"]["jobType"].is_object(), "{filters}");
+    assert!(filters["properties"].get("job_type").is_none(), "{filters}");
+    assert_eq!(filters["properties"]["salary"]["type"], json!(["string", "null"]));
+    let limits = deref(&schema["properties"]["limits"]["anyOf"][0]);
+    assert!(limits["properties"]["max_jobs"].is_object(), "{limits}");
+    let cities = deref(&schema["properties"]["cities"]["anyOf"][0]);
+    assert_eq!(cities["anyOf"][0]["type"], json!("array"), "{cities}");
+    assert_eq!(cities["anyOf"][1]["type"], json!("object"), "{cities}");
 
     // 成功信封：structuredContent 与 content[0].text 相同
     let (is_error, env, text) = call(&client, "list_projects", json!({})).await;
@@ -180,6 +120,8 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
     let (is_error, env, _) = call(&ext, "create_project", json!({ "name": "x" })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")));
+    let (is_error, env, _) = call(&ext, "update_project_config", json!({ "keywords": ["Rust"] })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")));
     let (is_error, env, _) = call(&ext, "list_projects", json!({})).await;
     assert_eq!((is_error, env["ok"].clone()), (Some(false), json!(true)));
 
@@ -187,16 +129,6 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!(st.agent_tokens.revoke_project(1), 1);
     assert!(connect(server.port, &pi).await.is_err());
     connect(server.port, "ext-secret").await.expect("external token survives");
-}
-
-/// 取下一条指定 kind 的总线事件（跳过后台 Pi 启动产生的 `pi.state`）。
-fn next_event(rx: &mut tokio::sync::broadcast::Receiver<bossagent_backend::bus::Envelope>, kind: &str) -> bossagent_backend::bus::Envelope {
-    loop {
-        let env = rx.try_recv().unwrap_or_else(|_| panic!("bus event {kind}"));
-        if env.kind == kind {
-            return env;
-        }
-    }
 }
 
 #[tokio::test]

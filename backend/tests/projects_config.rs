@@ -23,12 +23,6 @@ fn h(st: &AppState) -> axum::http::HeaderMap {
     headers(st.cfg.runtime_token.as_deref(), &format!("127.0.0.1:{}", st.actual_port))
 }
 
-/// 首个方向经 REST 创建后会后台拉起 Pi；测试用假包必然启动失败 → 等到 `Crashed` 再操作工作区文件，
-/// 否则 `Spawning` 期间的配置写入会被推迟（§6.4）。
-async fn wait_pi_crashed(st: &AppState) {
-    wait_status_for(st, PiStatus::Crashed, std::time::Duration::from_secs(10)).await;
-}
-
 async fn put_config(st: &AppState, id: i64, patch: &Value) -> (StatusCode, Value) {
     let resp = oneshot(app(st.clone()), json_request(Method::PUT, &format!("/api/projects/{id}/config"), h(st), patch)).await;
     let status = resp.status();

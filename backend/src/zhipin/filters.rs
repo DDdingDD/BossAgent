@@ -139,6 +139,30 @@ pub fn builtin_option_label(field: &str, value: &str) -> Option<&'static str> {
     field.options.iter().find(|o| o.value == value).map(|o| o.label)
 }
 
+/// 字段全部内置选项的标签（供「可用选项」提示）；未知字段 → `None`。
+pub fn builtin_option_labels(field: &str) -> Option<Vec<&'static str>> {
+    BUILTIN_FIELDS.iter().find(|f| f.key == field).map(|f| f.options.iter().map(|o| o.label).collect())
+}
+
+/// 反查选项代码：空串 → `""`（不限）；纯数字串视为代码原样返回（在线接口的值不限于内置表）；
+/// 否则按内置标签找代码；找不到 → `None`。
+pub fn builtin_option_value(field: &str, label_or_code: &str) -> Option<String> {
+    let s = label_or_code.trim();
+    if s.is_empty() {
+        return Some(String::new());
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        return Some(s.to_owned());
+    }
+    BUILTIN_FIELDS
+        .iter()
+        .find(|f| f.key == field)?
+        .options
+        .iter()
+        .find(|o| o.label == s)
+        .map(|o| o.value.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +186,18 @@ mod tests {
         assert_eq!(builtin_option_label("degree", ""), Some("不限"));
         assert_eq!(builtin_option_label("salary", "999"), None);
         assert_eq!(builtin_option_label("nope", "405"), None);
+    }
+
+    #[test]
+    fn values_resolve_from_codes_labels_or_empty() {
+        assert_eq!(builtin_option_value("salary", "20-50K").as_deref(), Some("406"));
+        assert_eq!(builtin_option_value("degree", " 本科 ").as_deref(), Some("203"));
+        assert_eq!(builtin_option_value("salary", "406").as_deref(), Some("406"));
+        assert_eq!(builtin_option_value("salary", "").as_deref(), Some(""));
+        assert_eq!(builtin_option_value("salary", "999").as_deref(), Some("999"));
+        assert_eq!(builtin_option_value("salary", "天文数字"), None);
+        assert_eq!(builtin_option_value("position", "后端"), None);
+        assert_eq!(builtin_option_labels("jobType"), Some(vec!["不限", "全职", "兼职"]));
+        assert_eq!(builtin_option_labels("nope"), None);
     }
 }

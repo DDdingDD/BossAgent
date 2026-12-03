@@ -1,5 +1,7 @@
-//! Pi 进程相关集成测试的共用装配：mock Pi 包、剧本、状态等待。
+//! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、状态等待）；MCP 相关见 [`mcp`]。
 #![allow(dead_code)]
+
+pub mod mcp;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -107,6 +109,12 @@ pub async fn wait_status_for(state: &AppState, want: PiStatus, timeout: Duration
         assert!(Instant::now() < deadline, "等待 {want:?} 超时，当前 {:?}，error={:?}", snap.status, snap.error);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// 首个方向经 REST 创建后会后台拉起 Pi（§7.3）；没有 mock 包时必然启动失败 → 等到 `Crashed` 再操作工作区文件，
+/// 否则 `Spawning` 期间的配置写入会被推迟（§6.4「Pi 运行中不改」）。
+pub async fn wait_pi_crashed(state: &AppState) {
+    wait_status_for(state, PiStatus::Crashed, Duration::from_secs(10)).await;
 }
 
 /// 等待总线出现指定 kind 的事件并返回其载荷。

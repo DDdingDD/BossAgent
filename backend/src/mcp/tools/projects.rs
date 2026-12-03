@@ -3,6 +3,7 @@
 //! 方向永远来自 `/mcp` 中间件注入的 `McpScope`：Pi token 不接受 `project_id` 参数，外部只读 token
 //! 必须显式给出且不可调用写工具。`create_project` 首次调用只签发 `pending` 票据并返回预览契约，
 //! 重放时 `consume` 已批准票据后才真正创建（复用 REST 的领域函数）。
+//! `ServerHandler` 实现留在本文件（`tool_router = self.tool_router`），其他工具组的路由在 `new()` 里合并。
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -13,12 +14,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::scope_of;
+use super::{preview_action, scope_of};
 use crate::api::rest::projects::{self as rest, ProjectView};
 use crate::error::{AppError, ErrorCode};
 use crate::mcp::context::McpScope;
 use crate::mcp::envelope;
-use crate::mcp::{announce_created, announce_resolved, AUDIT_CONSUME};
+use crate::mcp::{announce_resolved, AUDIT_CONSUME};
 use crate::state::AppState;
 
 pub const ACTION_CREATE_PROJECT: &str = "create_project";
@@ -26,7 +27,7 @@ pub const ACTION_CREATE_PROJECT: &str = "create_project";
 /// MCP 服务端实例：每个会话由工厂新建，共享 `AppState`。
 #[derive(Clone)]
 pub struct BossAgentMcp {
-    state: AppState,
+    pub(super) state: AppState,
     tool_router: ToolRouter<Self>,
 }
 
@@ -34,11 +35,12 @@ impl BossAgentMcp {
     pub fn new(state: AppState) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router(),
+            tool_router: Self::projects_router() + Self::collection_router(),
         }
     }
 
-    fn scope(&self, ctx: &RequestContext<RoleServer>) -> Result<McpScope, CallToolResult> {
+    /// 请求的作用域；未经 `mcp_auth` 的请求直接拒绝。
+    pub(super) fn scope(&self, ctx: &RequestContext<RoleServer>) -> Result<McpScope, CallToolResult> {
         scope_of(ctx).ok_or_else(|| envelope::err(&AppError::unauthorized("缺少方向令牌作用域")))
     }
 }
@@ -62,7 +64,7 @@ pub struct CreateProjectParams {
     pub confirmation_id: String,
 }
 
-#[tool_router]
+#[tool_router(router = projects_router, vis = "pub")]
 impl BossAgentMcp {
     #[tool(
         name = "list_projects",
@@ -166,9 +168,7 @@ impl BossAgentMcp {
             ),
             "warnings": warnings,
         });
-        let issued = self.state.confirm.issue(ACTION_CREATE_PROJECT, project_id, None, params, preview, None);
-        announce_created(&self.state, &issued).await;
-        envelope::confirmation_required(&issued.ticket, time::OffsetDateTime::now_utc())
+        preview_action(&self.state, ACTION_CREATE_PROJECT, project_id, None, params, preview).await
     }
 }
 

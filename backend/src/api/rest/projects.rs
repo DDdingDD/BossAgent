@@ -22,7 +22,7 @@ use crate::workspace::{self, AgentsMdOutcome};
 pub const NAME_MAX_CHARS: usize = 60;
 
 /// 方向的 `config_json` 解析为 JSON；不是对象（历史数据 / 手工改库）视为空配置。
-fn config_of(p: &Project) -> Value {
+pub fn config_of(p: &Project) -> Value {
     serde_json::from_str(&p.config_json).unwrap_or_else(|_| Value::Object(Default::default()))
 }
 
