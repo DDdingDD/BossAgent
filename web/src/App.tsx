@@ -1,0 +1,124 @@
+// 应用外壳：侧栏（品牌 / 导航 / 方向切换 / 会话列表 / 日志入口）+ 页面区域 + 全局提示。
+// 数据钩子在此提升：方向决定 WS 绑定（?project_id=），设置决定主题与语言。
+
+import { useCallback, useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Briefcase, CalendarDays, FileText, FolderOpen, MessageSquare, Settings as SettingsIcon, X } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import { ProjectSwitcher } from './components/ProjectSwitcher';
+import { SessionList } from './components/SessionList';
+import { useAgentStream } from './hooks/useAgentStream';
+import { useProjects } from './hooks/useProjects';
+import { useSettings } from './hooks/useSettings';
+import { Chat } from './pages/Chat';
+import { Interviews } from './pages/Interviews';
+import { Jobs } from './pages/Jobs';
+import { Resume } from './pages/Resume';
+import { SettingsPage } from './pages/Settings';
+
+type Page = 'chat' | 'settings' | 'jobs' | 'resume' | 'interviews';
+
+const NAV: { key: Page; icon: LucideIcon }[] = [
+  { key: 'chat', icon: MessageSquare },
+  { key: 'settings', icon: SettingsIcon },
+  { key: 'jobs', icon: Briefcase },
+  { key: 'resume', icon: FileText },
+  { key: 'interviews', icon: CalendarDays },
+];
+
+interface Notice {
+  id: number;
+  text: string;
+}
+
+export function App() {
+  const { t } = useTranslation();
+  const [page, setPage] = useState<Page>('chat');
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const projects = useProjects();
+  const settings = useSettings();
+  const stream = useAgentStream(projects.projectId);
+
+  const onNotice = useCallback((text: string) => setNotice({ id: Date.now(), text }), []);
+
+  // 全局提示 4 秒后自动消失
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const openLogs = () => {
+    window.bossagentDesktop?.openPath('logs').catch((e) => setNotice({ id: Date.now(), text: String(e) }));
+  };
+
+  const status = stream.snapshot?.status ?? 'idle';
+  const sessionKey = stream.snapshot?.session?.id ?? null;
+
+  // 快照携带的 project_id 与本地方向不一致（别处创建 / 切换了方向）→ 重新拉取方向列表
+  const snapshotProjectId = stream.snapshot?.project_id ?? null;
+  useEffect(() => {
+    if (snapshotProjectId !== null && snapshotProjectId !== projects.projectId) void projects.reload();
+  }, [snapshotProjectId, projects.projectId, projects.reload]);
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink">
+      <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-panel">
+        <div className="app-drag flex h-10 shrink-0 items-center px-4">
+          <span className="text-sm font-semibold tracking-wide text-ink">{t('app.name')}</span>
+        </div>
+        <nav className="px-2 pb-1">
+          {NAV.map(({ key, icon: Icon }) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setPage(key)}
+              className={`mb-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm ${page === key ? 'bg-accent-soft text-accent' : 'text-ink-2 hover:bg-hover hover:text-ink'}`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              {t(`app.nav.${key}`)}
+            </button>
+          ))}
+        </nav>
+        <ProjectSwitcher projects={projects} />
+        <SessionList
+          projectId={projects.projectId}
+          sessionKey={sessionKey}
+          messageCount={stream.messages.length}
+          ready={status === 'ready'}
+          onError={onNotice}
+        />
+        <div className="border-t border-border p-2">
+          <button type="button" onClick={openLogs} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink-3 hover:bg-hover hover:text-ink">
+            <FolderOpen className="h-3.5 w-3.5" />
+            {t('app.openLogs')}
+          </button>
+        </div>
+      </aside>
+
+      <main className="flex min-w-0 flex-1 flex-col">
+        {projects.error ? (
+          <div className="mx-6 mt-3 flex items-start gap-2 rounded-lg border border-bad/40 bg-bad-soft px-4 py-2 text-sm text-bad">
+            <span className="flex-1 break-words">{projects.error}</span>
+            <button type="button" onClick={() => projects.setError(null)} className="p-0.5 hover:text-ink" title={t('common.close')}>
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        ) : null}
+        <div className="min-h-0 flex-1">
+          {page === 'chat' ? <Chat stream={stream} projects={projects} onOpenSettings={() => setPage('settings')} onNotice={onNotice} /> : null}
+          {page === 'settings' ? <SettingsPage stream={stream} settings={settings} onNotice={onNotice} /> : null}
+          {page === 'jobs' ? <Jobs /> : null}
+          {page === 'resume' ? <Resume /> : null}
+          {page === 'interviews' ? <Interviews /> : null}
+        </div>
+      </main>
+
+      {notice ? (
+        <div className="pointer-events-none absolute bottom-6 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-border bg-raised px-4 py-2 text-sm text-ink shadow-lg">
+          {notice.text}
+        </div>
+      ) : null}
+    </div>
+  );
+}

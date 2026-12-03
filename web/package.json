@@ -1,0 +1,31 @@
+{
+  "name": "bossagent-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "BossAgent 渲染进程（React 18 + Vite 6 + Tailwind 4）；打包版产物 web/dist 由 Rust 同源托管",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "i18next": "^23.16.8",
+    "lucide-react": "^1.86.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-i18next": "^15.7.4",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-react": "^4.7.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.3",
+    "vite": "^6.4.6"
+  }
+}

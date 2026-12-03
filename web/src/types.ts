@@ -1,0 +1,282 @@
+// 与 Rust 后端的 REST / WS 契约（ARCH §9.2、§9.3）及 Pi 1.6 事件形状对应的类型。
+// 字段以宽泛类型为主：后端新增字段不应导致渲染进程解析失败。
+
+export type ThemeMode = 'light' | 'dark' | 'system';
+export type Locale = 'zh-CN' | 'en';
+
+/* ---------- 通用 ---------- */
+
+export interface Envelope {
+  seq: number;
+  project_id?: number | null;
+  kind: 'agent.event' | 'pi.state' | 'confirmation.created' | 'confirmation.resolved' | 'task.event' | string;
+  ts: string;
+  payload: unknown;
+}
+
+/* ---------- Pi 快照（manager.rs PiSnapshot） ---------- */
+
+export type PiStatus = 'idle' | 'spawning' | 'ready' | 'no_model' | 'streaming' | 'switching' | 'crashed' | 'stopping';
+
+export interface PiModel {
+  provider: string;
+  id: string;
+  name: string;
+  api?: string;
+  reasoning?: boolean;
+  input?: string[];
+  cost?: Record<string, number>;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+export interface SessionInfo {
+  id?: string;
+  file?: string;
+  name?: string;
+}
+
+export interface PiSnapshot {
+  project_id?: number | null;
+  status: PiStatus;
+  model?: PiModel | null;
+  session?: SessionInfo | null;
+  is_streaming: boolean;
+  health_tools?: number;
+  error?: string | null;
+  stderr_tail?: string[];
+  /** 仅 `GET /api/agent/state` 的快照携带；WS 信封自带 seq。 */
+  last_seq?: number;
+  /** 服务端在订阅方落后时附加：`{lagged, hint: "resync"}`。 */
+  lagged?: number;
+  hint?: string;
+}
+
+export interface AgentStateResponse extends PiSnapshot {
+  since: number;
+  events: Envelope[];
+  events_complete: boolean;
+}
+
+/* ---------- Pi 消息与事件（docs/json.md） ---------- */
+
+export interface TextBlock {
+  type: 'text';
+  text: string;
+}
+
+export interface ThinkingBlock {
+  type: 'thinking';
+  thinking: string;
+}
+
+export interface ToolCallBlock {
+  type: 'toolCall';
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type ContentBlock = TextBlock | ThinkingBlock | ToolCallBlock | { type: string; [key: string]: unknown };
+
+export interface PiMessage {
+  role: 'user' | 'assistant' | 'toolResult' | 'bashExecution' | 'custom' | string;
+  content: string | ContentBlock[];
+  timestamp?: number;
+  stopReason?: string;
+  usage?: Record<string, unknown>;
+  errorMessage?: string;
+  /** toolResult 消息 */
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+}
+
+export interface AssistantMessageEvent {
+  type: string;
+  contentIndex?: number;
+  delta?: string;
+  content?: string;
+  id?: string;
+  toolName?: string;
+  toolCall?: ToolCallBlock;
+  reason?: string;
+  error?: string;
+}
+
+/** UI 关心的 Pi 事件（docs/json.md）。联合里不放 `{type: string}` 兜底项——否则按 type 收窄失效；
+ *  其余事件（turn_* / entry_* / …）运行时按 type 落到 switch default 分支忽略。 */
+export type PiAgentEvent =
+  | { type: 'agent_start' }
+  | { type: 'agent_settled'; aborted?: boolean }
+  | { type: 'message_start'; message: PiMessage }
+  | { type: 'message_update'; assistantMessageEvent: AssistantMessageEvent; usage?: Record<string, unknown> }
+  | { type: 'message_end'; message: PiMessage }
+  | { type: 'tool_execution_start'; toolCallId: string; toolName: string; args?: unknown }
+  | { type: 'tool_execution_update'; toolCallId: string; toolName: string; args?: unknown; partialResult?: unknown }
+  | { type: 'tool_execution_end'; toolCallId: string; toolName: string; result?: unknown; isError?: boolean; durationMs?: number };
+
+/* ---------- MCP 信封与确认票据 ---------- */
+
+export interface ToolEnvelope {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  details?: {
+    requiresConfirmation?: boolean;
+    confirmationId?: string;
+    preview?: ConfirmationPreview;
+    [key: string]: unknown;
+  };
+  data?: unknown;
+}
+
+export interface ConfirmationPreview {
+  action: string;
+  title: string;
+  target: unknown;
+  params: Record<string, unknown>;
+  impact: string;
+  warnings: string[];
+}
+
+export type TicketStatus = 'pending' | 'approved' | 'rejected' | 'consumed' | 'expired';
+
+export interface Ticket {
+  id: string;
+  action: string;
+  project_id: number;
+  job_id: number | null;
+  status: TicketStatus;
+  fingerprint: string;
+  reject_reason: string | null;
+  expires_at: string;
+  preview: ConfirmationPreview;
+}
+
+export interface ConfirmationResolved {
+  id: string;
+  action: string;
+  status: TicketStatus;
+  result: string;
+  reason: string | null;
+  detail?: Record<string, unknown>;
+}
+
+/* ---------- 方向 / 会话 / 设置 ---------- */
+
+export interface Project {
+  id: number;
+  name: string;
+  workspace_dir: string;
+  workspace_path: string;
+  config: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  is_current: boolean;
+  agents_md?: string;
+}
+
+export interface AgentSessionItem {
+  id: number;
+  project_id: number;
+  pi_session_id: string;
+  title: string | null;
+  created_at: string;
+  last_active_at: string;
+  is_current: boolean;
+}
+
+export interface AppSettings {
+  'ui.locale'?: Locale;
+  'ui.theme'?: ThemeMode;
+  'pi.package_dir'?: string;
+  [key: string]: unknown;
+}
+
+export interface AuditItem {
+  id: number;
+  ts: string;
+  project_id: number | null;
+  action: string;
+  target: string | null;
+  params_hash: string | null;
+  result: string;
+  detail: Record<string, unknown> | null;
+}
+
+/* ---------- 模型配置 ---------- */
+
+export interface ProviderModel {
+  id: string;
+  name?: string;
+}
+
+export interface ProviderView {
+  id: string;
+  name?: string;
+  base_url?: string;
+  api?: string;
+  builtin: boolean;
+  api_key_set: boolean;
+  api_key_masked?: string;
+  models: ProviderModel[];
+}
+
+export interface ProviderUpsertBody {
+  api_key?: string;
+  clear_api_key?: boolean;
+  base_url?: string;
+  api?: string;
+  models?: ProviderModel[];
+}
+
+export interface ModelsResponse {
+  current: string | null;
+  models: PiModel[];
+}
+
+/* ---------- 环境 / 健康 / 诊断 ---------- */
+
+export interface EnvToolReport {
+  found: boolean;
+  version?: string;
+  path?: string;
+  hint?: string;
+}
+
+export interface EnvReport {
+  checked_at: string;
+  node: EnvToolReport;
+  pi: EnvToolReport;
+  python: EnvToolReport;
+  all_ok: boolean;
+}
+
+export interface HealthResponse {
+  db: 'ok' | 'error';
+  pi: { status: PiStatus; model: string | null; pid: number | null; version: string | null; protocol_errors: number };
+  sidecar: { running: boolean; pid: number | null; started_at: string | null; exit: unknown; protocol_errors: number; stderr_tail: string[] };
+  chrome: null;
+  chromedriver: null;
+  breaker: null;
+  env: { node: string | null; pi: string | null; python: string | null };
+}
+
+export interface AgentDiagnostics {
+  pid: number | null;
+  version: string | null;
+  protocol_errors: number;
+  stderr_tail: string[];
+  status: PiStatus;
+  raw_state?: Record<string, unknown>;
+}
+
+/* ---------- 桌面桥接（preload.cjs） ---------- */
+
+export interface DesktopSettings {
+  supported: boolean;
+  openAtLogin: boolean;
+  startMinimized: boolean;
+  keepRunningInTray: boolean;
+}
