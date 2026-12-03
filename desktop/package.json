@@ -1,0 +1,71 @@
+{
+  "name": "bossagent-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "BossAgent Electron desktop shell",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "dev": "node ./scripts/run-desktop-dev.mjs",
+    "build:backend": "node ./scripts/build-backend.mjs",
+    "build:sidecar": "node ./scripts/build-sidecar.mjs",
+    "build:web": "npm --prefix ../web run build",
+    "dist:dir": "npm run build:web && npm run build:backend && electron-builder --win --dir",
+    "dist:win": "npm run build:web && npm run build:backend && electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "^37.10.3",
+    "electron-builder": "^26.18.0",
+    "vite": "^6.4.6"
+  },
+  "build": {
+    "appId": "com.bossagent.desktop",
+    "productName": "BossAgent",
+    "asar": true,
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web"
+      },
+      {
+        "from": "../backend/target/release/bossagent-backend.exe",
+        "to": "backend/bossagent-backend.exe"
+      },
+      {
+        "from": "../resources",
+        "to": "resources"
+      },
+      {
+        "from": "../crawler",
+        "to": "crawler",
+        "filter": [
+          "**",
+          "!__pycache__/**"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    }
+  }
+}
