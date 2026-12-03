@@ -23,6 +23,7 @@ use crate::agent::rpc_client::{PiRpcClient, RpcError, TIMEOUT_STARTUP};
 use crate::agent::session_store;
 use crate::bus;
 use crate::error::{AppError, ErrorCode};
+use crate::jobs::config;
 use crate::state::AppState;
 use crate::storage::repos::projects::Project;
 use crate::storage::repos::settings::{project_model_key, SettingsRepo, KEY_PI_PACKAGE_DIR};
@@ -171,6 +172,13 @@ impl PiManager {
 
     fn is_current(&self, generation: u64) -> bool {
         self.inner.generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// 该方向是否正被 Pi 运行（ARCH §6.4「Pi 运行中不改」）：工作区文件在此期间不得改写。
+    /// `Idle` / `Crashed` 时进程已不在（或即将被替换），视为未运行；`Stopping` 期间进程仍可能存活，视为运行中。
+    pub fn is_running_for(&self, project_id: i64) -> bool {
+        let snap = self.snapshot();
+        snap.project_id == Some(project_id) && !matches!(snap.status, PiStatus::Idle | PiStatus::Crashed)
     }
 
     /// 更新快照：先发布 `pi.state`（载荷不带 `last_seq`），再把带 seq 的快照写入 watch。
@@ -401,6 +409,18 @@ impl PiManager {
 
         // 3. 启动前重渲染 .pi/mcp.json（Pi 运行中绝不改写；§6.4）
         workspace::ensure_mcp_json(ws, state.actual_port)?;
+        // 同理补渲染 AGENTS.md「采集方向」段：配置在 Pi 运行期间被修改时 REST 只记 `deferred`，
+        // 这里补写让新进程读到最新配置；失败不阻断启动（Pi 不依赖该文件）
+        let cfg = config::parse_lenient_json(&project.config_json);
+        let (ws_render, name) = (ws.to_path_buf(), project.name.clone());
+        let rendered = tokio::task::spawn_blocking(move || {
+            workspace::render_agents_md(&ws_render, &name, Some(&config::agents_md_section(&cfg)))
+        })
+        .await
+        .unwrap_or_else(|e| Err(AppError::internal(format!("AGENTS.md 渲染任务失败：{e}"))));
+        if let Err(e) = rendered {
+            tracing::warn!(error = %e, "AGENTS.md re-render skipped");
+        }
 
         // 4. 方向默认模型（`--model provider/modelId`；§12.3）
         let model_key = project_model_key(project.id);

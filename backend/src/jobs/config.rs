@@ -220,6 +220,11 @@ pub fn parse_lenient(v: &Value) -> CollectionConfig {
     from_value(v).unwrap_or_default()
 }
 
+/// 同 [`parse_lenient`]，输入为 `projects.config_json` 原文；非法 JSON 视为空配置。
+pub fn parse_lenient_json(json: &str) -> CollectionConfig {
+    serde_json::from_str(json).map(|v| parse_lenient(&v)).unwrap_or_default()
+}
+
 /// PATCH 合并：默认值 ← 已保存配置 ← 请求体（对象按键递归合并，数组与标量整体替换），校验后返回。
 pub fn merge_patch(existing: &Value, patch: &Value) -> Result<Merged, Vec<FieldError>> {
     if !patch.is_object() {

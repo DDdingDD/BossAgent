@@ -190,6 +190,16 @@ impl AppError {
         Self::new(ErrorCode::Validation, message)
     }
 
+    /// 字段级校验失败（采集配置等结构化输入）：`details.errors = [{field,message}]`，消息串起前几条便于直接提示。
+    pub fn field_errors(errors: Vec<crate::jobs::config::FieldError>) -> Self {
+        let mut parts: Vec<String> = errors.iter().take(3).map(|e| format!("{} {}", e.field, e.message)).collect();
+        if errors.len() > 3 {
+            parts.push(format!("等 {} 处", errors.len()));
+        }
+        let detail = serde_json::to_value(&errors).unwrap_or_else(|_| json!([]));
+        Self::new(ErrorCode::Validation, format!("参数校验失败：{}", parts.join("；"))).with_details(json!({ "errors": detail }))
+    }
+
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Unauthorized, message)
     }

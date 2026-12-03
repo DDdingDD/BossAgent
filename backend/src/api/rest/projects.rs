@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::{ok, Id, JsonBody};
 use crate::agent::PiManager;
 use crate::error::AppError;
+use crate::jobs::config::{self, CollectionConfig};
 use crate::state::AppState;
 use crate::storage::repos::projects::{Project, ProjectRepo};
 use crate::storage::repos::settings::{SettingsRepo, KEY_CURRENT_PROJECT};
@@ -19,6 +20,11 @@ use crate::util::now_iso;
 use crate::workspace::{self, AgentsMdOutcome};
 
 pub const NAME_MAX_CHARS: usize = 60;
+
+/// 方向的 `config_json` 解析为 JSON；不是对象（历史数据 / 手工改库）视为空配置。
+fn config_of(p: &Project) -> Value {
+    serde_json::from_str(&p.config_json).unwrap_or_else(|_| Value::Object(Default::default()))
+}
 
 #[derive(Debug, Serialize)]
 pub struct ProjectView {
@@ -28,6 +34,7 @@ pub struct ProjectView {
     pub workspace_dir: String,
     /// 绝对路径，供界面"打开目录"。
     pub workspace_path: String,
+    /// 采集配置（规范化后的 6 个已知键 + 透传的未知键）。
     pub config: Value,
     pub created_at: String,
     pub updated_at: String,
@@ -41,7 +48,7 @@ impl ProjectView {
             name: p.name.clone(),
             workspace_dir: p.workspace_dir.clone(),
             workspace_path: home.join(&p.workspace_dir).display().to_string(),
-            config: serde_json::from_str(&p.config_json).unwrap_or_else(|_| Value::Object(Default::default())),
+            config: config_of(p),
             created_at: p.created_at.clone(),
             updated_at: p.updated_at.clone(),
             is_current: current == Some(p.id),
@@ -53,7 +60,7 @@ impl ProjectView {
     }
 }
 
-/// 视图附加 `AGENTS.md` 渲染结果（`written / unchanged / preserved`）。
+/// 视图附加 `AGENTS.md` 渲染结果（`written / unchanged / preserved / deferred`）。
 pub fn view_with_agents_md(view: ProjectView, agents_md: AgentsMdOutcome) -> Value {
     let mut data = view.into_value();
     data["agents_md"] = json!(agents_md);
@@ -96,6 +103,7 @@ pub async fn ensure_name_available(state: &AppState, name: &str, except_id: Opti
 }
 
 /// 创建方向：校验 → 入库（`projects/p_<id>`）→ 建目录 → `.pi/mcp.json` → `AGENTS.md`；首个方向自动成为当前方向。
+/// `config` 可为空 / `null` / 部分采集配置，与 `PUT /config` 同一套校验与规范化。
 pub async fn create_project(
     state: &AppState,
     raw_name: &str,
@@ -104,14 +112,12 @@ pub async fn create_project(
     let name = validate_name(raw_name)?;
     // 未提供 config（null）视为空对象
     let config = if config.is_null() { empty_object() } else { config };
-    if !config.is_object() {
-        return Err(AppError::validation("config 必须是对象"));
-    }
+    let merged = config::merge_patch(&Value::Null, &config).map_err(AppError::field_errors)?;
     workspace::ensure_no_agents_md_in_ancestors(&state.paths.home)?;
     ensure_name_available(state, &name, None).await?;
 
     let ts = now_iso();
-    let config_json = config.to_string();
+    let config_json = merged.json.to_string();
     let id = {
         let (name, config_json, ts) = (name.clone(), config_json.clone(), ts.clone());
         state
@@ -126,7 +132,7 @@ pub async fn create_project(
         .ok_or_else(|| AppError::internal("方向创建后未能读回"))?;
 
     let ws = state.workspace_for(&project);
-    let outcome = match create_workspace_files(state, &project, &ws) {
+    let outcome = match create_workspace_files(state, &project, &ws, &merged.config) {
         Ok(o) => o,
         Err(e) => {
             // 目录创建失败 → 回滚入库记录，避免出现"有记录无目录"的方向
@@ -154,10 +160,20 @@ pub async fn create_project(
 }
 
 /// 建目录并渲染工作区文件；目录本身由 [`workspace::create_project_dirs`] 创建。
-fn create_workspace_files(state: &AppState, project: &Project, ws: &Path) -> Result<AgentsMdOutcome, AppError> {
+fn create_workspace_files(state: &AppState, project: &Project, ws: &Path, cfg: &CollectionConfig) -> Result<AgentsMdOutcome, AppError> {
     workspace::create_project_dirs(ws)?;
     workspace::ensure_mcp_json(ws, state.actual_port)?;
-    workspace::render_agents_md(ws, &project.name)
+    workspace::render_agents_md(ws, &project.name, Some(&config::agents_md_section(cfg)))
+}
+
+/// 渲染该方向的 `AGENTS.md`（含「采集方向」段）。Pi 正在该方向运行时不改文件，
+/// 下次启动 Pi 前由 `PiManager` 重渲染（ARCH §6.4「Pi 运行中不改」）。
+pub fn agents_md_for(state: &AppState, project: &Project, cfg: &CollectionConfig) -> Result<AgentsMdOutcome, AppError> {
+    if state.pi.is_running_for(project.id) {
+        return Ok(AgentsMdOutcome::Deferred);
+    }
+    let ws = state.workspace_for(project);
+    workspace::render_agents_md(&ws, &project.name, Some(&config::agents_md_section(cfg)))
 }
 
 pub async fn load_views(state: &AppState) -> Result<Vec<ProjectView>, AppError> {
@@ -277,8 +293,8 @@ async fn rename(
         .db
         .with_conn(move |c| ProjectRepo::rename(c, id, &name_for_db, &ts_for_db))
         .await?;
-    let ws = state.workspace_for(&project);
-    let agents_md = workspace::render_agents_md(&ws, &name)?;
+    let updated = state.require_project(id).await?;
+    let agents_md = agents_md_for(&state, &updated, &config::parse_lenient(&config_of(&updated)))?;
     state
         .audit
         .record(
@@ -290,35 +306,46 @@ async fn rename(
             json!({ "from": project.name, "to": name, "agents_md": agents_md }),
         )
         .await?;
-    let updated = state.require_project(id).await?;
     let current = state.current_project_id().await?;
     Ok(ok(view_with_agents_md(ProjectView::new(&updated, &state.paths.home, current), agents_md)))
 }
 
-/// `PUT /api/projects/:id/config`：请求体即采集配置对象（F-02-02），字段级校验在 M1 加入。
-async fn update_config(
-    State(state): State<AppState>,
-    Id(id): Id,
-    JsonBody(config): JsonBody,
-) -> Result<Json<Value>, AppError> {
-    if !config.is_object() {
-        return Err(AppError::validation("采集配置必须是 JSON 对象"));
-    }
-    state.require_project(id).await?;
+/// 更新采集配置（F-02-02）：PATCH 语义（未出现的键沿用已保存值），逐字段校验 → 400 `VALIDATION{errors[]}`；
+/// 规范化后写回，并重渲染 `AGENTS.md`（Pi 运行中则推迟到下次启动）。REST 与 MCP `update_project_config` 共用。
+pub async fn update_project_config(state: &AppState, id: i64, patch: &Value) -> Result<(Project, AgentsMdOutcome), AppError> {
+    let project = state.require_project(id).await?;
+    let merged = config::merge_patch(&config_of(&project), patch).map_err(AppError::field_errors)?;
     let ts = now_iso();
-    let config_json = config.to_string();
+    let config_json = merged.json.to_string();
     state
         .db
         .with_conn(move |c| ProjectRepo::set_config(c, id, &config_json, &ts))
         .await?;
-    let keys: Vec<String> = config.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let updated = state.require_project(id).await?;
+    let agents_md = agents_md_for(state, &updated, &merged.config)?;
+    let keys: Vec<String> = patch.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     state
         .audit
-        .record("project.config.update", Some(&id.to_string()), Some(id), None, "ok", json!({ "keys": keys }))
+        .record(
+            "project.config.update",
+            Some(&id.to_string()),
+            Some(id),
+            None,
+            "ok",
+            json!({ "keys": keys, "agents_md": agents_md }),
+        )
         .await?;
-    let updated = state.require_project(id).await?;
+    Ok((updated, agents_md))
+}
+
+async fn update_config(
+    State(state): State<AppState>,
+    Id(id): Id,
+    JsonBody(patch): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    let (updated, agents_md) = update_project_config(&state, id, &patch).await?;
     let current = state.current_project_id().await?;
-    Ok(ok(ProjectView::new(&updated, &state.paths.home, current)))
+    Ok(ok(view_with_agents_md(ProjectView::new(&updated, &state.paths.home, current), agents_md)))
 }
 
 async fn delete_project(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {
