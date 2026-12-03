@@ -16,6 +16,9 @@ use crate::mcp::TokenRegistry;
 use crate::storage::repos::projects::{Project, ProjectRepo};
 use crate::storage::repos::settings::{SettingsRepo, KEY_CURRENT_PROJECT};
 use crate::storage::Db;
+use crate::tasks::events::TaskEventBus;
+use crate::tasks::logs::TaskLogs;
+use crate::tasks::queue::TaskQueue;
 use crate::tasks::sidecar::SidecarClient;
 
 #[derive(Clone)]
@@ -37,6 +40,12 @@ pub struct AppState {
     pub pi: PiManager,
     /// Python sidecar 句柄（常驻；未拉起时所有命令返回 `SIDECAR_UNAVAILABLE`）。
     pub sidecar: SidecarClient,
+    /// 串行任务队列：同一时刻最多一个登录 / 采集任务（ARCH §8.2）。
+    pub tasks: Arc<TaskQueue>,
+    /// 全局任务事件总线（`/ws/tasks`、`GET /api/tasks/events`，ARCH §8.1）。
+    pub task_events: Arc<TaskEventBus>,
+    /// 任务日志环形缓冲 + 文件（ARCH §8.2）。
+    pub task_logs: Arc<TaskLogs>,
 }
 
 impl AppState {
@@ -64,6 +73,9 @@ impl AppState {
             agent_tokens: Arc::new(TokenRegistry::new()),
             pi: PiManager::new(),
             sidecar,
+            tasks: Arc::new(TaskQueue::new()),
+            task_events: Arc::new(TaskEventBus::new()),
+            task_logs: Arc::new(TaskLogs::new()),
         }
     }
 

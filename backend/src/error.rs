@@ -216,6 +216,15 @@ impl AppError {
         Self::new(ErrorCode::RevConflict, message)
     }
 
+    /// 409 `TASK_RUNNING`：串行队列已被占用；`details.current` 为占用中的任务（占位但尚未 launch 时为 `null`）。
+    pub fn task_running(current: Option<crate::tasks::queue::TaskInfo>) -> Self {
+        let message = match &current {
+            Some(info) => format!("任务 #{}（{}）正在运行，请等待完成或先停止", info.id, info.kind.label()),
+            None => "已有任务正在启动，请稍后再试".to_owned(),
+        };
+        Self::new(ErrorCode::TaskRunning, message).with_details(json!({ "current": current }))
+    }
+
     pub fn confirmation(code: ErrorCode, message: impl Into<String>) -> Self {
         debug_assert!(matches!(
             code,
