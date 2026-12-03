@@ -198,6 +198,17 @@ pub enum LiveStatus {
     Unknown,
 }
 
+impl LiveStatus {
+    /// `jobs.live_status` 列的取值（与 serde `snake_case` 一致）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// `error.code` 枚举（§9.6）；未知值不视为协议错误。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -304,14 +315,14 @@ pub struct JobItem {
     pub raw: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Brand {
     pub industry: String,
     pub scale: String,
     pub stage: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Hr {
     pub name: String,
     pub title: String,

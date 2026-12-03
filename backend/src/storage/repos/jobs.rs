@@ -1,0 +1,401 @@
+//! `jobs` 表（ARCH §10.2、PRD F-02-06 / AC-02-6）：按 `(project_id, boss_job_id)` upsert——刷新可变字段，
+//! 保留 `first_seen_at` 与 `is_new`；描述 / 技能 / 福利取更长者；`unknown` 不覆盖已知的 `live_status`。
+//! 同公司 + 同标题 + 同城市的不同 `boss_job_id` 各占一行，`similarity_key` 只作分组提示。
+//! 评分列（`coarse_*` / `fit_level`）由粗评分步骤写入；`agent_assessment_json` 属于 M2+，这里从不触碰。
+
+use std::collections::HashSet;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::jobs::normalize::NewJob;
+
+/// 一行岗位（列表与详情共用）。可空文本列读出时已折成空串，JSON 列解析失败按空处理。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct JobRow {
+    pub id: i64,
+    pub project_id: i64,
+    pub boss_job_id: String,
+    /// V2 之前的旧行可能为空。
+    pub encrypt_job_id: Option<String>,
+    pub similarity_key: Option<String>,
+    pub title: String,
+    pub company: String,
+    pub city: String,
+    pub district: String,
+    pub salary_text: String,
+    pub salary_avg: Option<f64>,
+    pub salary_tier: Option<String>,
+    pub experience: String,
+    pub degree: String,
+    pub skills: Vec<String>,
+    pub welfare: Vec<String>,
+    pub brand: Value,
+    pub hr: Value,
+    pub description: String,
+    pub url: String,
+    pub security_id: String,
+    pub coarse_score: Option<f64>,
+    pub coarse_reasons: Value,
+    pub coarse_confidence: Option<String>,
+    pub fit_level: Option<String>,
+    pub agent_assessment: Option<Value>,
+    /// `open` / `closed` / `unknown`。
+    pub live_status: String,
+    pub is_new: bool,
+    pub first_seen_at: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub crawled_at: Option<String>,
+    pub raw_json: Value,
+}
+
+/// 一批 upsert 的计数；同批内重复的 `boss_job_id` 只取第一条，不计入任一数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpsertStats {
+    pub inserted: u32,
+    pub updated: u32,
+}
+
+/// `IN (…)` 列表的分块大小，远低于 SQLite 绑定参数上限。
+const IN_CHUNK: usize = 500;
+
+const COLS: &str = "id, project_id, boss_job_id, encrypt_job_id, similarity_key, COALESCE(title, ''), COALESCE(company, ''), \
+     COALESCE(city, ''), COALESCE(district, ''), COALESCE(salary_text, ''), salary_avg, salary_tier, \
+     COALESCE(experience, ''), COALESCE(degree, ''), skills_json, welfare_json, brand_json, hr_json, \
+     COALESCE(description, ''), COALESCE(url, ''), COALESCE(security_id, ''), coarse_score, coarse_reasons_json, \
+     coarse_confidence, fit_level, agent_assessment_json, live_status, is_new, first_seen_at, last_seen_at, crawled_at, raw_json";
+
+const UPSERT: &str = "INSERT INTO jobs (project_id, boss_job_id, encrypt_job_id, similarity_key, title, company, city, district, \
+     salary_text, salary_avg, salary_tier, experience, degree, skills_json, welfare_json, brand_json, hr_json, description, \
+     url, security_id, live_status, is_new, first_seen_at, last_seen_at, crawled_at, raw_json) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 1, ?22, ?22, ?22, ?23) \
+     ON CONFLICT(project_id, boss_job_id) DO UPDATE SET \
+     encrypt_job_id = excluded.encrypt_job_id, \
+     similarity_key = excluded.similarity_key, \
+     title = excluded.title, \
+     company = excluded.company, \
+     city = excluded.city, \
+     district = excluded.district, \
+     salary_text = excluded.salary_text, \
+     salary_avg = excluded.salary_avg, \
+     salary_tier = excluded.salary_tier, \
+     experience = excluded.experience, \
+     degree = excluded.degree, \
+     url = excluded.url, \
+     security_id = excluded.security_id, \
+     live_status = CASE WHEN excluded.live_status = 'unknown' THEN jobs.live_status ELSE excluded.live_status END, \
+     last_seen_at = excluded.last_seen_at, \
+     crawled_at = excluded.crawled_at, \
+     raw_json = excluded.raw_json, \
+     description = CASE WHEN length(excluded.description) > length(jobs.description) THEN excluded.description ELSE jobs.description END, \
+     skills_json = CASE WHEN length(excluded.skills_json) > length(jobs.skills_json) THEN excluded.skills_json ELSE jobs.skills_json END, \
+     welfare_json = CASE WHEN length(excluded.welfare_json) > length(jobs.welfare_json) THEN excluded.welfare_json ELSE jobs.welfare_json END";
+
+pub struct JobRepo;
+
+impl JobRepo {
+    /// 批量 upsert（单事务）：新行 `is_new = 1`、`first_seen_at = last_seen_at = crawled_at = now`；已有行刷新可变字段与
+    /// `last_seen_at` / `crawled_at`，不动 `first_seen_at` / `is_new`（已读过的岗位不会重新标新）。
+    pub fn upsert_batch(conn: &Connection, project_id: i64, jobs: &[NewJob], now: &str) -> rusqlite::Result<UpsertStats> {
+        let tx = conn.unchecked_transaction()?;
+        let mut seen = HashSet::new();
+        let unique: Vec<&NewJob> = jobs.iter().filter(|j| seen.insert(j.boss_job_id.as_str())).collect();
+        let ids: Vec<&str> = unique.iter().map(|j| j.boss_job_id.as_str()).collect();
+        let existing = Self::existing_boss_ids(&tx, project_id, &ids)?;
+        let mut stats = UpsertStats::default();
+        {
+            let mut stmt = tx.prepare(UPSERT)?;
+            for job in &unique {
+                let (skills, welfare, brand, hr, raw) = (json_text(&job.skills), json_text(&job.welfare), json_text(&job.brand), json_text(&job.hr), json_text(&job.raw_json));
+                stmt.execute(params![
+                    project_id,
+                    job.boss_job_id,
+                    job.encrypt_job_id,
+                    job.similarity_key,
+                    job.title,
+                    job.company,
+                    job.city,
+                    job.district,
+                    job.salary_text,
+                    job.salary_avg,
+                    job.salary_tier,
+                    job.experience,
+                    job.degree,
+                    skills,
+                    welfare,
+                    brand,
+                    hr,
+                    job.description,
+                    job.url,
+                    job.security_id,
+                    job.live_status.as_str(),
+                    now,
+                    raw,
+                ])?;
+                if existing.contains(job.boss_job_id.as_str()) {
+                    stats.updated += 1;
+                } else {
+                    stats.inserted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// 给定 `boss_job_id` 中已在该方向入库的那些（分块 `IN` 查询）。
+    pub fn existing_boss_ids(conn: &Connection, project_id: i64, ids: &[&str]) -> rusqlite::Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        for chunk in ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT boss_job_id FROM jobs WHERE project_id = ? AND boss_job_id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<&dyn rusqlite::ToSql> = vec![&project_id];
+            values.extend(chunk.iter().map(|s| s as &dyn rusqlite::ToSql));
+            let rows = stmt.query_map(values.as_slice(), |r| r.get::<_, String>(0))?;
+            for id in rows {
+                out.insert(id?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<JobRow>> {
+        conn.query_row(&format!("SELECT {COLS} FROM jobs WHERE id = ?1"), params![id], row_to_job)
+            .optional()
+    }
+
+    pub fn get_by_boss_id(conn: &Connection, project_id: i64, boss_job_id: &str) -> rusqlite::Result<Option<JobRow>> {
+        conn.query_row(
+            &format!("SELECT {COLS} FROM jobs WHERE project_id = ?1 AND boss_job_id = ?2"),
+            params![project_id, boss_job_id],
+            row_to_job,
+        )
+        .optional()
+    }
+
+    pub fn count(conn: &Connection, project_id: i64) -> rusqlite::Result<i64> {
+        conn.query_row("SELECT COUNT(*) FROM jobs WHERE project_id = ?1", params![project_id], |r| r.get(0))
+    }
+
+    /// 清掉「新岗位」标记（查看详情后，PRD F-02-06）；返回影响行数。
+    pub fn clear_is_new(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
+        conn.execute("UPDATE jobs SET is_new = 0 WHERE id = ?1 AND is_new = 1", params![id])
+    }
+}
+
+fn json_text(v: &impl Serialize) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".to_owned())
+}
+
+fn parse_json<T: DeserializeOwned>(text: &Option<String>, default: T) -> T {
+    text.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(default)
+}
+
+fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    let skills_json: Option<String> = r.get(14)?;
+    let welfare_json: Option<String> = r.get(15)?;
+    let brand_json: Option<String> = r.get(16)?;
+    let hr_json: Option<String> = r.get(17)?;
+    let coarse_reasons_json: Option<String> = r.get(22)?;
+    let agent_assessment_json: Option<String> = r.get(25)?;
+    let agent_assessment: Option<Value> = agent_assessment_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+    let raw_json: Option<String> = r.get(31)?;
+    Ok(JobRow {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        boss_job_id: r.get(2)?,
+        encrypt_job_id: r.get(3)?,
+        similarity_key: r.get(4)?,
+        title: r.get(5)?,
+        company: r.get(6)?,
+        city: r.get(7)?,
+        district: r.get(8)?,
+        salary_text: r.get(9)?,
+        salary_avg: r.get(10)?,
+        salary_tier: r.get(11)?,
+        experience: r.get(12)?,
+        degree: r.get(13)?,
+        // JSON 列只由本进程写入；解析失败按空处理而不是让整行读取失败
+        skills: parse_json(&skills_json, Vec::new()),
+        welfare: parse_json(&welfare_json, Vec::new()),
+        brand: parse_json(&brand_json, Value::Null),
+        hr: parse_json(&hr_json, Value::Null),
+        description: r.get(18)?,
+        url: r.get(19)?,
+        security_id: r.get(20)?,
+        coarse_score: r.get(21)?,
+        coarse_reasons: parse_json(&coarse_reasons_json, Value::Null),
+        coarse_confidence: r.get(23)?,
+        fit_level: r.get(24)?,
+        agent_assessment,
+        live_status: r.get(26)?,
+        is_new: r.get::<_, i64>(27)? != 0,
+        first_seen_at: r.get(28)?,
+        last_seen_at: r.get(29)?,
+        crawled_at: r.get(30)?,
+        raw_json: parse_json(&raw_json, Value::Null),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::config::CollectionConfig;
+    use crate::jobs::normalize::normalize;
+    use crate::storage::Db;
+    use crate::storage::repos::projects::ProjectRepo;
+    use crate::tasks::sidecar::{Brand, Hr, JobItem, LiveStatus};
+    use serde_json::json;
+
+    /// `jobs.project_id` 有外键：先建两个方向。
+    fn seed_projects(c: &Connection) -> rusqlite::Result<()> {
+        ProjectRepo::insert(c, "后端", "projects/p_1", "{}", "2026-01-01T00:00:00Z")?;
+        ProjectRepo::insert(c, "前端", "projects/p_2", "{}", "2026-01-01T00:00:00Z")?;
+        Ok(())
+    }
+
+    /// 一条合法的 `JobItem`（`desc` 恰好 `desc_len` 个字），经 [`normalize`] 得到 [`NewJob`]。
+    fn new_job(id: &str, title: &str, company: &str, desc_len: usize) -> NewJob {
+        let item = JobItem {
+            boss_job_id: id.into(),
+            encrypt_job_id: format!("e-{id}"),
+            title: title.into(),
+            company: company.into(),
+            city: "上海".into(),
+            district: "浦东新区".into(),
+            salary: "15-25K·14薪".into(),
+            exp: "3-5年".into(),
+            edu: "本科".into(),
+            desc: "岗".repeat(desc_len),
+            url: format!("https://www.zhipin.com/job_detail/e-{id}.html"),
+            security_id: format!("s-{id}"),
+            skills: vec!["Rust".into(), "Tokio".into()],
+            welfare: vec!["五险一金".into()],
+            brand: Brand { industry: "互联网".into(), scale: "100-499人".into(), stage: "不需要融资".into() },
+            hr: Hr { name: "王女士".into(), title: "HR".into() },
+            live_status: LiveStatus::Open,
+            raw: json!({ "id": id }),
+        };
+        normalize(&item, &CollectionConfig::default()).unwrap()
+    }
+
+    const T1: &str = "2026-01-01T00:00:00Z";
+    const T2: &str = "2026-01-02T00:00:00Z";
+
+    #[test]
+    fn upsert_inserts_then_updates_keeping_first_seen_and_is_new() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            seed_projects(c)?;
+            let first = JobRepo::upsert_batch(c, 1, &[new_job("a", "Rust 开发", "某公司", 120), new_job("b", "Go 开发", "某公司", 120)], T1)?;
+            assert_eq!(first, UpsertStats { inserted: 2, updated: 0 });
+
+            let a = JobRepo::get_by_boss_id(c, 1, "a")?.unwrap();
+            assert_eq!(JobRepo::get(c, a.id)?.unwrap(), a);
+            assert_eq!((a.project_id, a.boss_job_id.as_str(), a.encrypt_job_id.as_deref()), (1, "a", Some("e-a")));
+            assert_eq!((a.title.as_str(), a.company.as_str(), a.city.as_str()), ("Rust 开发", "某公司", "上海"));
+            assert_eq!((a.salary_text.as_str(), a.salary_avg, a.salary_tier.as_deref()), ("15-25K·14薪", Some(23.3), Some("15-30K")));
+            assert_eq!((a.skills.clone(), a.welfare.clone()), (vec!["Rust".to_owned(), "Tokio".to_owned()], vec!["五险一金".to_owned()]));
+            assert_eq!(a.brand, json!({ "industry": "互联网", "scale": "100-499人", "stage": "不需要融资" }));
+            assert_eq!(a.hr, json!({ "name": "王女士", "title": "HR" }));
+            assert_eq!(a.raw_json, json!({ "id": "a" }));
+            assert_eq!((a.live_status.as_str(), a.is_new), ("open", true));
+            assert_eq!((a.first_seen_at.as_deref(), a.last_seen_at.as_deref(), a.crawled_at.as_deref()), (Some(T1), Some(T1), Some(T1)));
+            assert_eq!((a.coarse_score, a.coarse_reasons, a.fit_level.clone()), (None, Value::Null, None));
+            assert_eq!(JobRepo::count(c, 1)?, 2);
+
+            // 查看详情清零新标记；幂等
+            assert_eq!(JobRepo::clear_is_new(c, a.id)?, 1);
+            assert_eq!(JobRepo::clear_is_new(c, a.id)?, 0);
+
+            // 第二次采集：a 涨薪 + 标题变化 + JD 更长 + live_status 未知；b 的 JD 更短 + 已下线
+            let mut a2 = new_job("a", "资深 Rust 开发", "某公司", 150);
+            a2.salary_text = "30-40K".into();
+            a2.salary_avg = Some(35.0);
+            a2.salary_tier = Some("30-50K");
+            a2.live_status = LiveStatus::Unknown;
+            let mut b2 = new_job("b", "Go 开发", "某公司", 101);
+            b2.live_status = LiveStatus::Closed;
+            assert_eq!(JobRepo::upsert_batch(c, 1, &[a2, b2], T2)?, UpsertStats { inserted: 0, updated: 2 });
+
+            let a = JobRepo::get_by_boss_id(c, 1, "a")?.unwrap();
+            assert_eq!((a.title.as_str(), a.salary_avg, a.salary_tier.as_deref()), ("资深 Rust 开发", Some(35.0), Some("30-50K")));
+            assert_eq!(a.description.chars().count(), 150);
+            assert_eq!((a.live_status.as_str(), a.is_new), ("open", false));
+            assert_eq!((a.first_seen_at.as_deref(), a.last_seen_at.as_deref(), a.crawled_at.as_deref()), (Some(T1), Some(T2), Some(T2)));
+
+            let b = JobRepo::get(c, JobRepo::get_by_boss_id(c, 1, "b")?.unwrap().id)?.unwrap();
+            assert_eq!(b.description.chars().count(), 120);
+            assert_eq!((b.live_status.as_str(), b.is_new), ("closed", true));
+            assert_eq!(b.first_seen_at.as_deref(), Some(T1));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn same_company_title_city_with_different_ids_stay_separate() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            seed_projects(c)?;
+            let (x, y) = (new_job("x", "后端工程师", "某公司", 120), new_job("y", "后端工程师", "某公司", 120));
+            assert_eq!(x.similarity_key, y.similarity_key);
+            assert_eq!(JobRepo::upsert_batch(c, 1, &[x, y], T1)?, UpsertStats { inserted: 2, updated: 0 });
+            // AC-02-6：同公司 + 同标题 + 同城市，不同 boss_job_id 各占一行
+            assert_eq!(JobRepo::count(c, 1)?, 2);
+            let keys: Vec<Option<String>> = (1..=2).map(|id| JobRepo::get(c, id).unwrap().unwrap().similarity_key).collect();
+            assert_eq!(keys[0], keys[1]);
+            assert!(keys[0].is_some());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn batch_duplicates_empty_batches_and_project_isolation() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            seed_projects(c)?;
+            // 同批重复只取第一条，不计入任一数
+            let batch = [new_job("a", "Rust", "某公司", 120), new_job("a", "Rust 二", "某公司", 130), new_job("b", "Go", "某公司", 120)];
+            assert_eq!(JobRepo::upsert_batch(c, 1, &batch, T1)?, UpsertStats { inserted: 2, updated: 0 });
+            assert_eq!(JobRepo::get_by_boss_id(c, 1, "a")?.unwrap().title, "Rust");
+            assert_eq!(JobRepo::upsert_batch(c, 1, &[], T2)?, UpsertStats::default());
+
+            // 已存在判定只看本方向
+            let ids = vec!["a", "b", "zzz"];
+            let mut found: Vec<String> = JobRepo::existing_boss_ids(c, 1, &ids)?.into_iter().collect();
+            found.sort();
+            assert_eq!(found, vec!["a".to_owned(), "b".to_owned()]);
+            assert!(JobRepo::existing_boss_ids(c, 2, &ids)?.is_empty());
+            assert!(JobRepo::existing_boss_ids(c, 1, &[])?.is_empty());
+
+            // 方向隔离：同一 boss_job_id 在方向 2 是新行；查询互不可见
+            assert_eq!(JobRepo::upsert_batch(c, 2, &[new_job("a", "Rust", "某公司", 120)], T2)?, UpsertStats { inserted: 1, updated: 0 });
+            assert_eq!((JobRepo::count(c, 1)?, JobRepo::count(c, 2)?), (2, 1));
+            assert_eq!(JobRepo::get_by_boss_id(c, 2, "a")?.unwrap().project_id, 2);
+            assert!(JobRepo::get_by_boss_id(c, 2, "b")?.is_none());
+            assert!(JobRepo::get(c, 99)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn existing_boss_ids_chunks_long_lists() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            seed_projects(c)?;
+            let jobs: Vec<NewJob> = (0..IN_CHUNK + 5).map(|i| new_job(&format!("j{i}"), "Rust", "某公司", 120)).collect();
+            assert_eq!(JobRepo::upsert_batch(c, 1, &jobs, T1)?.inserted as usize, IN_CHUNK + 5);
+            let ids: Vec<String> = (0..IN_CHUNK + 5).map(|i| format!("j{i}")).chain(["nope".to_owned()]).collect();
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            assert_eq!(JobRepo::existing_boss_ids(c, 1, &refs)?.len(), IN_CHUNK + 5);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

@@ -1,6 +1,7 @@
 //! 各表 repository：全部是 `&Connection` 上的自由函数集合，便于在 `Db::with_conn` 闭包内组合调用。
 
 pub mod audit;
+pub mod jobs;
 pub mod projects;
 pub mod sessions;
 pub mod settings;
