@@ -38,7 +38,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 
 # HTTP 客户端（CDP /json/version 探测 · BOSS HTTPS 读请求）
 # 本机无 cmake / nasm，不用 aws-lc-rs：reqwest 不装默认 CryptoProvider，由 rustls ring 提供（ADR-023 依赖备选）
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 
 # Storage（rusqlite 必须停在 0.40：refinery-core 0.10 约束 <= 0.40）

@@ -213,12 +213,24 @@ pub struct CollectStats {
     pub stopped: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+/// sidecar `cookies` 事件的单项。`value` 是登录凭据：`Debug` 以 `***` 代替，避免随事件日志泄出（ARCH §11.5）。
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ExportedCookie {
     pub name: String,
     pub value: String,
     pub domain: String,
     pub expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for ExportedCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedCookie")
+            .field("name", &self.name)
+            .field("value", &"***")
+            .field("domain", &self.domain)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// `done` 事件的响应部分。

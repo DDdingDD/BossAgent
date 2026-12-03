@@ -23,6 +23,8 @@ use crate::tasks::events::TaskEventBus;
 use crate::tasks::logs::TaskLogs;
 use crate::tasks::queue::TaskQueue;
 use crate::tasks::sidecar::SidecarClient;
+use crate::zhipin::cookies::CookieJar;
+use crate::zhipin::http::ZhipinClient;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -56,6 +58,10 @@ pub struct AppState {
     /// 本机回环 HTTP 客户端（CDP `/json/version` 探测）：无代理、无重定向、无 cookie，1 s 超时。
     /// BOSS HTTPS 读请求另用 `zhipin` 的客户端。
     pub http: reqwest::Client,
+    /// BOSS wapi 读客户端（`getUserInfo`、筛选项元数据）：固定 UA、不跟随重定向、读重试（ADR-023）。
+    pub zhipin: Arc<ZhipinClient>,
+    /// 方向级 Cookie 桶：值仅内存，按方向隔离，不跨方向回退（ARCH §11.5）。
+    pub cookies: Arc<CookieJar>,
     /// CDP 探测缓存（`GET /api/health` 轮询，2 s）；预检不走缓存。
     pub cdp_probe: Arc<crate::browser::cdp::ProbeCache>,
 }
@@ -91,6 +97,8 @@ impl AppState {
             browser_lock: BrowserLock::new(),
             browsers: Arc::new(BrowserInstances::new()),
             http: crate::zhipin::http::loopback_client(Duration::from_secs(1), Duration::from_millis(500)),
+            zhipin: Arc::new(ZhipinClient::new()),
+            cookies: Arc::new(CookieJar::new()),
             cdp_probe: Arc::new(crate::browser::cdp::ProbeCache::new(Duration::from_secs(2))),
         }
     }

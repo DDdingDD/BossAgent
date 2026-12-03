@@ -240,6 +240,30 @@ impl AppError {
         Self::new(ErrorCode::CdpPortInUse, message).with_details(json!({ "port": port, "pid": pid }))
     }
 
+    /// 409 `LOGIN_REQUIRED`：方向登录态缺失 / 已失效，不能发起采集（AC-09-3）；`details.login_state` 为状态键。
+    pub fn login_required(status: crate::zhipin::cookies::LoginStatus) -> Self {
+        Self::new(ErrorCode::LoginRequired, status.message()).with_details(json!({ "login_state": status }))
+    }
+
+    /// 409 `COOKIE_NOT_READY`：sidecar 导出的 Cookie 不足以构造方向桶。
+    pub fn cookie_not_ready(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CookieNotReady, message)
+    }
+
+    /// 409 `COOKIE_EXPIRED`：登录态失效（`getUserInfo` 读不到账号、采集探针失败）。
+    pub fn cookie_expired() -> Self {
+        Self::with_code(ErrorCode::CookieExpired)
+    }
+
+    /// 409 `BOSS_ACCOUNT_MISMATCH`：登录 / 复核得到的账号与全局 `boss.account_id` 不一致，拒绝换绑（ADR-016）。
+    pub fn boss_account_mismatch(bound: i64, found: i64) -> Self {
+        Self::new(
+            ErrorCode::BossAccountMismatch,
+            format!("当前 BOSS 账号（{found}）与应用已绑定的账号（{bound}）不一致，已拒绝换绑，请切回原账号"),
+        )
+        .with_details(json!({ "bound_account_id": bound, "login_account_id": found }))
+    }
+
     pub fn confirmation(code: ErrorCode, message: impl Into<String>) -> Self {
         debug_assert!(matches!(
             code,
@@ -362,5 +386,24 @@ mod tests {
         assert_eq!(err.message, "CDP 端口 9333（进程 4242）被其他程序占用，请关闭该程序或在设置中更换 CDP 端口");
         assert_eq!(err.details, json!({ "port": 9333, "pid": 4242 }));
         assert_eq!(AppError::cdp_port_in_use(9333, None).message, "CDP 端口 9333被其他程序占用，请关闭该程序或在设置中更换 CDP 端口");
+    }
+
+    #[test]
+    fn login_and_account_errors_render_409_with_details() {
+        use crate::zhipin::cookies::LoginStatus;
+        let err = AppError::login_required(LoginStatus::Expired);
+        assert_eq!((err.code, err.code.http_status()), (ErrorCode::LoginRequired, StatusCode::CONFLICT));
+        assert_eq!(err.message, "BOSS 登录态已失效，请重新登录");
+        assert_eq!(err.details, json!({ "login_state": "expired" }));
+        assert_eq!(AppError::login_required(LoginStatus::Missing).message, "尚未登录 BOSS 直聘");
+
+        let err = AppError::cookie_expired();
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("COOKIE_EXPIRED", "登录态已过期"));
+        assert_eq!(AppError::cookie_not_ready("缺少 wt2").code.as_str(), "COOKIE_NOT_READY");
+
+        let err = AppError::boss_account_mismatch(1001, 2002);
+        assert_eq!(err.code.as_str(), "BOSS_ACCOUNT_MISMATCH");
+        assert_eq!(err.message, "当前 BOSS 账号（2002）与应用已绑定的账号（1001）不一致，已拒绝换绑，请切回原账号");
+        assert_eq!(err.details, json!({ "bound_account_id": 1001, "login_account_id": 2002 }));
     }
 }
