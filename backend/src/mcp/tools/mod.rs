@@ -1,7 +1,9 @@
-//! MCP 工具目录（PRD §4.2）。M0 仅 `projects` 组；M1 起按领域分组，各组一个 `#[tool_router]`，
-//! 在 `BossAgentMcp::new` 里合成一个 `ToolRouter`。读工具 `readOnlyHint`，写工具两阶段确认。
+//! MCP 工具目录（PRD §4.2）。按领域分组，各组一个 `#[tool_router]`，在 `BossAgentMcp::new` 里合成一个
+//! `ToolRouter`：`projects`（方向）、`collection`（采集配置 / 登录）、`jobs`（岗位库）。读工具 `readOnlyHint`，
+//! 写工具两阶段确认。
 
 pub mod collection;
+pub mod jobs;
 pub mod projects;
 
 pub use projects::BossAgentMcp;

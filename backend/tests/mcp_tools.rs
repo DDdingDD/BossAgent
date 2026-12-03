@@ -1,9 +1,10 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 6（读 / 写注解、`confirmation_id` 可选）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 8（读 / 写注解、`confirmation_id` 可选、岗位读工具的参数 schema）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
-//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` 的闭环见 `mcp_collection.rs`。
+//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` 的闭环见 `mcp_collection.rs`，
+//! `search_jobs` / `get_job` 与 REST 的对照见 `mcp_jobs.rs`。
 
 mod common;
 
@@ -46,7 +47,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 6);
+    assert_eq!(listed.tools.len(), 8);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -111,6 +112,49 @@ async fn tools_catalogue_and_scope_rules() {
     assert!(schema.get("required").is_none(), "{}", schema["required"]);
     let props = schema["properties"].as_object().unwrap();
     assert_eq!(props.len(), 1, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+
+    // 读工具 `search_jobs`：全部可选，键名与 REST 查询串一致（REST 别名 `salary_min_k` / `only_new` 不进 schema）
+    let search_jobs = by_name("search_jobs");
+    let annotations = search_jobs.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("搜索岗位"));
+    assert!(search_jobs.description.as_deref().unwrap().contains("游标分页"));
+    let schema = &search_jobs.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 16, "{props:?}");
+    for key in [
+        "project_id", "keyword", "city", "salary_min", "salary_max", "experience", "degree", "score_min", "is_new", "first_seen_after",
+        "first_seen_before", "live_status", "candidates_only", "sort", "limit", "cursor",
+    ] {
+        assert!(props.get(key).is_some_and(Value::is_object), "schema property {key}");
+    }
+    assert_eq!(schema["properties"]["keyword"]["type"], json!(["string", "null"]));
+    assert_eq!(schema["properties"]["salary_min"]["type"], json!(["number", "null"]));
+    assert_eq!(schema["properties"]["score_min"]["type"], json!(["number", "null"]));
+    assert_eq!(schema["properties"]["limit"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["is_new"]["type"], json!(["boolean", "null"]));
+    // `degree` 接受级别整数或学历名称（`$defs` 里的无标签枚举）
+    let deref = |v: &Value| -> Value {
+        let name = v["$ref"].as_str().unwrap().trim_start_matches("#/$defs/").to_owned();
+        schema["$defs"][name.as_str()].clone()
+    };
+    let degree = deref(&schema["properties"]["degree"]["anyOf"][0]);
+    assert_eq!((degree["anyOf"][0]["type"].clone(), degree["anyOf"][1]["type"].clone()), (json!("integer"), json!("string")), "{degree}");
+    assert_eq!(schema["properties"]["degree"]["anyOf"][1]["type"], json!("null"));
+    assert!(schema["properties"]["salary_min"]["description"].as_str().unwrap().contains('K'), "参数说明进 schema");
+
+    // 读工具 `get_job`：`job_id` 必填，`project_id` 可选
+    let get_job = by_name("get_job");
+    let annotations = get_job.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("岗位详情"));
+    let schema = &get_job.input_schema;
+    assert_eq!(schema["required"], json!(["job_id"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 2, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
     assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
 
     // 成功信封：structuredContent 与 content[0].text 相同
