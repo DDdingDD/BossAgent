@@ -5,6 +5,7 @@ pub mod audit;
 pub mod confirmations;
 pub mod env;
 pub mod health;
+pub mod jobs;
 pub mod projects;
 pub mod sessions;
 pub mod settings;
@@ -26,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .route("/env", get(env::get_env))
         .route("/env/recheck", axum::routing::post(env::recheck))
         .merge(projects::router())
+        .merge(jobs::router())
         .merge(audit::router())
         .merge(settings::router())
         .merge(confirmations::router())

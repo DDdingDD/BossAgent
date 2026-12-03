@@ -1,5 +1,6 @@
-//! 岗位域（ARCH §5.1 `jobs`）：方向采集配置；sidecar 条目的规范化（薪资 / 清洗 / `similarity_key` / 入库校验）。
-//! 粗评分与查询在后续提交加入。
+//! 岗位域（ARCH §5.1 `jobs`）：方向采集配置；sidecar 条目的规范化（薪资 / 清洗 / `similarity_key` / 入库校验）；
+//! 列表筛选 / 游标分页 / 详情（REST 与 MCP 共用，`query`）。
 
 pub mod config;
 pub mod normalize;
+pub mod query;

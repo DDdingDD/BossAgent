@@ -2,6 +2,7 @@
 //! 保留 `first_seen_at` 与 `is_new`；描述 / 技能 / 福利取更长者；`unknown` 不覆盖已知的 `live_status`。
 //! 同公司 + 同标题 + 同城市的不同 `boss_job_id` 各占一行，`similarity_key` 只作分组提示。
 //! 评分列（`coarse_*` / `fit_level`）随 [`NewJob::coarse`] 每次刷新取最新；`agent_assessment_json` 属于 M2+，这里从不触碰。
+//! 列表查询 [`JobRepo::list`] 把 [`JobFilter`] 翻成单表 `WHERE` + 游标条件（排序键 · id），REST 与 MCP 共用。
 
 use std::collections::HashSet;
 
@@ -11,6 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::jobs::normalize::NewJob;
+use crate::jobs::query::{degree_fragments, CursorKey, JobFilter};
 
 /// 一行岗位（列表与详情共用）。可空文本列读出时已折成空串，JSON 列解析失败按空处理。
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -201,6 +203,133 @@ impl JobRepo {
     pub fn clear_is_new(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
         conn.execute("UPDATE jobs SET is_new = 0 WHERE id = ?1 AND is_new = 1", params![id])
     }
+
+    /// 列表查询（[`JobFilter`]，ARCH §9.2）：同一条 WHERE 先 `COUNT` 再取页，`(rows, total)`；
+    /// 最多返回 `limit + 1` 行，多出的一行供调用方判断是否还有下一页。单表查询（索引都以 `project_id` 打头），
+    /// `candidates_only` 用 `EXISTS` 子查询，不改变行数。`DESC` 排序下空键（无评分 / 面议 / 无时间）自然排在最后。
+    /// `total` 只按筛选条件计数、不含游标，翻页时保持不变。
+    pub fn list(conn: &Connection, filter: &JobFilter) -> rusqlite::Result<(Vec<JobRow>, i64)> {
+        let (where_sql, mut binds) = list_where(filter);
+        let filter_binds = binds.len();
+        let cursor_sql = cursor_clause(filter, &mut binds);
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| &**b).collect();
+        let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM jobs WHERE {where_sql}"), &refs[..filter_binds], |r| r.get(0))?;
+        let sql = format!("SELECT {COLS} FROM jobs WHERE {where_sql}{cursor_sql} ORDER BY {} DESC, jobs.id DESC LIMIT {}", filter.sort.key_column(), filter.limit + 1);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(refs.as_slice(), row_to_job)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((rows, total))
+    }
+
+    /// 该岗位在本方向 `candidates` 表的记录摘要 `{status, note, created_at, updated_at}`（详情的 `related.candidate`）。
+    pub fn candidate(conn: &Connection, project_id: i64, job_id: i64) -> rusqlite::Result<Option<Value>> {
+        conn.query_row(
+            "SELECT status, COALESCE(note, ''), created_at, updated_at FROM candidates WHERE project_id = ?1 AND job_id = ?2",
+            params![project_id, job_id],
+            |r| {
+                Ok(serde_json::json!({
+                    "status": r.get::<_, String>(0)?,
+                    "note": r.get::<_, String>(1)?,
+                    "created_at": r.get::<_, String>(2)?,
+                    "updated_at": r.get::<_, String>(3)?,
+                }))
+            },
+        )
+        .optional()
+    }
+}
+
+/// 把筛选条件拼成 `WHERE` 子句与绑定值（`?N` 显式编号）。所有文本值都是参数，SQL 文本里只有列名与静态片段。
+fn list_where(f: &JobFilter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    let mut sql: Vec<String> = vec!["jobs.project_id = ?1".to_owned()];
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(f.project_id)];
+    macro_rules! bind {
+        ($v:expr) => {{
+            binds.push(Box::new($v));
+            format!("?{}", binds.len())
+        }};
+    }
+
+    if let Some(kw) = &f.keyword {
+        let pattern = format!("%{}%", escape_like(kw));
+        let (title, company, skills) = (bind!(pattern.clone()), bind!(pattern.clone()), bind!(pattern));
+        sql.push(format!("(jobs.title LIKE {title} ESCAPE '\\' OR jobs.company LIKE {company} ESCAPE '\\' OR jobs.skills_json LIKE {skills} ESCAPE '\\')"));
+    }
+    if let Some(city) = &f.city {
+        let p = bind!(city.clone());
+        sql.push(format!("jobs.city = {p}"));
+    }
+    if let Some(min) = f.salary_min_k {
+        let p = bind!(min);
+        sql.push(format!("jobs.salary_avg >= {p}"));
+    }
+    if let Some(max) = f.salary_max_k {
+        let p = bind!(max);
+        sql.push(format!("jobs.salary_avg <= {p}"));
+    }
+    if let Some(exp) = &f.experience {
+        let p = bind!(exp.clone());
+        sql.push(format!("jobs.experience = {p}"));
+    }
+    if let Some(level) = f.degree_min {
+        // 没有学历门槛的岗位（「不限」/ 空）满足任何最低要求；片段是静态文本，直接拼进 SQL
+        let likes = degree_fragments(level).iter().map(|frag| format!(" OR jobs.degree LIKE '%{frag}%'")).collect::<String>();
+        sql.push(format!("(jobs.degree = '' OR jobs.degree LIKE '%不限%'{likes})"));
+    }
+    if let Some(min) = f.score_min {
+        let p = bind!(min);
+        sql.push(format!("jobs.coarse_score >= {p}"));
+    }
+    if f.only_new {
+        sql.push("jobs.is_new = 1".to_owned());
+    }
+    if let Some(status) = &f.live_status {
+        let p = bind!(status.clone());
+        sql.push(format!("jobs.live_status = {p}"));
+    }
+    if let Some(after) = &f.first_seen_after {
+        let p = bind!(after.clone());
+        sql.push(format!("jobs.first_seen_at >= {p}"));
+    }
+    if let Some(before) = &f.first_seen_before {
+        let p = bind!(before.clone());
+        sql.push(format!("jobs.first_seen_at <= {p}"));
+    }
+    if f.candidates_only {
+        sql.push("EXISTS (SELECT 1 FROM candidates c WHERE c.job_id = jobs.id AND c.project_id = jobs.project_id)".to_owned());
+    }
+    (sql.join(" AND "), binds)
+}
+
+/// 游标条件（接在 [`list_where`] 之后，绑定值继续编号）：`(排序键, id)` 之后的行；没有游标时为空串。
+fn cursor_clause(f: &JobFilter, binds: &mut Vec<Box<dyn rusqlite::ToSql>>) -> String {
+    let Some(cursor) = &f.cursor else { return String::new() };
+    macro_rules! bind {
+        ($v:expr) => {{
+            binds.push(Box::new($v));
+            format!("?{}", binds.len())
+        }};
+    }
+    let col = f.sort.key_column();
+    let id = bind!(cursor.id);
+    let cond = match &cursor.key {
+        // `DESC` 下空键排在所有有值行之后：带上 `IS NULL`，否则翻到最后一个有值行就提前结束
+        Some(CursorKey::Text(k)) => {
+            let (a, b) = (bind!(k.clone()), bind!(k.clone()));
+            format!("({col} < {a} OR ({col} = {b} AND jobs.id < {id}) OR {col} IS NULL)")
+        }
+        Some(CursorKey::Num(k)) => {
+            let (a, b) = (bind!(*k), bind!(*k));
+            format!("({col} < {a} OR ({col} = {b} AND jobs.id < {id}) OR {col} IS NULL)")
+        }
+        // 已翻到排序键为空的尾段：只剩 id 倒序
+        None => format!("({col} IS NULL AND jobs.id < {id})"),
+    };
+    format!(" AND {cond}")
+}
+
+/// `LIKE` 通配符转义（配合 `ESCAPE '\'`）：`%`、`_` 与转义符本身。
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
 fn json_text(v: &impl Serialize) -> String {

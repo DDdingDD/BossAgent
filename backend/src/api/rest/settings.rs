@@ -106,13 +106,17 @@ fn typed(key: &str, raw: &str) -> Value {
     }
 }
 
-/// 全部设置（含 `ui.*` 默认值），类型化。
+/// 全部设置（含 `ui.*` 默认值），类型化。`filters.meta.*` 是筛选项缓存（可能上百 KB），只经
+/// `GET /api/jobs/filters/meta` 暴露，不进设置页。
 pub async fn read_settings(state: &AppState) -> Result<Map<String, Value>, AppError> {
     let rows = state.db.with_conn(SettingsRepo::all).await?;
     let mut map = Map::new();
     map.insert(KEY_UI_LOCALE.into(), json!(DEFAULT_LOCALE));
     map.insert(KEY_UI_THEME.into(), json!(DEFAULT_THEME));
     for (k, v) in rows {
+        if k.starts_with("filters.meta.") {
+            continue;
+        }
         map.insert(k.clone(), typed(&k, &v));
     }
     Ok(map)
