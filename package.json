@@ -1,0 +1,22 @@
+{
+  "name": "bossagent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BossAgent monorepo root: Rust backend + Electron desktop + React web + Python sidecar",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "check:pi": "node scripts/check-pi.mjs",
+    "dev": "node desktop/scripts/run-desktop-dev.mjs",
+    "build:backend": "node desktop/scripts/build-backend.mjs",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:web && npm run build:backend"
+  },
+  "bossagent": {
+    "pi": {
+      "package": "@earendil-works/pi-coding-agent",
+      "versionRange": "1.6.x"
+    }
+  }
+}

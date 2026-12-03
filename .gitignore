@@ -1,0 +1,27 @@
+# Rust
+backend/target/
+
+# Node
+node_modules/
+web/dist/
+desktop/dist/
+
+# Electron builder
+desktop/release/
+
+# Runtime data (BOSSAGENT_HOME lives outside the repo by default)
+*.db
+*.db-shm
+*.db-wal
+logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
