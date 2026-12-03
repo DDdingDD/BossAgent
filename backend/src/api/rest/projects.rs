@@ -1,0 +1,360 @@
+//! 方向 REST（ARCH §9.2「方向」）：列表 / 当前 / 概览 / 创建 / 切换 / 重命名 / 配置 / 删除。
+//!
+//! 创建与切换的领域逻辑以自由函数暴露，供 MCP `create_project` 工具（`mcp::tools::projects`）复用。
+
+use std::path::Path;
+
+use axum::routing::get;
+use axum::{extract::State, Json, Router};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::{ok, Id, JsonBody};
+use crate::agent::PiManager;
+use crate::error::AppError;
+use crate::state::AppState;
+use crate::storage::repos::projects::{Project, ProjectRepo};
+use crate::storage::repos::settings::{SettingsRepo, KEY_CURRENT_PROJECT};
+use crate::util::now_iso;
+use crate::workspace::{self, AgentsMdOutcome};
+
+pub const NAME_MAX_CHARS: usize = 60;
+
+#[derive(Debug, Serialize)]
+pub struct ProjectView {
+    pub id: i64,
+    pub name: String,
+    /// 相对 `<HOME>` 的目录（ARCH §10.5）。
+    pub workspace_dir: String,
+    /// 绝对路径，供界面"打开目录"。
+    pub workspace_path: String,
+    pub config: Value,
+    pub created_at: String,
+    pub updated_at: String,
+    pub is_current: bool,
+}
+
+impl ProjectView {
+    pub fn new(p: &Project, home: &Path, current: Option<i64>) -> Self {
+        Self {
+            id: p.id,
+            name: p.name.clone(),
+            workspace_dir: p.workspace_dir.clone(),
+            workspace_path: home.join(&p.workspace_dir).display().to_string(),
+            config: serde_json::from_str(&p.config_json).unwrap_or_else(|_| Value::Object(Default::default())),
+            created_at: p.created_at.clone(),
+            updated_at: p.updated_at.clone(),
+            is_current: current == Some(p.id),
+        }
+    }
+
+    pub fn into_value(self) -> Value {
+        serde_json::to_value(self).expect("serialize project view")
+    }
+}
+
+/// 视图附加 `AGENTS.md` 渲染结果（`written / unchanged / preserved`）。
+pub fn view_with_agents_md(view: ProjectView, agents_md: AgentsMdOutcome) -> Value {
+    let mut data = view.into_value();
+    data["agents_md"] = json!(agents_md);
+    data
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/projects", get(list).post(create))
+        .route("/projects/current", get(current))
+        .route("/projects/{id}", get(get_one).patch(rename).delete(delete_project))
+        .route("/projects/{id}/overview", get(overview))
+        .route("/projects/{id}/switch", axum::routing::post(switch))
+        .route("/projects/{id}/config", axum::routing::put(update_config))
+}
+
+/// 方向名称校验：去首尾空白后 1..=60 个字符，不含控制字符。
+pub fn validate_name(raw: &str) -> Result<String, AppError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(AppError::validation("方向名称不能为空"));
+    }
+    if name.chars().count() > NAME_MAX_CHARS {
+        return Err(AppError::validation(format!("方向名称最多 {NAME_MAX_CHARS} 个字符")));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(AppError::validation("方向名称不能包含控制字符"));
+    }
+    Ok(name.to_owned())
+}
+
+/// 名称唯一（排除自身）；冲突 → 409 REV_CONFLICT。
+pub async fn ensure_name_available(state: &AppState, name: &str, except_id: Option<i64>) -> Result<(), AppError> {
+    let name = name.to_owned();
+    let existing = state.db.with_conn(move |c| ProjectRepo::get_by_name(c, &name)).await?;
+    match existing {
+        Some(p) if Some(p.id) != except_id => Err(AppError::conflict("方向名称已存在")),
+        _ => Ok(()),
+    }
+}
+
+/// 创建方向：校验 → 入库（`projects/p_<id>`）→ 建目录 → `.pi/mcp.json` → `AGENTS.md`；首个方向自动成为当前方向。
+pub async fn create_project(
+    state: &AppState,
+    raw_name: &str,
+    config: Value,
+) -> Result<(Project, AgentsMdOutcome), AppError> {
+    let name = validate_name(raw_name)?;
+    // 未提供 config（null）视为空对象
+    let config = if config.is_null() { empty_object() } else { config };
+    if !config.is_object() {
+        return Err(AppError::validation("config 必须是对象"));
+    }
+    workspace::ensure_no_agents_md_in_ancestors(&state.paths.home)?;
+    ensure_name_available(state, &name, None).await?;
+
+    let ts = now_iso();
+    let config_json = config.to_string();
+    let id = {
+        let (name, config_json, ts) = (name.clone(), config_json.clone(), ts.clone());
+        state
+            .db
+            .with_conn(move |c| ProjectRepo::create(c, &name, &config_json, &ts))
+            .await?
+    };
+    let project = state
+        .db
+        .with_conn(move |c| ProjectRepo::get(c, id))
+        .await?
+        .ok_or_else(|| AppError::internal("方向创建后未能读回"))?;
+
+    let ws = state.workspace_for(&project);
+    let outcome = match create_workspace_files(state, &project, &ws) {
+        Ok(o) => o,
+        Err(e) => {
+            // 目录创建失败 → 回滚入库记录，避免出现"有记录无目录"的方向
+            let _ = state.db.with_conn(move |c| ProjectRepo::delete(c, id)).await;
+            return Err(e);
+        }
+    };
+
+    let is_first = state.db.with_conn(ProjectRepo::count).await? <= 1;
+    if is_first {
+        state.set_current_project(id).await?;
+    }
+    state
+        .audit
+        .record(
+            "project.create",
+            Some(&id.to_string()),
+            Some(id),
+            None,
+            "ok",
+            json!({ "name": name, "agents_md": outcome, "is_current": is_first }),
+        )
+        .await?;
+    Ok((project, outcome))
+}
+
+/// 建目录并渲染工作区文件；目录本身由 [`workspace::create_project_dirs`] 创建。
+fn create_workspace_files(state: &AppState, project: &Project, ws: &Path) -> Result<AgentsMdOutcome, AppError> {
+    workspace::create_project_dirs(ws)?;
+    workspace::ensure_mcp_json(ws, state.actual_port)?;
+    workspace::render_agents_md(ws, &project.name)
+}
+
+pub async fn load_views(state: &AppState) -> Result<Vec<ProjectView>, AppError> {
+    let current = state.current_project_id().await?;
+    let home = state.paths.home.clone();
+    state
+        .db
+        .with_conn(ProjectRepo::list)
+        .await
+        .map(|projects| projects.iter().map(|p| ProjectView::new(p, &home, current)).collect())
+}
+
+async fn list(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let items = load_views(&state).await?;
+    Ok(ok(json!({ "items": items, "next_cursor": null })))
+}
+
+async fn current(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let current_id = state.current_project_id().await?;
+    let project = state.require_current_project().await?;
+    Ok(ok(ProjectView::new(&project, &state.paths.home, current_id)))
+}
+
+async fn get_one(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {
+    let current = state.current_project_id().await?;
+    let project = state.require_project(id).await?;
+    Ok(ok(ProjectView::new(&project, &state.paths.home, current)))
+}
+
+/// 方向 + 统计（岗位 / 候选 / 简历 / 面试 / 会话数 / 最近采集时间），REST 与 MCP `get_project` 共用。
+pub async fn overview_data(state: &AppState, id: i64) -> Result<Value, AppError> {
+    let current = state.current_project_id().await?;
+    let project = state.require_project(id).await?;
+    let stats = state
+        .db
+        .with_conn(move |c| ProjectRepo::overview_stats(c, id))
+        .await?;
+    Ok(json!({
+        "project": ProjectView::new(&project, &state.paths.home, current),
+        "stats": stats,
+    }))
+}
+
+async fn overview(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {
+    Ok(ok(overview_data(&state, id).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct CreateBody {
+    name: String,
+    #[serde(default = "empty_object")]
+    config: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
+async fn create(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let body: CreateBody =
+        serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    let (project, agents_md) = create_project(&state, &body.name, body.config).await?;
+    let current = state.current_project_id().await?;
+    // 首个方向自动成为当前方向 → 后台拉起 Pi（§7.3）；结果经 pi.state 广播
+    if current == Some(project.id) {
+        PiManager::spawn_start(&state);
+    }
+    Ok(ok(view_with_agents_md(ProjectView::new(&project, &state.paths.home, current), agents_md)))
+}
+
+/// 切换当前方向（§7.3）：同一方向重复切换不重启 Pi；跨方向 → `Switching` 后台重启，切换本身不因 Pi 失败而失败。
+pub async fn switch_project(state: &AppState, id: i64) -> Result<Project, AppError> {
+    let project = state.require_project(id).await?;
+    let before = state.current_project_id().await?;
+    state.set_current_project(id).await?;
+    state
+        .audit
+        .record(
+            "project.switch",
+            Some(&id.to_string()),
+            Some(id),
+            None,
+            "ok",
+            json!({ "from": before, "name": project.name }),
+        )
+        .await?;
+    if before != Some(id) {
+        PiManager::spawn_switch(state, project.clone());
+    }
+    Ok(project)
+}
+
+async fn switch(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {
+    let project = switch_project(&state, id).await?;
+    Ok(ok(ProjectView::new(&project, &state.paths.home, Some(id))))
+}
+
+#[derive(serde::Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+async fn rename(
+    State(state): State<AppState>,
+    Id(id): Id,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    let body: RenameBody =
+        serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    let name = validate_name(&body.name)?;
+    let project = state.require_project(id).await?;
+    ensure_name_available(&state, &name, Some(id)).await?;
+
+    let ts = now_iso();
+    let (name_for_db, ts_for_db) = (name.clone(), ts);
+    state
+        .db
+        .with_conn(move |c| ProjectRepo::rename(c, id, &name_for_db, &ts_for_db))
+        .await?;
+    let ws = state.workspace_for(&project);
+    let agents_md = workspace::render_agents_md(&ws, &name)?;
+    state
+        .audit
+        .record(
+            "project.rename",
+            Some(&id.to_string()),
+            Some(id),
+            None,
+            "ok",
+            json!({ "from": project.name, "to": name, "agents_md": agents_md }),
+        )
+        .await?;
+    let updated = state.require_project(id).await?;
+    let current = state.current_project_id().await?;
+    Ok(ok(view_with_agents_md(ProjectView::new(&updated, &state.paths.home, current), agents_md)))
+}
+
+/// `PUT /api/projects/:id/config`：请求体即采集配置对象（F-02-02），字段级校验在 M1 加入。
+async fn update_config(
+    State(state): State<AppState>,
+    Id(id): Id,
+    JsonBody(config): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    if !config.is_object() {
+        return Err(AppError::validation("采集配置必须是 JSON 对象"));
+    }
+    state.require_project(id).await?;
+    let ts = now_iso();
+    let config_json = config.to_string();
+    state
+        .db
+        .with_conn(move |c| ProjectRepo::set_config(c, id, &config_json, &ts))
+        .await?;
+    let keys: Vec<String> = config.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    state
+        .audit
+        .record("project.config.update", Some(&id.to_string()), Some(id), None, "ok", json!({ "keys": keys }))
+        .await?;
+    let updated = state.require_project(id).await?;
+    let current = state.current_project_id().await?;
+    Ok(ok(ProjectView::new(&updated, &state.paths.home, current)))
+}
+
+async fn delete_project(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {
+    let project = state.require_project(id).await?;
+    let was_current = state.current_project_id().await? == Some(id);
+
+    // Pi 的 cwd 就是该工作区：必须先停进程（Windows 下目录被占用无法删除）
+    if was_current {
+        state.pi.stop(&state).await?;
+    }
+    // 先删记录（级联清理子表），再删目录；目录删除失败时记录已不存在，返回错误让界面提示手动清理
+    state.db.with_conn(move |c| ProjectRepo::delete(c, id)).await?;
+    if was_current {
+        state.db.with_conn(|c| SettingsRepo::delete(c, KEY_CURRENT_PROJECT)).await?;
+    }
+    let dir_result =
+        tokio::task::spawn_blocking(move || workspace::safe_delete(&state.paths.home, id)).await;
+    let dir_error = match dir_result {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    let result = if dir_error.is_none() { "ok" } else { "error" };
+    state
+        .audit
+        .record(
+            "project.delete",
+            Some(&id.to_string()),
+            None,
+            None,
+            result,
+            json!({ "name": project.name, "was_current": was_current, "error": dir_error }),
+        )
+        .await?;
+    if let Some(e) = dir_error {
+        return Err(AppError::internal(format!("方向记录已删除，但目录删除失败：{e}")));
+    }
+    Ok(ok(json!({ "id": id, "was_current": was_current })))
+}

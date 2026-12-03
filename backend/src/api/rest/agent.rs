@@ -1,0 +1,246 @@
+//! Agent REST（ARCH §9.2、§9.3；F-04-04 / 06 / 07 / 08 / 11）：状态快照（含 `since` 补偿）、prompt / abort / restart、
+//! 消息与斜杠命令、模型选择、provider 配置（设置页表单需要，ARCH 未定义——M0 收尾回写 §9.2）。
+//!
+//! 全部位于运行时令牌层之下；响应绝不包含 API Key（provider 只回 `api_key_set` 与掩码，ADR-021）。
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{ok, query_project_id, query_u64, JsonBody};
+use crate::agent::{models, PiManager};
+use crate::error::AppError;
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/agent/state", axum::routing::get(get_state))
+        .route("/agent/prompt", axum::routing::post(prompt))
+        .route("/agent/abort", axum::routing::post(abort))
+        .route("/agent/restart", axum::routing::post(restart))
+        .route("/agent/messages", axum::routing::get(messages))
+        .route("/agent/commands", axum::routing::get(commands))
+        .route("/agent/models", axum::routing::get(list_models))
+        .route("/agent/model", axum::routing::put(set_model))
+        .route("/agent/providers", axum::routing::get(list_providers))
+        .route("/agent/providers/{id}", axum::routing::put(upsert_provider).delete(delete_provider))
+        .route("/agent/diagnostics", axum::routing::get(diagnostics))
+}
+
+/// `?since=<seq>`（补偿起点）与 `?project_id=`（事件过滤）；非法值 → 400。
+fn parse_state_query(q: &Value) -> Result<(u64, Option<i64>), AppError> {
+    let since = match q.get("since") {
+        None | Some(Value::Null) => 0,
+        Some(v) => query_u64(v).ok_or_else(|| AppError::validation("since 必须是非负整数"))?,
+    };
+    let project_id = query_project_id(q)?;
+    Ok((since, project_id))
+}
+
+/// 快照 + `seq > since` 的方向事件（§9.3 补偿）。`events_complete=false` 表示更早的事件已被环形缓冲淘汰，
+/// 客户端应刷新消息列表（`GET /api/agent/messages`）而不是假装事件完整。
+async fn get_state(State(state): State<AppState>, Query(q): Query<Value>) -> Result<Json<Value>, AppError> {
+    let (since, project_id) = parse_state_query(&q)?;
+    let snap = state.pi.snapshot();
+    let (events, complete) = state.bus.replay_after(since, project_id.or(snap.project_id));
+    let mut data = serde_json::to_value(&snap).map_err(|e| AppError::internal(e.to_string()))?;
+    data["since"] = json!(since);
+    data["events"] = json!(events);
+    data["events_complete"] = json!(complete);
+    Ok(ok(data))
+}
+
+#[derive(Deserialize)]
+struct PromptBody {
+    #[serde(default)]
+    message: String,
+    /// F-04-08：固定到某个岗位；M0 仅记录，不改变行为。
+    #[serde(default)]
+    pinned_job_id: Option<i64>,
+}
+
+async fn prompt(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let body: PromptBody = serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    let disposition = state.pi.prompt(&state, &body.message).await?;
+    if body.pinned_job_id.is_some() {
+        tracing::debug!(job = ?body.pinned_job_id, "pinned_job_id accepted (no-op in M0)");
+    }
+    Ok(ok(json!({ "disposition": disposition })))
+}
+
+async fn abort(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    state.pi.abort(&state).await?;
+    Ok(ok(json!({})))
+}
+
+/// 重启在后台进行（停进程 → 重新拉起，最长约 25 s）；进度经 `/ws/agent` 的 `pi.state` 事件推送。
+async fn restart(State(state): State<AppState>) -> Result<(StatusCode, Json<Value>), AppError> {
+    PiManager::spawn_restart(&state).await;
+    let snap = state.pi.snapshot();
+    let data = serde_json::to_value(&snap).map_err(|e| AppError::internal(e.to_string()))?;
+    Ok((StatusCode::ACCEPTED, ok(data)))
+}
+
+async fn messages(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let messages = state.pi.get_messages().await?;
+    Ok(ok(json!({ "messages": messages })))
+}
+
+async fn commands(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let commands = state.pi.get_commands().await?;
+    Ok(ok(json!({ "commands": commands })))
+}
+
+/// `Model` 对象的对外视图：只拷贝白名单字段（Pi 1.6 `get_available_models[]` / `get_state.model`）。
+pub fn model_view(m: &Value) -> Value {
+    let mut v = json!({ "provider": m["provider"], "id": m["id"], "name": m["name"] });
+    for key in ["api", "reasoning", "input", "cost", "contextWindow", "maxTokens"] {
+        if let Some(x) = m.get(key).filter(|x| !x.is_null()) {
+            v[key] = x.clone();
+        }
+    }
+    v
+}
+
+async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let list = state.pi.get_available_models().await?;
+    let current = state.pi.snapshot().model.as_ref().and_then(models::model_ref);
+    Ok(ok(json!({
+        "current": current,
+        "models": list.iter().map(model_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ModelBody {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model_id: String,
+}
+
+async fn set_model(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let body: ModelBody = serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    let model = state.pi.set_model(&state, &body.provider, &body.model_id).await?;
+    Ok(ok(model_view(&model)))
+}
+
+async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let paths = state.paths.clone();
+    let providers = tokio::task::spawn_blocking(move || models::list_providers(&paths))
+        .await
+        .map_err(|e| AppError::internal(format!("读取 models.json 任务失败：{e}")))??;
+    Ok(ok(json!({
+        "providers": providers,
+        "builtin": models::BUILTIN_PROVIDERS,
+        "pi_status": state.pi.snapshot().status,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ProviderBody {
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api: Option<String>,
+    /// `[{id, name?}]`；缺省表示不改动已保存的模型列表。
+    #[serde(default)]
+    models: Option<Vec<ProviderModel>>,
+}
+
+#[derive(Deserialize)]
+struct ProviderModel {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// 表单 → 写入输入：未提交的字段沿用 `models.json` 中该 provider 的现有值。
+fn provider_input(id: String, body: ProviderBody, current: &Value) -> models::ProviderInput {
+    let trimmed = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let saved_models = || {
+        current["models"]
+            .as_array()
+            .map(|a| a.iter().map(|m| (m["id"].as_str().unwrap_or_default().to_owned(), m["name"].as_str().map(str::to_owned))).collect())
+            .unwrap_or_default()
+    };
+    models::ProviderInput {
+        id,
+        api_key: body.api_key.filter(|k| !k.trim().is_empty()),
+        clear_api_key: body.clear_api_key,
+        base_url: trimmed(&body.base_url).or_else(|| current["baseUrl"].as_str().map(str::to_owned)),
+        api: trimmed(&body.api).or_else(|| current["api"].as_str().map(str::to_owned)),
+        models: body.models.map(|list| list.into_iter().map(|m| (m.id, m.name)).collect()).unwrap_or_else(saved_models),
+    }
+}
+
+/// 设置页保存一个 provider → 写 `models.json` → Pi 无热重载，有进程则重启（ADR-021）。
+async fn upsert_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    let body: ProviderBody = serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    let existing = {
+        let paths = state.paths.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || models::read_raw(&paths).map(|root| root.get("providers").and_then(|p| p.get(&id)).cloned().unwrap_or(Value::Null)))
+            .await
+            .map_err(|e| AppError::internal(format!("读取 models.json 任务失败：{e}")))?
+            .unwrap_or(Value::Null)
+    };
+    let input = provider_input(id.clone(), body, &existing);
+    let key_set = input.api_key.is_some();
+    tokio::task::spawn_blocking({
+        let paths = state.paths.clone();
+        move || models::upsert_provider(&paths, &input)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("写入 models.json 任务失败：{e}")))??;
+    // 审计只记 provider id 与"是否设置了 Key"，绝不记 Key 本身
+    let _ = state.audit.record("pi.provider.upsert", Some(&id), None, None, "ok", json!({ "api_key_set": key_set })).await;
+    restart_after_config_change(&state).await;
+    let want = id;
+    let view = tokio::task::spawn_blocking({
+        let paths = state.paths.clone();
+        move || models::list_providers(&paths).ok().and_then(|list| list.into_iter().find(|p| p.id == want))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?;
+    Ok(ok(view))
+}
+
+async fn delete_provider(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, AppError> {
+    let (paths, target) = (state.paths.clone(), id.clone());
+    let removed = tokio::task::spawn_blocking(move || models::remove_provider(&paths, &target))
+        .await
+        .map_err(|e| AppError::internal(format!("写入 models.json 任务失败：{e}")))??;
+    if !removed {
+        return Err(AppError::not_found(format!("provider {id} 不存在")));
+    }
+    let _ = state.audit.record("pi.provider.remove", Some(&id), None, None, "ok", json!({})).await;
+    restart_after_config_change(&state).await;
+    Ok(ok(json!({})))
+}
+
+/// Pi 无热重载：provider 增删后重启（无方向 / Idle 时不重启）。
+async fn restart_after_config_change(state: &AppState) {
+    PiManager::spawn_restart(state).await;
+}
+
+async fn diagnostics(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let mut data = state.pi.diagnostics().await;
+    data["stderr_tail"] = json!(state.pi.stderr_tail());
+    data["status"] = json!(state.pi.snapshot().status);
+    if let Ok(raw) = state.pi.raw_state().await {
+        data["raw_state"] = raw;
+    }
+    Ok(ok(data))
+}

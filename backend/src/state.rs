@@ -1,0 +1,145 @@
+//! `AppState`（ARCH §5.1 `state`）：所有 handler 共享的句柄集合，全部字段可廉价 Clone。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::{watch, RwLock};
+
+use crate::agent::PiManager;
+use crate::audit::AuditService;
+use crate::bus::EventBus;
+use crate::config::{EnvConfig, Paths};
+use crate::env_detect::EnvReport;
+use crate::error::AppError;
+use crate::mcp::confirm::ConfirmationStore;
+use crate::mcp::TokenRegistry;
+use crate::storage::repos::projects::{Project, ProjectRepo};
+use crate::storage::repos::settings::{SettingsRepo, KEY_CURRENT_PROJECT};
+use crate::storage::Db;
+use crate::tasks::sidecar::SidecarClient;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<EnvConfig>,
+    pub paths: Arc<Paths>,
+    pub db: Db,
+    pub bus: EventBus,
+    pub audit: Arc<AuditService>,
+    pub env_report: Arc<RwLock<EnvReport>>,
+    pub shutdown: Shutdown,
+    /// 实际监听端口（`BOSSAGENT_PORT=0` 时由系统分配）。
+    pub actual_port: u16,
+    /// 确认票据（内存态，ADR-008）。
+    pub confirm: Arc<ConfirmationStore>,
+    /// Pi 方向 token → McpScope（内存态，ADR-010）。
+    pub agent_tokens: Arc<TokenRegistry>,
+    /// 同一时刻唯一的 Pi 进程及其状态机（ARCH §6.9）。
+    pub pi: PiManager,
+    /// Python sidecar 句柄（常驻；未拉起时所有命令返回 `SIDECAR_UNAVAILABLE`）。
+    pub sidecar: SidecarClient,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: EnvConfig,
+        paths: Paths,
+        db: Db,
+        audit: AuditService,
+        env_report: EnvReport,
+        actual_port: u16,
+        shutdown: Shutdown,
+        sidecar: SidecarClient,
+    ) -> Self {
+        Self {
+            cfg: Arc::new(cfg),
+            paths: Arc::new(paths),
+            db,
+            bus: EventBus::new(),
+            audit: Arc::new(audit),
+            env_report: Arc::new(RwLock::new(env_report)),
+            shutdown,
+            actual_port,
+            confirm: Arc::new(ConfirmationStore::new()),
+            agent_tokens: Arc::new(TokenRegistry::new()),
+            pi: PiManager::new(),
+            sidecar,
+        }
+    }
+
+    pub fn origin_whitelist(&self) -> Vec<String> {
+        self.cfg.allowed_origins(self.actual_port)
+    }
+
+    pub fn expected_host(&self) -> String {
+        format!("127.0.0.1:{}", self.actual_port)
+    }
+
+    pub fn backend_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.actual_port)
+    }
+
+    /// `<HOME>/<workspace_dir>`。
+    pub fn workspace_for(&self, project: &Project) -> PathBuf {
+        self.paths.home.join(&project.workspace_dir)
+    }
+
+    pub async fn current_project_id(&self) -> Result<Option<i64>, AppError> {
+        self.db.with_conn(SettingsRepo::current_project).await
+    }
+
+    pub async fn current_project(&self) -> Result<Option<Project>, AppError> {
+        let Some(id) = self.current_project_id().await? else {
+            return Ok(None);
+        };
+        self.db.with_conn(move |c| ProjectRepo::get(c, id)).await
+    }
+
+    /// 当前方向不存在（从未创建或被删除）→ 404。
+    pub async fn require_current_project(&self) -> Result<Project, AppError> {
+        self.current_project()
+            .await?
+            .ok_or_else(|| AppError::not_found("尚未选择求职方向，请先创建"))
+    }
+
+    pub async fn require_project(&self, id: i64) -> Result<Project, AppError> {
+        self.db
+            .with_conn(move |c| ProjectRepo::get(c, id))
+            .await?
+            .ok_or_else(|| AppError::not_found(format!("方向 {id} 不存在")))
+    }
+
+    pub async fn set_current_project(&self, id: i64) -> Result<(), AppError> {
+        let ts = crate::util::now_iso();
+        self.db
+            .with_conn(move |c| {
+                SettingsRepo::set(c, KEY_CURRENT_PROJECT, &id.to_string(), &ts)
+            })
+            .await
+    }
+}
+
+/// 优雅关闭信号：`POST /api/tasks/current/stop` 与 Ctrl+C 共用（ARCH §7.1）。
+#[derive(Clone)]
+pub struct Shutdown {
+    tx: watch::Sender<bool>,
+}
+
+impl Shutdown {
+    pub fn channel() -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, rx)
+    }
+
+    pub fn trigger(&self) {
+        // `send` 在无接收方时是空操作；用 `send_replace` 保证稍后创建的接收方也能看到
+        self.tx.send_replace(true);
+    }
+
+    /// 订阅关闭信号（已触发时立即就绪）。
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        let mut rx = self.tx.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+}

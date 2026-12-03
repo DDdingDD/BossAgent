@@ -1,0 +1,739 @@
+//! Python sidecar 进程管理与 JSONL 客户端（ARCH §5.1 `tasks::sidecar`、§5.6、§9.6、附录 B）。
+//!
+//! M0 只用到 `ping`（验证进程拉起与协议），但命令 / 事件类型按附录 B 完整定义，`tests/sidecar_contract.rs`
+//! 与 `crawler/worker.py --self-test` 共用 `crawler/golden/*.jsonl` 校验两侧契约。
+//!
+//! 子进程 env 经 `env_clear()` 后按白名单注入（§8.6）：`BOSSAGENT_RUNTIME_TOKEN` 永不传入。
+//! stdout 仅协议（每行一个 JSON），解析失败计入 `protocol_errors`；stderr 进环形尾部。
+//! `done` / `error` 按 `id` 唤醒等待者，其余事件广播给任务层（M1）。
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+use crate::agent::pi_proc::ENV_WHITELIST;
+use crate::config::Paths;
+use crate::env_detect::ToolReport;
+use crate::error::AppError;
+use crate::util::now_iso;
+
+/// `ping` 响应超时（sidecar 已就绪时应毫秒级返回）。
+pub const TIMEOUT_PING: Duration = Duration::from_secs(10);
+/// `stop` 后等待 sidecar 自行退出的宽限，超时则 kill。
+pub const STOP_GRACE: Duration = Duration::from_secs(3);
+/// stderr 环形尾部行数。
+const STDERR_TAIL: usize = 200;
+const EVENT_CAPACITY: usize = 256;
+
+// ---------------------------------------------------------------------------
+// 协议类型
+// ---------------------------------------------------------------------------
+
+/// Rust → Python 命令（附录 B）。`id` 由 Rust 生成，sidecar 原样回显在 `done` / `error` 中。
+/// 同时可反序列化：契约测试据此保证序列化形状与 golden 文件逐字一致。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SidecarCommand {
+    Ping {
+        id: String,
+        /// ARCH §14.1 子进程 env 验证：回显继承到的 env **键名**（不含值）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        env_keys: bool,
+    },
+    Login {
+        id: String,
+        chrome_profile: PathBuf,
+        port: u16,
+    },
+    Collect {
+        id: String,
+        chrome_profile: PathBuf,
+        port: u16,
+        keywords: Vec<String>,
+        cities: BTreeMap<String, i64>,
+        filters: Value,
+        limits: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        existing_job_ids: Vec<String>,
+    },
+    /// `id` 可省：采集期间随时下发，不等响应。
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    ProcessPartial {
+        id: String,
+        file: PathBuf,
+    },
+    Ocr {
+        id: String,
+        file: PathBuf,
+        #[serde(default = "default_dpi")]
+        dpi: u32,
+    },
+}
+
+fn default_dpi() -> u32 {
+    200
+}
+
+impl SidecarCommand {
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            SidecarCommand::Ping { id, .. }
+            | SidecarCommand::Login { id, .. }
+            | SidecarCommand::Collect { id, .. }
+            | SidecarCommand::ProcessPartial { id, .. }
+            | SidecarCommand::Ocr { id, .. } => Some(id),
+            SidecarCommand::Stop { id } => id.as_deref(),
+        }
+    }
+
+    /// 新的 `ping` 命令（UUID 作为 id）。
+    pub fn ping(env_keys: bool) -> Self {
+        SidecarCommand::Ping { id: uuid::Uuid::new_v4().to_string(), env_keys }
+    }
+}
+
+/// Python → Rust 事件（附录 B）。`jobs_batch.items` 原样保留为 JSON，由 [`JobItem::parse`] 逐项校验。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SidecarEvent {
+    Log {
+        seq: u64,
+        level: String,
+        message: String,
+        #[serde(default)]
+        keyword: Option<String>,
+        #[serde(default)]
+        city: Option<String>,
+    },
+    Progress {
+        seq: u64,
+        keyword: String,
+        keyword_index: u32,
+        keyword_total: u32,
+        city: String,
+        city_index: u32,
+        city_total: u32,
+        collected: u32,
+        added: u32,
+        #[serde(default)]
+        scrolls: Option<u32>,
+    },
+    JobsBatch {
+        seq: u64,
+        items: Vec<Value>,
+    },
+    LoginState {
+        seq: u64,
+        state: LoginState,
+        #[serde(default)]
+        cookie_expires_at: Option<String>,
+    },
+    Cookies {
+        seq: u64,
+        items: Vec<ExportedCookie>,
+    },
+    /// 命令完成：`stats` 为采集统计，`data` 为命令专属结果（`ping` / `stop`）。
+    Done {
+        seq: u64,
+        id: String,
+        #[serde(default)]
+        stats: CollectStats,
+        #[serde(default)]
+        data: Value,
+        #[serde(default)]
+        partial_file: Option<String>,
+    },
+    Error {
+        seq: u64,
+        /// 命令行无法解析时 sidecar 回 `null`。
+        id: Option<String>,
+        code: SidecarErrorCode,
+        message: String,
+        #[serde(default)]
+        detail: Value,
+    },
+    OcrResult {
+        seq: u64,
+        id: String,
+        text: String,
+        #[serde(default)]
+        pages: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginState {
+    Ok,
+    Expired,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStatus {
+    Open,
+    Closed,
+    Unknown,
+}
+
+/// `error.code` 枚举（§9.6）；未知值不视为协议错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SidecarErrorCode {
+    CookieExpired,
+    VerifyPage,
+    LoginTimeout,
+    ChromeLaunchFailed,
+    ParseError,
+    Network,
+    Timeout,
+    Internal,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CollectStats {
+    pub collected: u32,
+    pub added: u32,
+    pub detail_fetched: u32,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ExportedCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub expires_at: Option<String>,
+}
+
+/// `done` 事件的响应部分。
+#[derive(Debug, Clone, Deserialize)]
+pub struct DoneOutcome {
+    #[serde(default)]
+    pub stats: CollectStats,
+    #[serde(default)]
+    pub data: Value,
+    pub partial_file: Option<String>,
+}
+
+/// `ping` 的 `done.data`。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PingResult {
+    pub pong: bool,
+    pub python: String,
+    pub worker_version: String,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+}
+
+/// sidecar 返回的 `error` 事件。M1 任务层按 `code` 映射到各 REST 错误码（`COOKIE_EXPIRED` 等）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarError {
+    pub code: SidecarErrorCode,
+    pub message: String,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+/// `desc` 上限（附录 B：≤ 200 KB）。
+pub const DESC_MAX_BYTES: usize = 200 * 1024;
+/// `raw` 上限（附录 B：≤ 64 KB，可裁剪）。
+pub const RAW_MAX_BYTES: usize = 64 * 1024;
+
+/// `jobs_batch.items[]`（附录 B 字段约束）。sidecar 输出不可信：逐项 [`JobItem::parse`]，
+/// 缺失必填或超长即拒绝该条，不影响同批其他条目。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct JobItem {
+    pub boss_job_id: String,
+    pub encrypt_job_id: String,
+    pub title: String,
+    pub company: String,
+    pub city: String,
+    pub district: String,
+    pub salary: String,
+    pub exp: String,
+    pub edu: String,
+    pub desc: String,
+    pub url: String,
+    pub security_id: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub welfare: Vec<String>,
+    pub brand: Brand,
+    pub hr: Hr,
+    pub live_status: LiveStatus,
+    #[serde(default)]
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Brand {
+    pub industry: String,
+    pub scale: String,
+    pub stage: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Hr {
+    pub name: String,
+    pub title: String,
+}
+
+impl JobItem {
+    /// 校验并解析单条岗位；错误文案说明被拒原因（用于任务日志）。
+    pub fn parse(v: &Value) -> Result<JobItem, String> {
+        let item: JobItem = serde_json::from_value(v.clone()).map_err(|e| format!("岗位项字段不合法：{e}"))?;
+        if item.boss_job_id.trim().is_empty() {
+            return Err("boss_job_id 不能为空".into());
+        }
+        if item.desc.len() > DESC_MAX_BYTES {
+            return Err(format!("desc 超过 {DESC_MAX_BYTES} 字节"));
+        }
+        if serde_json::to_vec(&item.raw).map_or(0, |b| b.len()) > RAW_MAX_BYTES {
+            return Err(format!("raw 超过 {RAW_MAX_BYTES} 字节"));
+        }
+        Ok(item)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 进程与环境
+// ---------------------------------------------------------------------------
+
+/// sidecar 程序位置：打包版 `<资源目录>/crawler/worker.exe`（PyInstaller，M1）或 `worker.py`；
+/// 开发态回退到仓库内 `crawler/worker.py`（`<资源目录>/../crawler`）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkerTarget {
+    Exe(PathBuf),
+    Script(PathBuf),
+}
+
+impl WorkerTarget {
+    pub fn locate(resource_dir: &Path) -> Option<Self> {
+        let exe = resource_dir.join("crawler").join("worker.exe");
+        if exe.is_file() {
+            return Some(WorkerTarget::Exe(exe));
+        }
+        [
+            Some(resource_dir.join("crawler").join("worker.py")),
+            resource_dir.parent().map(|p| p.join("crawler").join("worker.py")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .map(WorkerTarget::Script)
+    }
+}
+
+/// sidecar 专属环境：白名单继承 + 强制 UTF-8 / 行缓冲（Windows 管道默认本地代码页）。
+pub fn sidecar_env() -> BTreeMap<OsString, OsString> {
+    let mut out = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        if ENV_WHITELIST.iter().any(|w| k.to_string_lossy().eq_ignore_ascii_case(w)) {
+            out.insert(k, v);
+        }
+    }
+    out.insert("PYTHONUTF8".into(), "1".into());
+    out.insert("PYTHONIOENCODING".into(), "utf-8".into());
+    out.insert("PYTHONUNBUFFERED".into(), "1".into());
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunningInfo {
+    pub pid: Option<u32>,
+    pub started_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// 客户端
+// ---------------------------------------------------------------------------
+
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<DoneOutcome, AppError>>>>>;
+
+#[derive(Default)]
+struct Shared {
+    running: Option<RunningInfo>,
+    /// 退出原因（进程退出码 / 被终止 / 管道关闭）。
+    exit: Option<String>,
+    stderr_tail: VecDeque<String>,
+}
+
+/// 标记 sidecar 不可用：唤醒全部等待方（先于清空 `running`，避免等待方卡在超时）。
+fn mark_closed(shared: &Mutex<Shared>, pending: &Pending, reason: &str) {
+    let waiters: Vec<_> = pending.lock().expect("sidecar pending map poisoned").drain().map(|(_, tx)| tx).collect();
+    for tx in waiters {
+        let _ = tx.send(Err(AppError::sidecar_unavailable(reason)));
+    }
+    let mut s = shared.lock().expect("sidecar shared poisoned");
+    s.running = None;
+    if s.exit.is_none() {
+        s.exit = Some(reason.to_owned());
+    }
+}
+
+#[derive(Clone)]
+pub struct SidecarClient {
+    stdin: mpsc::Sender<String>,
+    events: broadcast::Sender<SidecarEvent>,
+    pending: Pending,
+    shared: Arc<Mutex<Shared>>,
+    protocol_errors: Arc<AtomicU64>,
+    /// `Some(reason)`：读端 EOF / 写端失败 / 进程退出，此后的命令立即失败。
+    closed: watch::Receiver<Option<String>>,
+    /// 置 `true` 让写任务关闭 stdin（sidecar 以 stdin EOF 退出）。
+    shutdown: watch::Sender<bool>,
+    /// 子进程句柄；退出监听与 `shutdown()` 轮流借用（`wait()` cancel-safe）。
+    child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
+}
+
+impl SidecarClient {
+    /// 未拉起进程的占位句柄（测试装配 / sidecar 缺失）：所有命令立即返回 `SIDECAR_UNAVAILABLE`。
+    pub fn detached() -> Self {
+        Self::start(tokio::io::empty(), tokio::io::sink(), None)
+    }
+
+    /// 接管 sidecar 的 stdout（读）与 stdin（写）。`running` 为 `None` 表示没有存活进程。
+    pub fn start<R, W>(read: R, write: W, running: Option<RunningInfo>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(64);
+        let (events_tx, _) = broadcast::channel(EVENT_CAPACITY);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let shared = Arc::new(Mutex::new(Shared { running, exit: None, stderr_tail: VecDeque::new() }));
+        let protocol_errors = Arc::new(AtomicU64::new(0));
+        let (closed_tx, closed_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // 读端：按字节读到 LF（JSON 字符串可含 U+2028 / U+2029，不能用按 Unicode 行分隔的读取器）
+        {
+            let (pending, shared, protocol_errors, events_tx, closed_tx_reader) =
+                (pending.clone(), shared.clone(), protocol_errors.clone(), events_tx.clone(), closed_tx.clone());
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(read);
+                let mut buf: Vec<u8> = Vec::with_capacity(4096);
+                let reason = loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) => break "sidecar 已关闭 stdout（进程退出）".to_owned(),
+                        Ok(_) => {}
+                        Err(e) => break format!("读取 sidecar stdout 失败：{e}"),
+                    }
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                    }
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let line = match std::str::from_utf8(&buf) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            protocol_errors.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    let event: SidecarEvent = match serde_json::from_str(line) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            protocol_errors.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(error = %e, line, "sidecar 输出无法解析");
+                            continue;
+                        }
+                    };
+                    let resolution = match &event {
+                        SidecarEvent::Done { id, stats, data, partial_file, .. } => Some((
+                            id.clone(),
+                            Ok(DoneOutcome { stats: *stats, data: data.clone(), partial_file: partial_file.clone() }),
+                        )),
+                        SidecarEvent::Error { id: Some(id), code, message, detail, .. } => {
+                            tracing::warn!(code = ?code, message, "sidecar error");
+                            Some((id.clone(), Err(sidecar_error(*code, message, detail))))
+                        }
+                        SidecarEvent::Error { code, message, .. } => {
+                            tracing::warn!(code = ?code, message, "sidecar error without id");
+                            None
+                        }
+                        SidecarEvent::Log { level, message, .. } => {
+                            tracing::debug!(target: "bossagent_backend::sidecar", level, message, "sidecar log");
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some((id, result)) = resolution {
+                        let waiter = pending.lock().expect("sidecar pending map poisoned").remove(&id);
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(result);
+                        }
+                    }
+                    let _ = events_tx.send(event);
+                };
+                mark_closed(&shared, &pending, &reason);
+                let _ = closed_tx_reader.send_replace(Some(reason));
+            });
+        }
+
+        // 写端：每条命令一次 write + flush；shutdown 或所有 Sender 释放时关闭 stdin
+        {
+            let (pending, shared, closed_tx_writer) = (pending.clone(), shared.clone(), closed_tx.clone());
+            tokio::spawn(async move {
+                let mut write = write;
+                loop {
+                    let line = tokio::select! {
+                        line = stdin_rx.recv() => match line {
+                            Some(l) => l,
+                            None => break,
+                        },
+                        _ = shutdown_rx.changed() => break,
+                    };
+                    let mut bytes = line.into_bytes();
+                    bytes.push(b'\n');
+                    if write.write_all(&bytes).await.is_err() || write.flush().await.is_err() {
+                        let reason = "写入 sidecar stdin 失败（进程已退出）".to_owned();
+                        mark_closed(&shared, &pending, &reason);
+                        let _ = closed_tx_writer.send_replace(Some(reason));
+                        return;
+                    }
+                }
+                // 关闭 stdin → sidecar 读到 EOF 后自行退出
+                let _ = write.shutdown().await;
+                drop(write);
+            });
+        }
+
+        Self {
+            stdin: stdin_tx,
+            events: events_tx,
+            pending,
+            shared,
+            protocol_errors,
+            closed: closed_rx,
+            shutdown: shutdown_tx,
+            child: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    /// 拉起 sidecar：`python worker.py`（或 PyInstaller 可执行文件），env 白名单，三个标准流均为管道。
+    pub async fn spawn(target: &WorkerTarget, python: &ToolReport, cwd: &Path) -> Result<Self, AppError> {
+        let mut cmd = match target {
+            WorkerTarget::Exe(exe) => tokio::process::Command::new(exe),
+            WorkerTarget::Script(script) => {
+                let python = python
+                    .path
+                    .as_deref()
+                    .filter(|_| python.found)
+                    .ok_or_else(|| AppError::sidecar_unavailable("未找到可用的 Python（需要 ≥ 3.10），请在环境页查看指引"))?;
+                let mut c = tokio::process::Command::new(python);
+                c.arg(script);
+                c
+            }
+        };
+        if cwd.is_dir() {
+            cmd.current_dir(cwd);
+        }
+        cmd.env_clear()
+            .envs(sidecar_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */);
+        let mut child = cmd.spawn().map_err(|e| AppError::sidecar_unavailable(format!("启动 sidecar 失败：{e}")))?;
+        let stdin = child.stdin.take().ok_or_else(|| AppError::internal("sidecar stdin 未创建"))?;
+        let stdout = child.stdout.take().ok_or_else(|| AppError::internal("sidecar stdout 未创建"))?;
+        let stderr = child.stderr.take().ok_or_else(|| AppError::internal("sidecar stderr 未创建"))?;
+        let running = RunningInfo { pid: child.id(), started_at: now_iso() };
+        let client = Self::start(stdout, stdin, Some(running));
+        *client.child.lock().await = Some(child);
+
+        // stderr 诊断：环形尾部 + 应用日志（不含协议）
+        {
+            let shared = client.shared.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "bossagent_backend::sidecar", "{line}");
+                    let mut s = shared.lock().expect("sidecar shared poisoned");
+                    s.stderr_tail.push_back(line);
+                    while s.stderr_tail.len() > STDERR_TAIL {
+                        s.stderr_tail.pop_front();
+                    }
+                }
+            });
+        }
+        // 退出监听：短轮询 `wait()`（cancel-safe），让 `shutdown()` 能在两次轮询之间拿到句柄
+        {
+            let (child, shared, pending) = (Arc::clone(&client.child), Arc::clone(&client.shared), Arc::clone(&client.pending));
+            tokio::spawn(async move {
+                let status = loop {
+                    let mut guard = child.lock().await;
+                    let Some(c) = guard.as_mut() else { break None };
+                    if let Ok(status) = tokio::time::timeout(Duration::from_millis(200), c.wait()).await {
+                        break status.ok();
+                    }
+                };
+                if let Some(status) = status {
+                    *child.lock().await = None;
+                    mark_closed(&shared, &pending, &format!("sidecar 进程退出：{status}"));
+                }
+            });
+        }
+        Ok(client)
+    }
+
+    /// 按资源目录定位 worker 并以环境检测到的 Python 拉起；Python / worker 缺失 → `SIDECAR_UNAVAILABLE`（不阻断服务）。
+    pub async fn start_for(paths: &Paths, python: &ToolReport) -> Result<Self, AppError> {
+        let target = WorkerTarget::locate(&paths.resource_dir)
+            .ok_or_else(|| AppError::sidecar_unavailable(format!("未找到 crawler/worker.py（资源目录 {}）", paths.resource_dir.display())))?;
+        Self::spawn(&target, python, &paths.home).await
+    }
+
+    pub fn running(&self) -> bool {
+        self.shared.lock().expect("sidecar shared poisoned").running.is_some()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.borrow().is_some()
+    }
+
+    pub fn protocol_errors(&self) -> u64 {
+        self.protocol_errors.load(Ordering::Relaxed)
+    }
+
+    /// 事件流（`log` / `progress` / …）；M1 任务层订阅。
+    pub fn subscribe(&self) -> broadcast::Receiver<SidecarEvent> {
+        self.events.subscribe()
+    }
+
+    /// 诊断信息（`GET /api/health` 与 `diagnostics`）：不含命令载荷。
+    pub fn diagnostics(&self) -> Value {
+        let s = self.shared.lock().expect("sidecar shared poisoned");
+        json!({
+            "running": s.running.is_some(),
+            "pid": s.running.as_ref().and_then(|r| r.pid),
+            "started_at": s.running.as_ref().map(|r| r.started_at.clone()),
+            "exit": s.exit,
+            "protocol_errors": self.protocol_errors.load(Ordering::Relaxed),
+            "stderr_tail": s.stderr_tail.iter().collect::<Vec<_>>(),
+        })
+    }
+
+    /// 发送命令并等待同 `id` 的 `done` / `error`。
+    pub async fn request(&self, cmd: SidecarCommand, timeout: Duration) -> Result<DoneOutcome, AppError> {
+        if let Some(reason) = self.closed.borrow().clone() {
+            return Err(AppError::sidecar_unavailable(reason));
+        }
+        if !self.running() {
+            return Err(AppError::sidecar_unavailable("Python sidecar 未运行"));
+        }
+        let id = cmd.id().ok_or_else(|| AppError::internal("该命令没有 id，不能等待响应"))?.to_owned();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("sidecar pending map poisoned").insert(id.clone(), tx);
+        let line = serde_json::to_string(&cmd).map_err(|e| AppError::internal(format!("序列化 sidecar 命令失败：{e}")))?;
+        if self.stdin.send(line).await.is_err() {
+            self.pending.lock().expect("sidecar pending map poisoned").remove(&id);
+            return Err(AppError::sidecar_unavailable("sidecar 命令通道已关闭"));
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(AppError::sidecar_unavailable("sidecar 等待通道被丢弃")),
+            Err(_) => {
+                self.pending.lock().expect("sidecar pending map poisoned").remove(&id);
+                Err(AppError::sidecar_unavailable(format!("sidecar 在 {} 秒内未响应", timeout.as_secs())))
+            }
+        }
+    }
+
+    /// 只发不等（`stop` 等）。没有存活进程时立即失败。
+    pub async fn send(&self, cmd: SidecarCommand) -> Result<(), AppError> {
+        if let Some(reason) = self.closed.borrow().clone() {
+            return Err(AppError::sidecar_unavailable(reason));
+        }
+        if !self.running() {
+            return Err(AppError::sidecar_unavailable("Python sidecar 未运行"));
+        }
+        let line = serde_json::to_string(&cmd).map_err(|e| AppError::internal(format!("序列化 sidecar 命令失败：{e}")))?;
+        self.stdin.send(line).await.map_err(|_| AppError::sidecar_unavailable("sidecar 命令通道已关闭"))
+    }
+
+    /// 存活探针：返回 sidecar 报告的 Python 版本与 worker 版本。
+    pub async fn ping(&self, env_keys: bool) -> Result<PingResult, AppError> {
+        let outcome = self.request(SidecarCommand::ping(env_keys), TIMEOUT_PING).await?;
+        serde_json::from_value(outcome.data).map_err(|e| AppError::internal(format!("ping 回包不合法：{e}")))
+    }
+
+    /// 有序停止：关闭 stdin → sidecar 读到 EOF 退出（≤ [`STOP_GRACE`]）→ kill。
+    pub async fn shutdown(&self) -> Result<(), AppError> {
+        let mut child = self.child.lock().await.take();
+        let _ = self.shutdown.send_replace(true);
+        if let Some(c) = child.as_mut()
+            && tokio::time::timeout(STOP_GRACE, c.wait()).await.is_err()
+        {
+            tracing::warn!("sidecar did not exit after stdin close; killing");
+            c.kill().await.map_err(|e| AppError::internal(format!("结束 sidecar 失败：{e}")))?;
+        }
+        // 进程已结束；读端 EOF 也会标记，这里立即唤醒仍在等待的请求
+        mark_closed(&self.shared, &self.pending, "sidecar 已停止");
+        Ok(())
+    }
+}
+
+fn sidecar_error(code: SidecarErrorCode, message: &str, detail: &Value) -> AppError {
+    AppError::internal(format!("sidecar 返回错误：{message}")).with_details(json!({ "code": code, "detail": detail }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_whitelist_has_no_runtime_token() {
+        let env = sidecar_env();
+        assert!(env.values().any(|v| v == "1"));
+        let names: Vec<String> = env.keys().map(|k| k.to_string_lossy().to_uppercase()).collect();
+        assert!(names.iter().any(|k| k == "PATH"), "继承 PATH");
+        assert!(!names.iter().any(|k| k.starts_with("BOSSAGENT")), "不得含 BossAgent 变量：{names:?}");
+    }
+
+    #[test]
+    fn worker_locates_repo_crawler_in_dev_layout() {
+        let paths = Paths::new(std::env::temp_dir(), Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("resources"));
+        assert!(matches!(WorkerTarget::locate(&paths.resource_dir), Some(WorkerTarget::Script(_))));
+        assert!(WorkerTarget::locate(Path::new("/definitely/missing")).is_none());
+    }
+
+    #[test]
+    fn error_codes_are_screaming_snake() {
+        for (text, code) in [
+            ("COOKIE_EXPIRED", SidecarErrorCode::CookieExpired),
+            ("CHROME_LAUNCH_FAILED", SidecarErrorCode::ChromeLaunchFailed),
+            ("PARSE_ERROR", SidecarErrorCode::ParseError),
+            ("SOMETHING_NEW", SidecarErrorCode::Unknown),
+        ] {
+            assert_eq!(serde_json::from_value::<SidecarErrorCode>(json!(text)).unwrap(), code);
+        }
+        assert_eq!(serde_json::to_value(SidecarErrorCode::LoginTimeout).unwrap(), json!("LOGIN_TIMEOUT"));
+    }
+}
