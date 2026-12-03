@@ -2,7 +2,8 @@
 //! closer 一律注入假实现（本机可能运行着用户自己的 Chrome，测试绝不结束真实进程）。
 //! 覆盖：空闲端口零延迟 → `Free`；未登记外部占用 → 409 `CDP_PORT_IN_USE{port,pid}`；已登记他方向 → 关闭并等端口释放 →
 //! `ClosedOther`；已登记本方向 → `Ours` 不关闭；登记 pid 与监听者不符 → 视为外部占用；关闭失败 / 端口未释放 → 409 且保留登记；
-//! 真实 closer 对非 `chrome.exe` 进程 / 端口不符的 pid 拒绝结束；`Browser.close` 只连本机端口；遗留 Chrome 按命令行识别后关闭并审计。
+//! 真实 closer 对非 `chrome.exe` 进程 / 端口不符的 pid 拒绝结束；`Browser.close` 只连本机端口；遗留 Chrome 按命令行识别后关闭并审计；
+//! `GET /api/health` 的 `chrome` 组件（2 s 探测缓存、登记信息）。
 
 mod common;
 
@@ -431,6 +432,59 @@ async fn legacy_chromes_are_closed_by_closer_and_audited() {
     assert!(found.is_empty(), "临时 HOME 下没有本应用的 Chrome：{found:?}");
     assert!(cdp::reconcile_startup(&st).await.is_empty());
     assert_eq!(audit_rows(&st, "chrome.cleanup").await.len(), 3, "无遗留实例时不写审计");
+}
+
+#[tokio::test]
+async fn health_reports_chrome_on_cdp_port_with_short_cache() {
+    use axum::http::Method;
+    let (_dir, st) = state();
+    let a = project_without_model(&st, "后端").await.id;
+    let chrome = fake_chrome(|port| version_json(port, "/devtools/browser/abc"), false).await;
+    let (port, ts) = (chrome.port.to_string(), bossagent_backend::util::now_iso());
+    st.db.with_conn(move |c| SettingsRepo::set(c, KEY_CDP_PORT, &port, &ts)).await.unwrap();
+
+    // 未登记的外部实例：reachable / pid 有值，registered=false
+    let (status, body) = common::mcp::rest(&st, Method::GET, "/api/health", None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let ch = &body["data"]["chrome"];
+    assert_eq!(ch["port"], json!(chrome.port));
+    assert_eq!(ch["reachable"], json!(true));
+    assert_eq!(ch["browser"], json!("Chrome/130.0.0.0"));
+    assert_eq!(ch["registered"], json!(false));
+    assert!(ch["project_id"].is_null());
+    #[cfg(windows)]
+    assert_eq!(ch["pid"], json!(std::process::id()));
+    assert_eq!(body["data"]["env"]["chrome"], json!("130.0.0.0-test"));
+
+    // 2 s 缓存：轮询不再打探测请求
+    let hits = chrome.hits.load(Ordering::SeqCst);
+    let (_, again) = common::mcp::rest(&st, Method::GET, "/api/health", None).await;
+    assert_eq!(again["data"]["chrome"]["port"], json!(chrome.port));
+    assert_eq!(chrome.hits.load(Ordering::SeqCst), hits, "缓存命中不应重新探测");
+
+    // 登记本方向实例（pid = 监听者）：registered / project_id 出现
+    st.browsers.register(BrowserInstance::new(chrome.port, std::process::id(), a, PROFILE));
+    let (_, body) = common::mcp::rest(&st, Method::GET, "/api/health", None).await;
+    let ch = &body["data"]["chrome"];
+    assert_eq!(ch["registered"], json!(true), "登记信息不依赖探测缓存");
+    assert_eq!(ch["project_id"], json!(a));
+
+    // 失效后重新探测；实例退出 → null
+    st.cdp_probe.invalidate();
+    let chrome_port = chrome.port;
+    chrome.stop();
+    wait_free(chrome_port).await;
+    let (_, body) = common::mcp::rest(&st, Method::GET, "/api/health", None).await;
+    assert!(body["data"]["chrome"].is_null(), "{}", body["data"]["chrome"]);
+}
+
+/// 等端口真正释放（abort 服务任务在下一次调度点生效）。
+async fn wait_free(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+        assert!(Instant::now() < deadline, "port {port} not released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// 测试结束（含 panic）时结束子进程。

@@ -56,6 +56,8 @@ pub struct AppState {
     /// 本机回环 HTTP 客户端（CDP `/json/version` 探测）：无代理、无重定向、无 cookie，1 s 超时。
     /// BOSS HTTPS 读请求另用 `zhipin` 的客户端。
     pub http: reqwest::Client,
+    /// CDP 探测缓存（`GET /api/health` 轮询，2 s）；预检不走缓存。
+    pub cdp_probe: Arc<crate::browser::cdp::ProbeCache>,
 }
 
 impl AppState {
@@ -89,6 +91,7 @@ impl AppState {
             browser_lock: BrowserLock::new(),
             browsers: Arc::new(BrowserInstances::new()),
             http: crate::zhipin::http::loopback_client(Duration::from_secs(1), Duration::from_millis(500)),
+            cdp_probe: Arc::new(crate::browser::cdp::ProbeCache::new(Duration::from_secs(2))),
         }
     }
 

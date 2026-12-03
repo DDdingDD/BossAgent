@@ -250,17 +250,31 @@ export interface EnvReport {
   node: EnvToolReport;
   pi: EnvToolReport;
   python: EnvToolReport;
+  chrome: EnvToolReport;
   all_ok: boolean;
+}
+
+/** CDP 端口上的 Chrome 实例（端口空闲时 health.chrome 为 null；探测结果缓存 2 s）。 */
+export interface ChromeHealth {
+  port: number;
+  /** `/json/version` 可用（Chrome DevTools）。 */
+  reachable: boolean;
+  /** 如 `Chrome/130.0.0.0`。 */
+  browser?: string | null;
+  pid: number | null;
+  /** 仅当实例已登记且监听者就是登记的 pid 时有值。 */
+  project_id: number | null;
+  registered: boolean;
 }
 
 export interface HealthResponse {
   db: 'ok' | 'error';
   pi: { status: PiStatus; model: string | null; pid: number | null; version: string | null; protocol_errors: number };
   sidecar: { running: boolean; pid: number | null; started_at: string | null; exit: unknown; protocol_errors: number; stderr_tail: string[] };
-  chrome: null;
+  chrome: ChromeHealth | null;
   chromedriver: null;
   breaker: null;
-  env: { node: string | null; pi: string | null; python: string | null };
+  env: { node: string | null; pi: string | null; python: string | null; chrome: string | null };
 }
 
 export interface AgentDiagnostics {

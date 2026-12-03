@@ -72,6 +72,15 @@ async fn enforces_host_and_origin_whitelist() {
 #[tokio::test]
 async fn health_has_expected_shape() {
     let (_d, st) = state();
+    // CDP 端口指向一个刚释放的端口：health 的 chrome 组件必须为 null（不依赖本机 9333 是否被占）
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let (port, ts) = (cdp_port.to_string(), bossagent_backend::util::now_iso());
+    st.db
+        .with_conn(move |c| bossagent_backend::storage::repos::settings::SettingsRepo::set(c, bossagent_backend::storage::repos::settings::KEY_CDP_PORT, &port, &ts))
+        .await
+        .unwrap();
     let resp = oneshot(app(st), request(Method::GET, "/api/health", headers(Some(TOKEN), HOST))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
@@ -81,8 +90,9 @@ async fn health_has_expected_shape() {
     assert_eq!(data["pi"]["status"], json!("idle"), "无方向时 Pi 为 idle：{data}");
     assert!(data["pi"]["pid"].is_null());
     assert_eq!(data["sidecar"]["running"], json!(false));
-    assert!(data["chrome"].is_null());
+    assert!(data["chrome"].is_null(), "CDP 端口空闲：{data}");
     assert_eq!(data["env"]["pi"], json!("1.6.0-test"));
+    assert_eq!(data["env"]["chrome"], json!("130.0.0.0-test"));
 }
 
 #[tokio::test]

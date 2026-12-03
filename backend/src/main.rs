@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
     let env_report = spawn_blocking(move || detect(pi_package_dir.as_deref()))
         .await
         .context("环境检测任务失败")?;
-    for tool in [&env_report.node, &env_report.pi, &env_report.python] {
+    for tool in [&env_report.node, &env_report.pi, &env_report.python, &env_report.chrome] {
         if let Some(hint) = &tool.hint {
             tracing::warn!(target: "bossagent_backend::env", "{hint}");
         }

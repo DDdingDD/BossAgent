@@ -1,14 +1,19 @@
-//! 环境检测：Node ≥ 22.19 · Pi 1.6.x · Python ≥ 3.10（ARCH §5.1 `env_detect`、§14.1）。
+//! 环境检测：Node ≥ 22.19 · Pi 1.6.x · Python ≥ 3.10 · Chrome 桌面版（ARCH §5.1 `env_detect`、§14.1）。
 //!
-//! 检测会同步执行子进程，调用方须经 `spawn_blocking`。Chrome / ChromeDriver 在 M1 / M4 加入。
+//! 检测会同步执行子进程，调用方须经 `spawn_blocking`。ChromeDriver 在 M4 加入。
+
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::json;
 
 use crate::agent::locate;
+use crate::process;
 
 pub const NODE_MIN: (u32, u32) = (22, 19);
 pub const PYTHON_MIN: (u32, u32) = (3, 10);
+/// Chrome 缺失时的指引（AC-09-1）。
+pub const CHROME_HINT: &str = "未找到 Chrome，请安装 Chrome 桌面版：https://www.google.com/chrome/";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolReport {
@@ -28,6 +33,7 @@ pub struct EnvReport {
     pub node: ToolReport,
     pub pi: ToolReport,
     pub python: ToolReport,
+    pub chrome: ToolReport,
     pub all_ok: bool,
 }
 
@@ -38,6 +44,7 @@ impl EnvReport {
             "node": self.node.version,
             "pi": self.pi.version,
             "python": self.python.version,
+            "chrome": self.chrome.version,
         })
     }
 }
@@ -70,12 +77,14 @@ pub fn detect(pi_package_dir: Option<&str>) -> EnvReport {
     let node = detect_node();
     let pi = detect_pi(pi_package_dir);
     let python = detect_python();
-    let all_ok = [&node, &pi, &python].iter().all(|r| r.found && r.hint.is_none());
+    let chrome = detect_chrome();
+    let all_ok = [&node, &pi, &python, &chrome].iter().all(|r| r.found && r.hint.is_none());
     EnvReport {
         checked_at: crate::util::now_iso(),
         node,
         pi,
         python,
+        chrome,
         all_ok,
     }
 }
@@ -147,6 +156,109 @@ fn detect_python() -> ToolReport {
     }
 }
 
+/// Chrome 桌面版：定位 `chrome.exe`（注册表 `App Paths` → 常见安装目录），版本取 `Application\<版本>\chrome.dll` 目录名，
+/// 取不到再用 PowerShell 读文件版本信息。
+fn detect_chrome() -> ToolReport {
+    chrome_report(chrome_executable().as_deref(), |path| chrome_version(path).or_else(|| chrome_file_version(path)))
+}
+
+/// 由定位结果与版本生成报告：找不到 → [`CHROME_HINT`]；找到但读不到版本 → `found` 且无 `version`。
+fn chrome_report(path: Option<&Path>, version: impl FnOnce(&Path) -> Option<String>) -> ToolReport {
+    match path {
+        Some(path) => ToolReport {
+            found: true,
+            version: version(path),
+            path: Some(path.display().to_string()),
+            hint: None,
+        },
+        None => missing(CHROME_HINT),
+    }
+}
+
+/// `chrome.exe` 路径：注册表 `App Paths\chrome.exe`（HKLM / HKCU）→ `%LOCALAPPDATA%` → Program Files / Program Files (x86)。
+fn chrome_executable() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        for root in ["HKLM", "HKCU"] {
+            let key = format!(r"{root}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe");
+            if let Some(text) = process::run_text(
+                process::hidden("reg").args(["query", &key, "/ve"]),
+                std::time::Duration::from_secs(5),
+            ) {
+                candidates.extend(reg_default_value(&text).map(PathBuf::from));
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join(r"Google\Chrome\Application\chrome.exe"));
+    }
+    for program_files in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = std::env::var_os(program_files) {
+            candidates.push(PathBuf::from(dir).join(r"Google\Chrome\Application\chrome.exe"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// `reg query <key> /ve` 输出中的默认值：`    (Default)    REG_SZ    C:\...\chrome.exe`。
+fn reg_default_value(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.contains("REG_SZ"))
+        .and_then(|l| l.split("REG_SZ").nth(1))
+        .map(|v| v.trim().trim_matches('"').to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// 版本目录名中取最高版本：`Application\<major.minor.build.patch>\chrome.dll` 必须存在。
+fn chrome_version(exe: &Path) -> Option<String> {
+    let mut best: Option<((u32, u32, u32, u32), String)> = None;
+    for entry in std::fs::read_dir(exe.parent()?).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join("chrome.dll").is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(parts) = parse_version_parts(&name) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(k, _)| parts > *k) {
+            best = Some((parts, name));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn parse_version_parts(version: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut it = version.split('.');
+    let a = it.next()?.parse().ok()?;
+    let b = it.next()?.parse().ok()?;
+    let c = it.next()?.parse().ok()?;
+    let d = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((a, b, c, d))
+}
+
+/// 文件版本信息（PowerShell `(Get-Item).VersionInfo.ProductVersion`，约 1 s；非 Windows 为 `None`）。
+fn chrome_file_version(exe: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = format!("(Get-Item -LiteralPath '{}').VersionInfo.ProductVersion", exe.display().to_string().replace('\'', "''"));
+        let text = process::run_text(
+            process::hidden("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]),
+            std::time::Duration::from_secs(15),
+        )?;
+        let version = text.lines().next()?.trim();
+        (!version.is_empty()).then(|| version.to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// `major.minor.patch`（允许前导 `v`）是否 ≥ `(major, minor)`；解析失败视为不满足。
 pub fn semver_ge(version: &str, major: u32, minor: u32) -> bool {
     parse_semver(version)
@@ -182,5 +294,50 @@ mod tests {
         let report = detect(None);
         eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
         assert!(report.node.found, "测试机需要 node");
+        assert_eq!(report.summary()["chrome"], json!(report.chrome.version));
+    }
+
+    #[test]
+    fn chrome_report_missing_and_found() {
+        let missing = chrome_report(None, |_| unreachable!("无路径不读版本"));
+        assert!(!missing.found && missing.version.is_none() && missing.path.is_none());
+        assert_eq!(missing.hint.as_deref(), Some(CHROME_HINT));
+
+        let found = chrome_report(Some(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")), |_| Some("130.0.6723.69".to_owned()));
+        assert!(found.found && found.hint.is_none());
+        assert_eq!(found.version.as_deref(), Some("130.0.6723.69"));
+        assert_eq!(found.path.as_deref(), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+
+        // 找到但读不到版本：仍算 found（版本未知不阻断）
+        let unknown = chrome_report(Some(Path::new(r"C:\chrome.exe")), |_| None);
+        assert!(unknown.found && unknown.version.is_none() && unknown.hint.is_none());
+    }
+
+    #[test]
+    fn reg_query_default_value_is_parsed() {
+        let text = "\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe\r\n    (Default)    REG_SZ    C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\r\n    Path    REG_SZ    C:\\Program Files\\Google\\Chrome\\Application\r\n\r\n";
+        assert_eq!(reg_default_value(text).as_deref(), Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert_eq!(reg_default_value("    (Default)    REG_SZ    \"D:\\Apps\\chrome.exe\"\r\n").as_deref(), Some(r"D:\Apps\chrome.exe"));
+        assert_eq!(reg_default_value("ERROR: The system was unable to find the specified registry key or value."), None);
+        assert_eq!(reg_default_value(""), None);
+    }
+
+    #[test]
+    fn chrome_version_picks_highest_version_dir_with_chrome_dll() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Application");
+        std::fs::create_dir_all(app.join("130.0.6723.69")).unwrap();
+        std::fs::write(app.join("130.0.6723.69").join("chrome.dll"), b"").unwrap();
+        // 更高版本目录但 chrome.dll 缺失（升级中途 / 残留）：不算
+        std::fs::create_dir_all(app.join("131.0.1.2")).unwrap();
+        std::fs::create_dir_all(app.join("Setup")).unwrap();
+        std::fs::write(app.join("chrome.exe"), b"").unwrap();
+        assert_eq!(chrome_version(&app.join("chrome.exe")).as_deref(), Some("130.0.6723.69"));
+
+        std::fs::write(app.join("131.0.1.2").join("chrome.dll"), b"").unwrap();
+        assert_eq!(chrome_version(&app.join("chrome.exe")).as_deref(), Some("131.0.1.2"));
+        assert!(chrome_version(&dir.path().join("nowhere").join("chrome.exe")).is_none());
+        assert!(parse_version_parts("130.0.6723").is_none() && parse_version_parts("130.0.6723.69.1").is_none());
+        assert_eq!(parse_version_parts("130.0.6723.69"), Some((130, 0, 6723, 69)));
     }
 }

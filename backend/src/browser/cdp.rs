@@ -82,6 +82,37 @@ pub struct LegacyChrome {
     pub profile_dir: PathBuf,
 }
 
+/// 探测结果缓存（`GET /api/health` 轮询用）：同一端口在 `ttl` 内直接复用上次结果，避免每次轮询都发 HTTP / netstat。
+#[derive(Debug)]
+pub struct ProbeCache {
+    ttl: Duration,
+    inner: std::sync::Mutex<Option<(Instant, u16, CdpProbe)>>,
+}
+
+impl ProbeCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self { ttl, inner: std::sync::Mutex::new(None) }
+    }
+
+    /// 缓存命中（同端口且未过期）则直接返回，否则 [`probe_cdp`] 并缓存。
+    pub async fn get(&self, http: &reqwest::Client, port: u16) -> CdpProbe {
+        if let Some((at, cached_port, probe)) = self.inner.lock().expect("probe cache poisoned").as_ref()
+            && *cached_port == port
+            && at.elapsed() < self.ttl
+        {
+            return probe.clone();
+        }
+        let probe = probe_cdp(http, port).await;
+        *self.inner.lock().expect("probe cache poisoned") = Some((Instant::now(), port, probe.clone()));
+        probe
+    }
+
+    /// 使缓存失效（关闭实例 / 设置变更后立即反映）。
+    pub fn invalidate(&self) {
+        *self.inner.lock().expect("probe cache poisoned") = None;
+    }
+}
+
 /// 设置项 `cdp.port`（1024–65535；未设置或非法 → 默认 9333）。
 pub async fn cdp_port(state: &AppState) -> u16 {
     state
@@ -441,6 +472,9 @@ where
             }
             Err(e) => tracing::warn!(port = inst.port, pid = inst.pid, error = %e, "chrome instance not closed"),
         }
+    }
+    if !closed.is_empty() {
+        state.cdp_probe.invalidate();
     }
     closed
 }

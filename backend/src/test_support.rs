@@ -53,6 +53,12 @@ pub fn make_state_with_config(cfg: EnvConfig, port: u16) -> AppState {
             path: None,
             hint: None,
         },
+        chrome: ToolReport {
+            found: true,
+            version: Some("130.0.0.0-test".into()),
+            path: None,
+            hint: None,
+        },
         all_ok: true,
     };
     let (shutdown, _rx) = Shutdown::channel();

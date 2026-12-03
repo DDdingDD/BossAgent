@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::ok;
 use crate::agent::models;
+use crate::browser::cdp;
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -19,7 +20,7 @@ pub async fn get_health(State(state): State<AppState>) -> Result<Json<Value>, Ap
         "db": if db_ok { "ok" } else { "error" },
         "pi": pi_health(&state).await,
         "sidecar": state.sidecar.diagnostics(),
-        "chrome": null,
+        "chrome": chrome_health(&state).await,
         "chromedriver": null,
         "breaker": null,
         "env": env.summary(),
@@ -33,4 +34,23 @@ async fn pi_health(state: &AppState) -> Value {
     v["status"] = json!(snap.status);
     v["model"] = json!(snap.model.as_ref().and_then(models::model_ref));
     v
+}
+
+/// Chrome 组件：CDP 端口上有实例时为 `{port, reachable, browser, pid, project_id, registered}`，
+/// 端口空闲为 `null`。探测走 2 s 缓存（`AppState::cdp_probe`）；`project_id` / `registered` 只在登记 pid 与监听者一致时成立。
+async fn chrome_health(state: &AppState) -> Value {
+    let port = cdp::cdp_port(state).await;
+    let probe = state.cdp_probe.get(&state.http, port).await;
+    if !probe.listening {
+        return Value::Null;
+    }
+    let registered = state.browsers.get(port).filter(|inst| Some(inst.pid) == probe.pid);
+    json!({
+        "port": port,
+        "reachable": probe.reachable,
+        "browser": probe.browser,
+        "pid": probe.pid,
+        "project_id": registered.as_ref().map(|inst| inst.project_id),
+        "registered": registered.is_some(),
+    })
 }
