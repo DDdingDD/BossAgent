@@ -1,0 +1,10 @@
+{"seq":1,"type":"log","level":"info","message":"开始采集：Rust × 上海"}
+{"seq":2,"type":"progress","keyword":"Rust","keyword_index":1,"keyword_total":2,"city":"上海","city_index":1,"city_total":1,"collected":12,"added":8}
+{"seq":3,"type":"jobs_batch","items":[{"boss_job_id":"a1b2…","encrypt_job_id":"a1b2…","title":"后端开发","company":"字节跳动","city":"上海","district":"杨浦","salary":"15K-25K·14薪","exp":"3-5年","edu":"本科","desc":"…JD 全文…","url":"https://www.zhipin.com/job_detail/a1b2….html","security_id":"…","skills":["Rust","Tokio"],"welfare":["五险一金"],"brand":{"industry":"互联网","scale":"10000人以上","stage":"已上市"},"hr":{"name":"张女士","title":"HR"},"live_status":"open","raw":{}}]}
+{"seq":4,"type":"login_state","state":"ok","cookie_expires_at":"2026-12-09T00:00:00+08:00"}
+{"seq":5,"type":"cookies","items":[{"name":"wt2","value":"…","domain":".zhipin.com","expires_at":"…"},{"name":"__zp_stoken__","value":"…","domain":".zhipin.com","expires_at":"…"}]}
+{"seq":6,"type":"done","id":"c3","stats":{"collected":56,"added":41,"detail_fetched":41,"stopped":false}}
+{"seq":7,"type":"error","id":"c3","code":"COOKIE_EXPIRED","message":"…"}
+{"seq":8,"type":"ocr_result","id":"c6","text":"…"}
+{"seq":9,"type":"done","id":"c1","data":{"pong":true,"python":"3.12.1","worker_version":"0.1.0"}}
+{"seq":10,"type":"done","id":"c4","data":{"stopped":true}}

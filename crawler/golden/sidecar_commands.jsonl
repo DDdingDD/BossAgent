@@ -1,0 +1,6 @@
+{"id":"c1","type":"ping"}
+{"id":"c2","type":"login","chrome_profile":"<path>","port":9333}
+{"id":"c3","type":"collect","chrome_profile":"<path>","port":9333,"keywords":["Rust","后端"],"cities":{"上海":101020100},"filters":{"position":"","jobType":"","salary":"405","experience":"104","degree":"","industry":"","scale":"","stage":""},"limits":{"new_job_target":40,"max_jobs":100,"max_scrolls":30},"existing_job_ids":["a1b2","c3d4"]}
+{"id":"c4","type":"stop"}
+{"id":"c5","type":"process_partial","file":"<path>/crawl_partial.json"}
+{"id":"c6","type":"ocr","file":"<path>/resume/raw.pdf","dpi":200}

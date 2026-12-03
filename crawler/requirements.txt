@@ -1,0 +1,7 @@
+# BossAgent Python sidecar 依赖（ARCH §2.3）。
+# M0 的 worker.py 只用标准库，以下均为 M1+ 采集 / 登录所需，M0 不安装。
+DrissionPage>=4.1
+# OCR（P1）：PyMuPDF + RapidOCR（ONNX）+ onnxruntime
+# pymupdf
+# rapidocr-onnxruntime
+# onnxruntime
