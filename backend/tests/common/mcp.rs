@@ -100,6 +100,25 @@ pub async fn create_project_via_rest(state: &AppState, name: &str) -> Value {
     body["data"].clone()
 }
 
+/// 等到任务终态且槽位、浏览器锁都已释放（15 s），返回终态 `TaskView` JSON。
+pub async fn wait_task_finished(state: &AppState, id: i64) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, body) = rest(state, Method::GET, &format!("/api/tasks/{id}"), None).await;
+        let status = body["data"]["status"].as_str().unwrap_or_default();
+        let terminal = matches!(status, "done" | "stopped" | "failed");
+        if terminal && state.tasks.current().is_none() && state.browser_lock.holder().is_none() {
+            return body["data"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "任务未在期限内结束：{body} / 当前 {:?}",
+            state.tasks.current().map(|t| t.status)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// 读方向的 `AGENTS.md`（`<HOME>/projects/p_<id>/AGENTS.md`）。
 pub fn agents_md(home: &Path, project_id: i64) -> String {
     std::fs::read_to_string(home.join("projects").join(format!("p_{project_id}")).join("AGENTS.md")).expect("read AGENTS.md")

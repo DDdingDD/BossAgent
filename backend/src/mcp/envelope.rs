@@ -5,6 +5,7 @@
 //! `isError:true` 返回，避免 Pi 把"需要确认"当作成功结果继续推进。
 
 use rmcp::model::{CallToolResult, ContentBlock};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::confirm::Ticket;
@@ -23,6 +24,15 @@ pub fn result(body: Value, is_error: bool) -> CallToolResult {
 
 pub fn ok(data: Value) -> CallToolResult {
     result(json!({ "ok": true, "data": data }), false)
+}
+
+/// 领域视图（`TaskView` / `LoginStateView` 等普通结构体）直接作为 `data`，与 REST 返回同一形态。
+/// 序列化失败按 `INTERNAL` 信封返回而不是 panic。
+pub fn ok_view<T: Serialize>(view: T) -> Result<CallToolResult, CallToolResult> {
+    match serde_json::to_value(view) {
+        Ok(data) => Ok(ok(data)),
+        Err(e) => Err(err(&AppError::internal(format!("视图序列化失败：{e}")))),
+    }
 }
 
 pub fn err(e: &AppError) -> CallToolResult {

@@ -1,19 +1,31 @@
 //! `update_project_config` 两阶段写闭环（PRD F-02-02 / ARCH §8.5、§9.4）：Agent 友好参数（城市名 / 中文标签 → 代码）、
 //! 预览契约与缺项警告；pending / 参数不符 / 拒绝 / 被取代 均不落库；用户批准后重放才生效并同步 AGENTS.md；审计齐全。
 //! 等价表达（城市名 vs `{城市名: 城市码}`）指纹相同；Pi 运行中更新 → 配置落库但 AGENTS.md 推迟到下次启动。
+//!
+//! `request_login` / `get_login_state`（PRD F-02-01 / F-09-03）：预览说明端口与时限且从不拉起任务；用户批准后重放才经
+//! `tasks::login::start_login` 启动登录任务（假 sidecar + BOSS mock，`cdp.port` 指向空闲端口，不碰真实 Chrome）；
+//! `get_login_state` 与 REST `GET /api/login-state` 同一视图；队列被占时重放 → `TASK_RUNNING` 且票据作废。
 
 mod common;
 
+use std::sync::Arc;
+
 use axum::http::{Method, StatusCode};
 use bossagent_backend::agent::PiStatus;
+use bossagent_backend::storage::repos::settings::KEY_CDP_PORT;
+use bossagent_backend::tasks::queue::{TaskKind, TaskStatus};
+use bossagent_backend::test_support::make_state;
 use serde_json::{json, Value};
 
 use common::mcp::{
-    agents_md, call, connect, create_project_via_rest, next_event, pi_token, replay_args, rest, spawn_mock_server, spawn_server,
+    agents_md, bind, call, connect, create_project_via_rest, next_event, pi_token, replay_args, rest, serve, spawn_mock_server,
+    spawn_server, wait_task_finished, TOKEN,
 };
-use common::{has_node, project, wait_pi_crashed, wait_status};
+use common::{boss_mock, fake_sidecar, has_node, launch_fake_task, finish_fake_task, project, wait_pi_crashed, wait_status};
 
 const TOOL: &str = "update_project_config";
+const LOGIN_TOOL: &str = "request_login";
+const STATE_TOOL: &str = "get_login_state";
 
 /// 票据校验失败信封里的字段路径列表。
 fn fields(env: &Value) -> Vec<String> {
@@ -320,4 +332,205 @@ async fn update_is_deferred_while_pi_runs() {
     let after = agents_md(server.dir.path(), p.id);
     assert!(after.contains("- 关键词：Rust\n- 城市：上海"), "{after}");
     st.pi.stop(st).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// request_login / get_login_state
+// ---------------------------------------------------------------------------
+
+/// 预览契约：没有业务参数，impact 说明端口与 10 分钟时限；未登录、未绑定、无任务 → 无警告。
+#[tokio::test]
+async fn request_login_preview_reject_and_supersede_never_launch() {
+    let server = spawn_server().await;
+    let st = &server.state;
+    let p = project(st, "后端").await;
+    let mut events = st.bus.subscribe();
+    let client = connect(server.port, &pi_token(st, p.id)).await.unwrap();
+
+    let (is_error, env, text) = call(&client, LOGIN_TOOL, json!({})).await;
+    assert_eq!(is_error, Some(true));
+    assert_eq!(env, text);
+    assert_eq!(env["code"], json!("CONFIRMATION_REQUIRED"));
+    assert_eq!(env["requiresConfirmation"], json!(true));
+    let id = env["confirmationId"].as_str().unwrap().to_owned();
+    uuid::Uuid::parse_str(&id).unwrap();
+    let preview = &env["preview"];
+    assert_eq!(preview["action"], json!(LOGIN_TOOL));
+    assert_eq!(preview["title"], json!("登录 BOSS 直聘"));
+    assert_eq!(preview["target"], json!({ "project_id": p.id, "name": "后端" }));
+    assert_eq!(preview["params"], json!({}));
+    let impact = preview["impact"].as_str().unwrap();
+    // 默认 CDP 端口 9333；时限与轮询口径与 PRD 一致；明确不绕过安全验证
+    for part in ["Chrome", "CDP 端口 9333", "10 分钟", "每 3 秒", "绑定统一账号", "不会绕过"] {
+        assert!(impact.contains(part), "impact 缺少「{part}」：{impact}");
+    }
+    assert_eq!(preview["warnings"], json!([]));
+    let created = next_event(&mut events, "confirmation.created");
+    assert_eq!(created.project_id, Some(p.id));
+    assert_eq!(created.payload["preview"]["action"], json!(LOGIN_TOOL));
+
+    // pending 重放 → NOT_APPROVED；非法 id → GONE；都不签发新票据、不启动任务
+    let (is_error, env, _) = call(&client, LOGIN_TOOL, json!({ "confirmation_id": id })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_NOT_APPROVED")));
+    let (is_error, env, _) = call(&client, LOGIN_TOOL, json!({ "confirmation_id": "abc" })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_GONE")));
+
+    // 第二次预览取代第一次；批准旧票据 → 410
+    let (_, env, _) = call(&client, LOGIN_TOOL, json!({})).await;
+    let second = env["confirmationId"].as_str().unwrap().to_owned();
+    assert_ne!(second, id);
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{id}/approve"), None).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+
+    // 用户拒绝（带原因）→ 重放 410 且带原因
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{second}/reject"), Some(&json!({ "reason": "我自己在浏览器登录" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (is_error, env, _) = call(&client, LOGIN_TOOL, json!({ "confirmation_id": second })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_GONE")));
+    assert_eq!(env["details"]["reason"], json!("我自己在浏览器登录"));
+
+    // 始终没有任务行、队列空闲；审计：两次签发 + 拒绝，没有 consume
+    let (_, body) = rest(st, Method::GET, "/api/tasks", None).await;
+    assert_eq!(body["data"]["items"], json!([]));
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+    let rows = st.audit.list(None, 50).await.unwrap();
+    let issued = rows
+        .iter()
+        .filter(|r| r.action == "confirmation.issue" && r.detail_json.as_deref().is_some_and(|d| d.contains(LOGIN_TOOL)))
+        .count();
+    assert_eq!(issued, 2);
+    assert!(!rows.iter().any(|r| r.action == "confirmation.consume"), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.action == "confirmation.reject" && r.detail_json.as_deref().is_some_and(|d| d.contains("我自己在浏览器登录"))),
+        "{rows:?}"
+    );
+}
+
+/// 登录闭环装配：假 sidecar + BOSS mock（缺省 userId 42）+ 空闲 CDP 端口；服务与测试共用同一份 state。
+/// `Fake` 必须活到测试结束（drop 会终止脚本任务）。
+struct LoginFixture {
+    server: common::mcp::Server,
+    project_id: i64,
+    cdp_port: u16,
+    boss: Arc<boss_mock::BossMock>,
+    _fake: fake_sidecar::Fake,
+}
+
+async fn login_server(steps: Vec<fake_sidecar::Step>) -> LoginFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, port) = bind().await;
+    let mut state = make_state(dir.path(), Some(TOKEN), Some(5173), port);
+    let cdp_port = boss_mock::free_port().await;
+    boss_mock::set_setting(&state, KEY_CDP_PORT, &cdp_port.to_string()).await;
+    let (boss, zhipin) = boss_mock::spawn_boss(vec![]).await;
+    state.zhipin = Arc::new(zhipin);
+    let fake = fake_sidecar::spawn(steps);
+    *state.sidecar.write().await = fake.client.clone();
+    // 领域函数建方向：不拉起 Pi（登录与 Pi 无关）
+    let project_id = project(&state, "后端").await.id;
+    let server = serve(dir, state, listener);
+    LoginFixture { server, project_id, cdp_port, boss, _fake: fake }
+}
+
+/// 用户批准后重放 → 登录任务真正启动并完成绑定；`get_login_state` 前后与 REST 视图一致；完成后预览给出「已登录 / 已绑定」提示。
+#[tokio::test]
+async fn request_login_approved_replay_runs_login_task_and_get_login_state_reflects_it() {
+    let expires = "2027-01-10T00:00:00+08:00";
+    let f = login_server(fake_sidecar::login_ok_steps(Some(expires))).await;
+    let st = &f.server.state;
+    let client = connect(f.server.port, &pi_token(st, f.project_id)).await.unwrap();
+    let rest_state_uri = format!("/api/login-state?project_id={}", f.project_id);
+
+    // 登录前：missing、无 Chrome 实例；MCP 与 REST 同一视图
+    let (is_error, env, _) = call(&client, STATE_TOOL, json!({})).await;
+    assert_eq!(is_error, Some(false), "{env}");
+    let (_, rest_body) = rest(st, Method::GET, &rest_state_uri, None).await;
+    assert_eq!(env["data"], rest_body["data"]);
+    assert_eq!(env["data"]["status"], json!("missing"));
+    assert_eq!(env["data"]["browser"], json!(null));
+    assert_eq!(env["data"]["can_collect"], json!(false));
+
+    // 预览 → 批准 → 重放：返回 running 任务视图（与 REST 启动走同一领域函数），impact 带实际端口
+    let (_, env, _) = call(&client, LOGIN_TOOL, json!({})).await;
+    assert_eq!(env["code"], json!("CONFIRMATION_REQUIRED"));
+    assert_eq!(env["preview"]["warnings"], json!([]));
+    assert!(env["preview"]["impact"].as_str().unwrap().contains(&format!("CDP 端口 {}", f.cdp_port)));
+    let id = env["confirmationId"].as_str().unwrap().to_owned();
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{id}/approve"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (is_error, env, _) = call(&client, LOGIN_TOOL, json!({ "confirmation_id": id })).await;
+    assert_eq!(is_error, Some(false), "{env}");
+    let view = &env["data"];
+    assert_eq!(view["kind"], json!("login"));
+    assert_eq!(view["project_id"], json!(f.project_id));
+    assert_eq!(view["status"], json!("running"));
+    assert_eq!(view["params"], json!({ "port": f.cdp_port, "reuse_instance": false }));
+    let task_id = view["id"].as_i64().unwrap();
+    // 一次性消费：同一票据再次重放 → 410（不会启动第二个任务）
+    let (is_error, env, _) = call(&client, LOGIN_TOOL, json!({ "confirmation_id": id })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_GONE")));
+
+    // 完成：done + 绑定 userId 42（getUserInfo 恰好一次）；登录态 available，实例为假 sidecar 报告的 pid
+    let done = wait_task_finished(st, task_id).await;
+    assert_eq!(done["status"], json!("done"));
+    assert_eq!(done["stats"]["account_id"], json!(42));
+    assert_eq!(done["stats"]["cookie_expires_at"], json!(expires));
+    assert_eq!(f.boss.hits(), 1);
+    let (is_error, env, _) = call(&client, STATE_TOOL, json!({})).await;
+    assert_eq!(is_error, Some(false), "{env}");
+    let state = &env["data"];
+    assert_eq!(state["status"], json!("available"));
+    assert_eq!(state["account_id"], json!(42));
+    assert_eq!(state["account_bound"], json!(true));
+    assert_eq!(state["cookie_expires_at"], json!(expires));
+    assert_eq!((state["cookie_in_memory"].clone(), state["can_collect"].clone()), (json!(true), json!(true)));
+    assert_eq!(state["browser"]["pid"], json!(fake_sidecar::FAKE_PID));
+    assert_eq!(state["browser"]["port"], json!(f.cdp_port));
+    let (_, rest_body) = rest(st, Method::GET, &rest_state_uri, None).await;
+    assert_eq!(env["data"], rest_body["data"]);
+
+    // 审计：签发 / 批准 / 消费 / 账号绑定；cookie 值不进审计与日志文件
+    let rows = st.audit.list(None, 50).await.unwrap();
+    for action in ["confirmation.issue", "confirmation.approve", "confirmation.consume", "account.bind"] {
+        assert!(rows.iter().any(|r| r.action == action), "missing audit {action}");
+    }
+    fake_sidecar::assert_no_secrets_everywhere(st);
+
+    // 已登录 + 已绑定：再次预览给出两条提示（仍签发票据，由用户决定）
+    let (_, env, _) = call(&client, LOGIN_TOOL, json!({})).await;
+    assert_eq!(env["code"], json!("CONFIRMATION_REQUIRED"));
+    let warnings = env["preview"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("已处于登录态"));
+    assert!(warnings[1].as_str().unwrap().contains("账号 42"));
+}
+
+/// 队列被占（已有任务在跑）：预览提示；批准后重放 → `TASK_RUNNING`（与 REST 同一错误），票据作废，不新增任务行。
+#[tokio::test]
+async fn request_login_replay_with_busy_queue_is_task_running_and_consumes_ticket() {
+    let f = login_server(vec![]).await;
+    let st = &f.server.state;
+    let client = connect(f.server.port, &pi_token(st, f.project_id)).await.unwrap();
+    let (slot, _rx, running) = launch_fake_task(st, f.project_id, TaskKind::Login).await;
+
+    let (_, env, _) = call(&client, LOGIN_TOOL, json!({})).await;
+    assert_eq!(env["code"], json!("CONFIRMATION_REQUIRED"));
+    let warnings = env["preview"]["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("任务正在运行")), "{warnings:?}");
+    let id = env["confirmationId"].as_str().unwrap().to_owned();
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{id}/approve"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (is_error, env, _) = call(&client, LOGIN_TOOL, json!({ "confirmation_id": id })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("TASK_RUNNING")));
+    assert_eq!(env["details"]["current"]["id"], json!(running.id));
+    assert_eq!(env["requiresConfirmation"], json!(null));
+    // 票据已消费：不能等任务结束后再用；没有新任务行，也没有调用 BOSS
+    assert!(st.confirm.list_open(None).is_empty());
+    let (_, body) = rest(st, Method::GET, &format!("/api/tasks?project_id={}", f.project_id), None).await;
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"]["items"][0]["id"], json!(running.id));
+    assert_eq!(f.boss.hits(), 0);
+    finish_fake_task(st, slot, running.id, TaskStatus::Done, None).await;
 }

@@ -200,3 +200,31 @@ async fn script(write: Write, seq: Arc<AtomicU64>, id: String, steps: Vec<Step>,
 fn done_event(id: &str, data: &Value) -> Value {
     json!({ "type": "done", "id": id, "stats": { "collected": 0, "added": 0, "detail_fetched": 0, "stopped": data["stopped"] == json!(true) }, "data": data })
 }
+
+/// 剧本里出现过的全部 cookie 值（断言「值不进日志 / 审计」时搜索）。
+pub const SECRETS: [&str; 4] = [SECRET_WT2, SECRET_STOKEN, SECRET_BST, "STAT-VALUE"];
+
+/// 审计 JSONL 文件 + 全部任务日志文件的文本合集（断言「cookie 值不落盘」用）。
+pub fn persisted_texts(state: &bossagent_backend::state::AppState) -> String {
+    let mut all = std::fs::read_to_string(state.paths.home.join("logs").join("agent-audit.log")).unwrap_or_default();
+    let projects = state.paths.home.join("projects");
+    if let Ok(entries) = std::fs::read_dir(&projects) {
+        for entry in entries.flatten() {
+            let logs = entry.path().join("logs").join("tasks");
+            if let Ok(files) = std::fs::read_dir(&logs) {
+                for file in files.flatten() {
+                    all.push_str(&std::fs::read_to_string(file.path()).unwrap_or_default());
+                }
+            }
+        }
+    }
+    all
+}
+
+/// 审计 JSONL 文件 + 全部任务日志文件都不含剧本 cookie 值（DB 只存到期时间与账号，桶本身驻内存）。
+pub fn assert_no_secrets_everywhere(state: &bossagent_backend::state::AppState) {
+    let text = persisted_texts(state);
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "cookie 值 {secret} 泄漏到审计 / 任务日志文件");
+    }
+}

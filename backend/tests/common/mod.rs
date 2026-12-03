@@ -1,7 +1,9 @@
 //! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、状态等待）；MCP 相关见 [`mcp`]；WebSocket 客户端见 [`ws`]；
-//! 假 sidecar（`tokio::io::simplex` 脚本化回放）见 [`fake_sidecar`]；假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]。
+//! 假 sidecar（`tokio::io::simplex` 脚本化回放）见 [`fake_sidecar`]；BOSS wapi mock 与设置键小工具见 [`boss_mock`]；
+//! 假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]。
 #![allow(dead_code)]
 
+pub mod boss_mock;
 pub mod fake_sidecar;
 pub mod mcp;
 pub mod ws;

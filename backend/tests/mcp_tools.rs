@@ -1,9 +1,9 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 4（读 / 写注解、`confirmation_id` 可选）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 6（读 / 写注解、`confirmation_id` 可选）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
-//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` 的闭环见 `mcp_collection.rs`。
+//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` 的闭环见 `mcp_collection.rs`。
 
 mod common;
 
@@ -46,7 +46,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 4);
+    assert_eq!(listed.tools.len(), 6);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -90,6 +90,29 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!(cities["anyOf"][0]["type"], json!("array"), "{cities}");
     assert_eq!(cities["anyOf"][1]["type"], json!("object"), "{cities}");
 
+    // 写工具 `request_login`：方向由令牌决定、没有业务参数，只有可选 confirmation_id；非破坏性（登录不改动平台数据）
+    let request_login = by_name("request_login");
+    let annotations = request_login.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("登录 BOSS 直聘"));
+    assert!(request_login.description.as_deref().unwrap().contains("confirmation_id"));
+    let schema = &request_login.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 1, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+
+    // 读工具 `get_login_state`：Pi token 不带参数；外部 token 可指定 project_id
+    let get_login_state = by_name("get_login_state");
+    let annotations = get_login_state.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert_eq!(annotations.title.as_deref(), Some("BOSS 登录状态"));
+    let schema = &get_login_state.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 1, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+
     // 成功信封：structuredContent 与 content[0].text 相同
     let (is_error, env, text) = call(&client, "list_projects", json!({})).await;
     assert_eq!(is_error, Some(false));
@@ -122,6 +145,24 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")));
     let (is_error, env, _) = call(&ext, "update_project_config", json!({ "keywords": ["Rust"] })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")));
+    let (is_error, env, _) = call(&ext, "request_login", json!({})).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")));
+
+    // `get_login_state` 同样遵守读规则：外部 token 必须显式 project_id；未登录方向的视图与 REST 一致
+    let (is_error, env, _) = call(&ext, "get_login_state", json!({})).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
+    let (is_error, env, _) = call(&ext, "get_login_state", json!({ "project_id": 1 })).await;
+    assert_eq!(is_error, Some(false));
+    assert_eq!(env["data"], json!({
+        "project_id": 1, "status": "missing", "account_id": null, "account_bound": false,
+        "cookie_expires_at": null, "cookie_in_memory": false, "can_collect": false,
+        "message": env["data"]["message"].clone(), "browser": null,
+    }));
+    let (is_error, env, _) = call(&client, "get_login_state", json!({})).await;
+    assert_eq!((is_error, env["data"]["status"].clone()), (Some(false), json!("missing")));
+    let (is_error, env, _) = call(&client, "get_login_state", json!({ "project_id": 1 })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
+
     let (is_error, env, _) = call(&ext, "list_projects", json!({})).await;
     assert_eq!((is_error, env["ok"].clone()), (Some(false), json!(true)));
 

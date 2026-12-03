@@ -1,8 +1,10 @@
-//! `collection` 工具组（PRD §4.2、F-02-02）：`update_project_config`（写，两阶段确认）。
+//! `collection` 工具组（PRD §4.2、F-02-02、ARCH §9.4）：
+//! `update_project_config`（写，两阶段确认）、`request_login`（写，两阶段确认）、`get_login_state`（读）。
 //!
 //! 配置更新复用 REST 的领域函数 `rest::update_project_config`（PATCH 合并 + 字段级校验 + 同步 AGENTS.md）。
 //! 面向 Agent 的参数比 REST 更友好：城市可直接给城市名、筛选项可直接给中文标签，工具内解析成代码，
-//! 解析结果既是票据参数（指纹）也是领域函数的输入。登录 / 采集工具在后续提交加入本组。
+//! 解析结果既是票据参数（指纹）也是领域函数的输入。登录工具同样只复用 `tasks::login` 的领域函数，
+//! 与 REST `POST /api/tasks/login` / `GET /api/login-state` 同一套行为。采集工具在后续提交加入本组。
 
 use std::collections::BTreeMap;
 
@@ -16,13 +18,17 @@ use uuid::Uuid;
 
 use super::preview_action;
 use crate::api::rest::projects::{self as rest, ProjectView};
+use crate::browser::cdp;
 use crate::error::{AppError, ErrorCode};
 use crate::jobs::config::{self, FieldError};
 use crate::mcp::envelope;
 use crate::mcp::{announce_resolved, AUDIT_CONSUME};
+use crate::tasks::login;
+use crate::zhipin::cookies::LoginStatus;
 use crate::zhipin::{cities, filters};
 
 pub const ACTION_UPDATE_PROJECT_CONFIG: &str = "update_project_config";
+pub const ACTION_REQUEST_LOGIN: &str = "request_login";
 
 /// `update_project_config` 参数：只传需要修改的字段，其余沿用已保存值。
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -118,6 +124,22 @@ pub struct BlacklistPatch {
     pub companies: Option<Vec<String>>,
 }
 
+/// `request_login` 参数：方向由令牌作用域决定（写工具不接受 project_id），没有业务参数。
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct RequestLoginParams {
+    /// 首次调用留空以获取预览；用户在 UI 批准后，携带返回的 confirmationId 重放才会启动登录任务
+    pub confirmation_id: String,
+}
+
+/// `get_login_state` 参数。
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct GetLoginStateParams {
+    /// 仅外部只读 token 可显式指定方向；方向 token 必须留空
+    pub project_id: Option<i64>,
+}
+
 #[tool_router(router = collection_router, vis = "pub")]
 impl super::BossAgentMcp {
     #[tool(
@@ -160,6 +182,55 @@ impl super::BossAgentMcp {
         let view = ProjectView::new(&project, &self.state.paths.home, current);
         Ok(envelope::ok(rest::view_with_agents_md(view, agents_md)))
     }
+
+    #[tool(
+        name = "request_login",
+        description = "发起 BOSS 直聘登录：弹出 Chrome（或复用本方向已打开的实例）打开登录页，用户需在 10 分钟内完成扫码或手机号登录；后台每 3 秒确认一次登录态，超时则任务失败。登录成功后读取账号并绑定统一账号（已绑定其他账号时拒绝，不换绑）。两阶段确认：首次调用返回 requiresConfirmation 预览；用户在 UI 批准后，携带 confirmation_id 重放才会启动登录任务并返回任务视图。",
+        annotations(title = "登录 BOSS 直聘", read_only_hint = false, destructive_hint = false)
+    )]
+    async fn request_login(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<RequestLoginParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let scope = self.scope(&ctx)?;
+        let project_id = scope.resolve_write().map_err(|e| envelope::err(&e))?;
+        // 没有业务参数：票据参数固定为空对象，重放只认 confirmation_id
+        let params = json!({});
+
+        if p.confirmation_id.trim().is_empty() {
+            return Ok(self.preview_request_login(project_id, &params).await);
+        }
+
+        let id: Uuid = p.confirmation_id.trim().parse().map_err(|_| {
+            envelope::err(&AppError::confirmation(ErrorCode::ConfirmationGone, "confirmation_id 不是合法的票据 id"))
+        })?;
+        let ticket = self
+            .state
+            .confirm
+            .consume(id, &scope, ACTION_REQUEST_LOGIN, project_id, None, &params)
+            .map_err(|e| envelope::err(&e))?;
+        announce_resolved(&self.state, AUDIT_CONSUME, &ticket, "consumed", "ok", json!({})).await;
+
+        let view = login::start_login(&self.state, project_id).await.map_err(|e| envelope::err(&e))?;
+        envelope::ok_view(view)
+    }
+
+    #[tool(
+        name = "get_login_state",
+        description = "读取当前方向的 BOSS 直聘登录状态：available / refresh_recommended / expired / missing，以及 Cookie 到期时间、是否仅在内存、统一账号是否已绑定、本方向的 Chrome 实例。missing 或 expired 时先 request_login（需要用户确认）。",
+        annotations(title = "BOSS 登录状态", read_only_hint = true)
+    )]
+    async fn get_login_state(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<GetLoginStateParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let scope = self.scope(&ctx)?;
+        let project_id = scope.resolve_read(p.project_id).map_err(|e| envelope::err(&e))?;
+        let view = login::login_state_view(&self.state, project_id).await.map_err(|e| envelope::err(&e))?;
+        envelope::ok_view(view)
+    }
 }
 
 impl super::BossAgentMcp {
@@ -199,6 +270,39 @@ impl super::BossAgentMcp {
             "warnings": warnings,
         });
         preview_action(&self.state, ACTION_UPDATE_PROJECT_CONFIG, project_id, None, params, preview).await
+    }
+
+    /// 预览阶段：说明将弹出 Chrome 与 10 分钟时限；已登录 / 已绑定账号 / 有任务在跑只作提示，
+    /// 不在预览里硬拒（批准时状态可能已变，重放由 `start_login` 兜底校验）。
+    async fn preview_request_login(&self, project_id: i64, params: &Value) -> CallToolResult {
+        let project = match self.state.require_project(project_id).await {
+            Ok(p) => p,
+            Err(e) => return envelope::err(&e),
+        };
+        let port = cdp::cdp_port(&self.state).await;
+        let mut warnings = Vec::new();
+        if let Ok(state) = login::login_state_view(&self.state, project_id).await {
+            if state.status == LoginStatus::Available {
+                warnings.push("当前方向已处于登录态，通常无需重新登录".to_owned());
+            }
+            if let Some(account_id) = state.account_id {
+                warnings.push(format!("统一账号已绑定（账号 {account_id}）；登录其他账号将被拒绝，不会换绑"));
+            }
+        }
+        if let Some(current) = self.state.tasks.current() {
+            warnings.push(format!("「{}」任务正在运行，批准后登录任务可能因占用而无法启动", current.kind.label()));
+        }
+        let preview = json!({
+            "action": ACTION_REQUEST_LOGIN,
+            "title": "登录 BOSS 直聘",
+            "target": { "project_id": project_id, "name": project.name },
+            "params": params,
+            "impact": format!(
+                "将弹出 Chrome（CDP 端口 {port}，窗口 1440×900）并打开 BOSS 直聘登录页，请在 10 分钟内完成扫码或手机号登录；后台每 3 秒确认一次登录态，期间采集等其他浏览器任务会被拒绝。登录成功后读取账号并绑定统一账号；遇到安全验证页会暂停并提示，不会绕过。"
+            ),
+            "warnings": warnings,
+        });
+        preview_action(&self.state, ACTION_REQUEST_LOGIN, project_id, None, params, preview).await
     }
 }
 
