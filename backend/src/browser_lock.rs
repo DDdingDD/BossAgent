@@ -139,6 +139,14 @@ impl LockGuard {
         &self.owner
     }
 
+    /// 回填任务 id（ADR-023 时序：锁先于 `tasks` 行获取，行插入后才能知道 id），`BROWSER_BUSY.details.holder.task_id` 随之可读。
+    pub fn set_task_id(&mut self, task_id: i64) {
+        self.owner.task_id = Some(task_id);
+        if let Some(slot) = self.lock.state.lock().expect("browser lock poisoned").as_mut() {
+            slot.task_id = Some(task_id);
+        }
+    }
+
     /// 续租：把租约到期改为「现在 + `lease_secs` 秒」（登录任务体每 60 s 调用一次）。只影响诊断与提示。
     pub fn renew(&mut self, lease_secs: i64) {
         let until = Owner::deadline(lease_secs);

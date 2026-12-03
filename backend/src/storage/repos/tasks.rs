@@ -84,6 +84,14 @@ impl TaskRepo {
         conn.execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![id, status])
     }
 
+    /// 置为 `stopping`，但只在行仍为活动状态时（停止请求与任务体写终态并发时不得覆盖终态）；返回影响行数。
+    pub fn mark_stopping(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
+        conn.execute(
+            "UPDATE tasks SET status = 'stopping' WHERE id = ?1 AND status IN ('queued', 'running', 'stopping')",
+            params![id],
+        )
+    }
+
     /// 写入终态（`done` / `stopped` / `failed`）：统计、错误与结束时间一并落库。
     #[allow(clippy::too_many_arguments)]
     pub fn finish(

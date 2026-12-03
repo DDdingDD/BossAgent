@@ -1,16 +1,18 @@
-//! 任务 REST（ARCH §9.2「任务」）：当前 / 历史 / 事件补偿 / 日志增量 / 停止。
+//! 任务 REST（ARCH §9.2「任务」）：启动登录 · 登录状态 · 当前 / 历史 / 事件补偿 / 日志增量 / 停止。
 //!
-//! 启动登录 / 采集任务的端点随执行器加入。应用关闭不在任务端点（`POST /api/system/shutdown`，ADR-023）：
+//! 采集任务的启动端点随采集执行器加入。应用关闭不在任务端点（`POST /api/system/shutdown`，ADR-023）：
 //! `POST /tasks/current/stop` 只停止当前任务，空闲时幂等返回，绝不关闭应用。
 
 use axum::extract::{Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use super::{ok, query_project_id, query_u64, Id};
+use super::{ok, query_i64, query_project_id, query_u64, Id, JsonBody};
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::storage::repos::projects::Project;
+use crate::tasks::login;
 use crate::tasks::logs::LogLine;
 use crate::tasks::service::{self, StopOutcome, TaskView};
 
@@ -22,12 +24,14 @@ pub const LOGS_MAX: u64 = 2000;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tasks", get(list))
+        .route("/tasks/login", post(start_login))
         .route("/tasks/current", get(current))
-        .route("/tasks/current/stop", axum::routing::post(stop_current))
+        .route("/tasks/current/stop", post(stop_current))
         .route("/tasks/events", get(events))
         .route("/tasks/{id}", get(get_one))
         .route("/tasks/{id}/logs", get(logs))
-        .route("/tasks/{id}/stop", axum::routing::post(stop_by_id))
+        .route("/tasks/{id}/stop", post(stop_by_id))
+        .route("/login-state", get(login_state))
 }
 
 fn query_in_range(v: Option<&Value>, default: u64, max: u64, name: &str) -> Result<u64, AppError> {
@@ -36,6 +40,18 @@ fn query_in_range(v: Option<&Value>, default: u64, max: u64, name: &str) -> Resu
         Some(raw) => query_u64(raw)
             .filter(|n| (1..=max).contains(n))
             .ok_or_else(|| AppError::validation(format!("{name} 必须是 1–{max} 的整数"))),
+    }
+}
+
+/// 请求体里可选的 `project_id`（缺省 / null → 当前方向；给了则必须是正整数且方向存在）。
+async fn body_project(state: &AppState, body: &Value) -> Result<Project, AppError> {
+    let project_id = match body.get("project_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(query_i64(v).filter(|id| *id > 0).ok_or_else(|| AppError::validation("project_id 必须是正整数"))?),
+    };
+    match project_id {
+        Some(id) => state.require_project(id).await,
+        None => state.require_current_project().await,
     }
 }
 
@@ -48,10 +64,28 @@ async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<J
     Ok(ok(json!({ "items": items })))
 }
 
-/// `GET /tasks/current`：`{task, latest_seq, login_state}`。`login_state` 随统一账号（后续提交）填充。
+/// `POST /tasks/login` `{}`（可选 `project_id`）：启动登录任务（ADR-023 时序），返回 `running` 视图。
+/// 503 `SIDECAR_UNAVAILABLE` · 409 `TASK_RUNNING` · 409 `BROWSER_BUSY` · 409 `CDP_PORT_IN_USE`。
+async fn start_login(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let project = body_project(&state, &body).await?;
+    Ok(ok(login::start_login(&state, project.id).await?))
+}
+
+/// `GET /login-state?project_id=`：方向登录状态（PRD F-09-03）；缺省当前方向，未选择方向 → 404。
+async fn login_state(State(state): State<AppState>, Query(q): Query<Value>) -> Result<Json<Value>, AppError> {
+    let project_id = query_project_id(&q)?;
+    let project = match project_id {
+        Some(id) => state.require_project(id).await?,
+        None => state.require_current_project().await?,
+    };
+    Ok(ok(login::login_state_view(&state, project.id).await?))
+}
+
+/// `GET /tasks/current`：`{task, latest_seq, login_state}`；`login_state` 为当前方向的登录状态视图，未选择方向为 `null`。
 async fn current(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
     let task = service::current_view(&state).await?;
-    Ok(ok(json!({ "task": task, "latest_seq": state.task_events.latest_seq(), "login_state": null })))
+    let login_state = login::current_login_state(&state).await?;
+    Ok(ok(json!({ "task": task, "latest_seq": state.task_events.latest_seq(), "login_state": login_state })))
 }
 
 /// `GET /tasks/events?since=<seq>`：全局任务事件补偿；`events_complete=false` 表示更早事件已淘汰，

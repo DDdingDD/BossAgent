@@ -1,7 +1,8 @@
 //! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、状态等待）；MCP 相关见 [`mcp`]；WebSocket 客户端见 [`ws`]；
-//! 假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]。
+//! 假 sidecar（`tokio::io::simplex` 脚本化回放）见 [`fake_sidecar`]；假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]。
 #![allow(dead_code)]
 
+pub mod fake_sidecar;
 pub mod mcp;
 pub mod ws;
 
@@ -15,7 +16,7 @@ use bossagent_backend::storage::repos::projects::Project;
 use bossagent_backend::storage::repos::settings::{project_model_key, SettingsRepo, KEY_PI_PACKAGE_DIR};
 use bossagent_backend::storage::repos::tasks::{TaskRepo, TaskRow};
 use bossagent_backend::tasks::events::TaskEnvelope;
-use bossagent_backend::tasks::queue::{Progress, RunningTask, TaskInfo, TaskKind, TaskSlot, TaskStatus};
+use bossagent_backend::tasks::queue::{TaskKind, TaskSlot, TaskStatus};
 use bossagent_backend::tasks::service;
 use bossagent_backend::test_support::make_state;
 use serde_json::{json, Value};
@@ -214,25 +215,8 @@ pub async fn launch_fake_task(state: &AppState, project_id: i64, kind: TaskKind)
     let slot = state.tasks.reserve().expect("reserve slot");
     let project = state.require_project(project_id).await.expect("project");
     let queued = service::enqueue(state, &project, kind, json!({})).await.expect("enqueue");
-    let rx = state.tasks.launch(
-        &slot,
-        RunningTask::new(TaskInfo {
-            id: queued.id,
-            kind,
-            project_id,
-            status: TaskStatus::Running,
-            started_at: queued.started_at.clone().unwrap_or_default(),
-            progress: Progress::default(),
-        }),
-    );
-    let (id, running) = (queued.id, TaskStatus::Running.as_str());
-    state
-        .db
-        .with_conn(move |c| TaskRepo::set_status(c, id, running))
-        .await
-        .expect("set running");
+    let rx = service::launch(state, &slot, &queued, kind).await;
     let row = service::require_task(state, queued.id).await.expect("reload task");
-    service::publish_update(state, &service::task_view(state, row.clone()));
     (slot, rx, row)
 }
 

@@ -132,7 +132,8 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = state.pi.stop(&state).await {
         tracing::warn!(error = %e, "pi stop failed during shutdown");
     }
-    if let Err(e) = state.sidecar.shutdown().await {
+    // 写锁：退出期间不再允许 ensure_sidecar 重新拉起
+    if let Err(e) = state.sidecar.write().await.shutdown().await {
         tracing::warn!(error = %e, "sidecar stop failed during shutdown");
     }
     // 关闭本应用启动的 Chrome（只结束已登记的 pid，ARCH §4.4）

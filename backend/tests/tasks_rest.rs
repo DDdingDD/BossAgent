@@ -103,7 +103,10 @@ async fn rest_exposes_current_history_logs_and_events() {
     assert_eq!(status, StatusCode::OK);
     assert!(body["data"]["task"].is_null());
     assert!(body["data"]["latest_seq"].is_u64());
-    assert!(body["data"]["login_state"].is_null(), "登录态随统一账号加入");
+    // 当前方向的登录状态视图：从未登录 → missing；无已登记 Chrome → browser null
+    assert_eq!(body["data"]["login_state"]["status"], json!("missing"));
+    assert_eq!(body["data"]["login_state"]["project_id"], json!(pid));
+    assert!(body["data"]["login_state"]["browser"].is_null());
     let (status, body) = rest(st, Method::GET, "/api/tasks", None).await;
     assert_eq!((status, body["data"]["items"].clone()), (StatusCode::OK, json!([])));
     let since = st.task_events.latest_seq();

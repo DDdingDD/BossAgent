@@ -21,6 +21,7 @@ use crate::api::rest::query_project_id;
 use crate::bus::{Envelope, KIND_PI_STATE};
 use crate::state::AppState;
 use crate::tasks::events::{TaskEnvelope, KIND_TASK_SNAPSHOT};
+use crate::tasks::login::{self, LoginStateView};
 use crate::tasks::service::{self, TaskView};
 use crate::util::now_iso;
 
@@ -61,10 +62,11 @@ fn snapshot_envelope(state: &AppState, extra: Option<(u64, &'static str)>) -> En
     Envelope { seq: state.bus.latest_seq(), project_id: snap.project_id, kind: KIND_PI_STATE.to_owned(), ts: now_iso(), payload }
 }
 
-/// `/ws/tasks` 快照帧：`payload = {current, latest_seq, login_state[, lagged, hint]}`。`login_state` 随统一账号（后续提交）填充。
-fn task_snapshot(state: &AppState, current: Option<TaskView>, extra: Option<(u64, &'static str)>) -> TaskEnvelope {
+/// `/ws/tasks` 快照帧：`payload = {current, latest_seq, login_state[, lagged, hint]}`。
+/// `login_state` 为当前方向的登录状态视图（未选择方向 / 读取失败 → `null`）。
+fn task_snapshot(state: &AppState, current: Option<TaskView>, login_state: Option<LoginStateView>, extra: Option<(u64, &'static str)>) -> TaskEnvelope {
     let seq = state.task_events.latest_seq();
-    let mut payload = json!({ "current": current, "latest_seq": seq, "login_state": null });
+    let mut payload = json!({ "current": current, "latest_seq": seq, "login_state": login_state });
     if let Some((lagged, hint)) = extra {
         payload["lagged"] = json!(lagged);
         payload["hint"] = json!(hint);
@@ -78,6 +80,17 @@ async fn current_or_none(state: &AppState) -> Option<TaskView> {
         Ok(current) => current,
         Err(e) => {
             tracing::warn!(error = %e, "task snapshot: current task unavailable");
+            None
+        }
+    }
+}
+
+/// 当前方向登录状态；读取失败按 `None` 处理并记日志（同上）。
+async fn login_state_or_none(state: &AppState) -> Option<LoginStateView> {
+    match login::current_login_state(state).await {
+        Ok(login_state) => login_state,
+        Err(e) => {
+            tracing::warn!(error = %e, "task snapshot: login state unavailable");
             None
         }
     }
@@ -151,13 +164,17 @@ pub async fn agent_stream(socket: WebSocket, state: AppState, project_id: Option
 pub async fn tasks_stream(socket: WebSocket, state: AppState) {
     let mut rx = state.task_events.subscribe();
     let current = current_or_none(&state).await;
+    let login_state = login_state_or_none(&state).await;
     relay(
         socket,
         &mut rx,
-        task_snapshot(&state, current, None),
+        task_snapshot(&state, current, login_state, None),
         |n| {
             let state = state.clone();
-            async move { task_snapshot(&state, current_or_none(&state).await, Some((n, "resync"))) }
+            async move {
+                let login_state = login_state_or_none(&state).await;
+                task_snapshot(&state, current_or_none(&state).await, login_state, Some((n, "resync")))
+            }
         },
         |_| true,
     )

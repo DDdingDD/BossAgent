@@ -19,7 +19,7 @@ pub async fn get_health(State(state): State<AppState>) -> Result<Json<Value>, Ap
     Ok(ok(json!({
         "db": if db_ok { "ok" } else { "error" },
         "pi": pi_health(&state).await,
-        "sidecar": state.sidecar.diagnostics(),
+        "sidecar": state.sidecar.read().await.diagnostics(),
         "chrome": chrome_health(&state).await,
         "chromedriver": null,
         "breaker": null,

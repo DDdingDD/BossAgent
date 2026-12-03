@@ -23,13 +23,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::agent::pi_proc::ENV_WHITELIST;
 use crate::config::Paths;
 use crate::env_detect::ToolReport;
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
 use crate::util::now_iso;
 
 /// `ping` 响应超时（sidecar 已就绪时应毫秒级返回）。
 pub const TIMEOUT_PING: Duration = Duration::from_secs(10);
 /// `stop` 后等待 sidecar 自行退出的宽限，超时则 kill。
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
+/// 任务体发出 `stop` 后等待 sidecar 回 `done{stopped:true}` 的期限（ARCH §8.3），超时判 `STOP_TIMEOUT` 并重启 sidecar。
+pub const STOP_REPLY_DEADLINE: Duration = Duration::from_secs(15);
+/// sidecar 报 `LOGIN_TIMEOUT` 时的用户提示。
+pub const LOGIN_TIMEOUT_MESSAGE: &str = "BOSS 登录超时：10 分钟内未完成登录，请重新发起";
 /// stderr 环形尾部行数。
 const STDERR_TAIL: usize = 200;
 const EVENT_CAPACITY: usize = 256;
@@ -137,6 +141,9 @@ pub enum SidecarEvent {
     LoginState {
         seq: u64,
         state: LoginState,
+        /// Chrome 进程 pid（`pending` 时由 sidecar 给出，Rust 据此登记实例；旧 golden 无此字段）。
+        #[serde(default)]
+        pid: Option<u32>,
         #[serde(default)]
         cookie_expires_at: Option<String>,
     },
@@ -173,9 +180,11 @@ pub enum SidecarEvent {
     },
 }
 
+/// 登录态事件：`pending` = Chrome 已附着 / 启动、等待用户登录（带 `pid`）；`ok` / `expired` 为探针结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginState {
+    Pending,
     Ok,
     Expired,
     Unknown,
@@ -715,13 +724,88 @@ impl SidecarClient {
     }
 }
 
+/// sidecar `error` → [`AppError`]（任务层映射，ARCH §9.2 / §9.6）：`COOKIE_EXPIRED` / `VERIFY_PAGE` / `LOGIN_TIMEOUT`
+/// 用各自的 409 码，其余按 `INTERNAL`（500）。`details.code` 保留 sidecar 原码，`details.task_code` 是任务终态
+/// `tasks.error_code`（见 [`task_error_code`]），`details.detail` 原样透传（sidecar 输出不可信，调用方按需取用）。
 fn sidecar_error(code: SidecarErrorCode, message: &str, detail: &Value) -> AppError {
-    AppError::internal(format!("sidecar 返回错误：{message}")).with_details(json!({ "code": code, "detail": detail }))
+    let message = message.trim();
+    let mut err = match code {
+        SidecarErrorCode::CookieExpired => AppError::cookie_expired(),
+        SidecarErrorCode::VerifyPage => AppError::with_code(ErrorCode::VerifyPage),
+        SidecarErrorCode::LoginTimeout => AppError::new(ErrorCode::LoginRequired, LOGIN_TIMEOUT_MESSAGE),
+        _ => AppError::internal(if message.is_empty() {
+            format!("sidecar 返回错误（{code:?}）")
+        } else {
+            format!("sidecar 返回错误：{message}")
+        }),
+    };
+    if !matches!(code, SidecarErrorCode::Internal | SidecarErrorCode::Unknown) && !message.is_empty() && !err.message.contains(message) {
+        err.message = format!("{}（{message}）", err.message);
+    }
+    err.details = json!({ "code": code, "task_code": task_error_code(code), "detail": detail });
+    err
+}
+
+/// sidecar 错误码 → 任务终态 `tasks.error_code`（ARCH §9.2 列表）；未知码按 `INTERNAL`。
+pub fn task_error_code(code: SidecarErrorCode) -> &'static str {
+    match code {
+        SidecarErrorCode::CookieExpired => "COOKIE_EXPIRED",
+        SidecarErrorCode::VerifyPage => "VERIFY_PAGE",
+        SidecarErrorCode::LoginTimeout => "LOGIN_TIMEOUT",
+        SidecarErrorCode::ChromeLaunchFailed => "CHROME_LAUNCH_FAILED",
+        SidecarErrorCode::ParseError => "PARSE_ERROR",
+        SidecarErrorCode::Network => "NETWORK",
+        SidecarErrorCode::Timeout => "TIMEOUT",
+        SidecarErrorCode::Internal | SidecarErrorCode::Unknown => "INTERNAL",
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_errors_map_to_api_codes_and_task_codes() {
+        let e = sidecar_error(SidecarErrorCode::CookieExpired, "探针失败", &json!({ "step": "probe" }));
+        assert_eq!(e.code, ErrorCode::CookieExpired);
+        assert_eq!((e.details["code"].as_str(), e.details["task_code"].as_str()), (Some("COOKIE_EXPIRED"), Some("COOKIE_EXPIRED")));
+        assert_eq!(e.details["detail"], json!({ "step": "probe" }));
+        assert!(e.message.ends_with("（探针失败）"), "{}", e.message);
+
+        let e = sidecar_error(SidecarErrorCode::VerifyPage, "", &Value::Null);
+        assert_eq!((e.code, e.code.http_status()), (ErrorCode::VerifyPage, axum::http::StatusCode::CONFLICT));
+        assert_eq!(e.details["task_code"], "VERIFY_PAGE");
+        let e = sidecar_error(SidecarErrorCode::LoginTimeout, "", &Value::Null);
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::LoginRequired, LOGIN_TIMEOUT_MESSAGE));
+        assert_eq!(e.details["task_code"], "LOGIN_TIMEOUT");
+
+        for (code, task) in [
+            (SidecarErrorCode::ChromeLaunchFailed, "CHROME_LAUNCH_FAILED"),
+            (SidecarErrorCode::ParseError, "PARSE_ERROR"),
+            (SidecarErrorCode::Network, "NETWORK"),
+            (SidecarErrorCode::Timeout, "TIMEOUT"),
+            (SidecarErrorCode::Internal, "INTERNAL"),
+            (SidecarErrorCode::Unknown, "INTERNAL"),
+        ] {
+            let e = sidecar_error(code, "boom", &Value::Null);
+            assert_eq!(e.code, ErrorCode::Internal, "{code:?}");
+            assert_eq!(e.details["task_code"], task, "{code:?}");
+            assert!(e.message.contains("boom"), "{code:?}");
+        }
+        let e = sidecar_error(SidecarErrorCode::Internal, "   ", &Value::Null);
+        assert!(e.message.contains("Internal"), "{}", e.message);
+    }
+
+    #[test]
+    fn login_state_parses_pending_with_pid_and_defaults() {
+        let ev: SidecarEvent = serde_json::from_value(json!({"seq":1,"type":"login_state","state":"pending","pid":4242})).unwrap();
+        assert!(matches!(ev, SidecarEvent::LoginState { state: LoginState::Pending, pid: Some(4242), cookie_expires_at: None, .. }));
+        // golden 形状：无 pid 仍可解析
+        let ev: SidecarEvent = serde_json::from_value(json!({"seq":4,"type":"login_state","state":"ok","cookie_expires_at":"2026-12-09T00:00:00+08:00"})).unwrap();
+        assert!(matches!(ev, SidecarEvent::LoginState { state: LoginState::Ok, pid: None, cookie_expires_at: Some(_), .. }));
+        assert_eq!(serde_json::to_value(LoginState::Pending).unwrap(), json!("pending"));
+        assert_eq!(STOP_REPLY_DEADLINE, Duration::from_secs(15));
+    }
 
     #[test]
     fn env_whitelist_has_no_runtime_token() {

@@ -53,7 +53,9 @@ async fn stream_starts_with_snapshot_then_forwards_updates_and_logs() {
     assert_eq!(first["seq"], json!(latest));
     assert_eq!(first["payload"]["latest_seq"], json!(latest));
     assert!(first["payload"]["current"].is_null());
-    assert!(first["payload"]["login_state"].is_null());
+    // 快照带当前方向的登录状态视图（从未登录 → missing）
+    assert_eq!(first["payload"]["login_state"]["status"], json!("missing"));
+    assert_eq!(first["payload"]["login_state"]["project_id"], json!(pid));
 
     // 2. 入队（queued）→ 启动（running）→ 日志：按序到达，信封带 task_id / project_id / status
     let (_slot, _cancel, row) = launch_fake_task(st, pid, TaskKind::Login).await;

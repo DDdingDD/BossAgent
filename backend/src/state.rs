@@ -43,8 +43,11 @@ pub struct AppState {
     pub agent_tokens: Arc<TokenRegistry>,
     /// 同一时刻唯一的 Pi 进程及其状态机（ARCH §6.9）。
     pub pi: PiManager,
-    /// Python sidecar 句柄（常驻；未拉起时所有命令返回 `SIDECAR_UNAVAILABLE`）。
-    pub sidecar: SidecarClient,
+    /// Python sidecar 句柄（常驻；未拉起时所有命令返回 `SIDECAR_UNAVAILABLE`）。任务启动前经
+    /// [`crate::tasks::service::ensure_sidecar`] 检查，未运行 / 已关闭时重新拉起并整体替换（故用读写锁）。
+    pub sidecar: Arc<RwLock<SidecarClient>>,
+    /// 任务体时限：登录硬上限 · `stop` 确认期限 · 租约续期间隔（测试可缩短）。
+    pub task_limits: crate::tasks::service::TaskLimits,
     /// 串行任务队列：同一时刻最多一个登录 / 采集任务（ARCH §8.2）。
     pub tasks: Arc<TaskQueue>,
     /// 全局任务事件总线（`/ws/tasks`、`GET /api/tasks/events`，ARCH §8.1）。
@@ -90,7 +93,8 @@ impl AppState {
             confirm: Arc::new(ConfirmationStore::new()),
             agent_tokens: Arc::new(TokenRegistry::new()),
             pi: PiManager::new(),
-            sidecar,
+            sidecar: Arc::new(RwLock::new(sidecar)),
+            task_limits: crate::tasks::service::TaskLimits::default(),
             tasks: Arc::new(TaskQueue::new()),
             task_events: Arc::new(TaskEventBus::new()),
             task_logs: Arc::new(TaskLogs::new()),

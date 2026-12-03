@@ -276,16 +276,16 @@ async fn health_reports_running_sidecar_once_spawned() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let mut state = mock_state(dir.path(), "ready").await;
-    assert!(!state.sidecar.running());
+    let state = mock_state(dir.path(), "ready").await;
+    assert!(!state.sidecar.read().await.running());
     let paths = bossagent_backend::config::Paths::new(dir.path(), Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("resources"));
-    state.sidecar = SidecarClient::start_for(&paths, &python).await.expect("start_for");
-    assert!(state.sidecar.running());
+    *state.sidecar.write().await = SidecarClient::start_for(&paths, &python).await.expect("start_for");
+    assert!(state.sidecar.read().await.running());
     let direct = health::get_health(axum::extract::State(state.clone())).await.unwrap();
     assert_eq!(direct.0["data"]["sidecar"]["running"], json!(true));
-    let ping = state.sidecar.ping(false).await.unwrap();
+    let ping = state.sidecar.read().await.ping(false).await.unwrap();
     assert!(ping.pong);
-    state.sidecar.shutdown().await.unwrap();
+    state.sidecar.read().await.shutdown().await.unwrap();
     let direct = health::get_health(axum::extract::State(state.clone())).await.unwrap();
     assert_eq!(direct.0["data"]["sidecar"]["running"], json!(false));
 
