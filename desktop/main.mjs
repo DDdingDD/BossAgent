@@ -19,7 +19,7 @@ const isPackaged = app.isPackaged;
 const TOKEN_HEADER = 'X-BossAgent-Token';
 const HEALTH_INTERVAL_MS = 250;
 const HEALTH_ATTEMPTS = 80; // 250 ms × 80 = 20 s
-const STOP_TIMEOUT_MS = 2500; // POST /api/tasks/current/stop
+const STOP_TIMEOUT_MS = 2500; // POST /api/system/shutdown
 const BACKEND_EXIT_GRACE_MS = 8000; // Rust 停 Pi ≤ 5 s + sidecar ≤ 3 s，之后 taskkill 兜底
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -434,11 +434,12 @@ async function devVerify() {
   if (process.env.BOSSAGENT_DEV_VERIFY_QUIT === '1') app.quit();
 }
 
-// 关闭序列（ARCH §7.1、PRD §6.8）：POST /api/tasks/current/stop → Rust 自行停 Pi / sidecar 并刷日志 → 超时则 taskkill 进程树。
+// 关闭序列（ARCH §7.1、PRD §6.8、ADR-023）：POST /api/system/shutdown → Rust 自行停 Pi / sidecar 并刷日志 → 超时则 taskkill 进程树。
+// （`POST /api/tasks/current/stop` 只停当前任务，不关应用，不能用于退出。）
 async function stopBackend() {
   if (!backend || backend.exitCode !== null) return;
   try {
-    await fetch(`${backendUrl}/api/tasks/current/stop`, {
+    await fetch(`${backendUrl}/api/system/shutdown`, {
       method: 'POST',
       headers: { [TOKEN_HEADER]: runtimeToken },
       signal: AbortSignal.timeout(STOP_TIMEOUT_MS),

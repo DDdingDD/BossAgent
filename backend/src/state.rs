@@ -131,7 +131,7 @@ impl AppState {
     }
 }
 
-/// 优雅关闭信号：`POST /api/tasks/current/stop` 与 Ctrl+C 共用（ARCH §7.1）。
+/// 优雅关闭信号：`POST /api/system/shutdown` 与 Ctrl+C 共用（ARCH §7.1、ADR-023）。停止任务不经过这里。
 #[derive(Clone)]
 pub struct Shutdown {
     tx: watch::Sender<bool>,

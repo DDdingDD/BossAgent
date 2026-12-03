@@ -1,7 +1,7 @@
 //! 任务 REST（ARCH §9.2「任务」）：当前 / 历史 / 事件补偿 / 日志增量 / 停止。
 //!
-//! 启动登录 / 采集任务的端点随执行器加入。`POST /tasks/current/stop` 目前仍触发应用优雅关闭（M0 口径），
-//! 拆分为 `POST /api/system/shutdown` 在下一提交完成（ADR-023，D1）。
+//! 启动登录 / 采集任务的端点随执行器加入。应用关闭不在任务端点（`POST /api/system/shutdown`，ADR-023）：
+//! `POST /tasks/current/stop` 只停止当前任务，空闲时幂等返回，绝不关闭应用。
 
 use axum::extract::{Query, State};
 use axum::routing::get;
@@ -99,11 +99,9 @@ async fn stop_by_id(State(state): State<AppState>, Id(id): Id) -> Result<Json<Va
     Ok(ok(outcome))
 }
 
-/// `POST /tasks/current/stop`：M0 口径——优雅关闭整个应用（停 Pi / sidecar、刷日志、退出）；
-/// Electron 随后仍按协议 `taskkill` 兜底。改为「只停当前任务」见下一提交（D1）。
+/// `POST /tasks/current/stop`：停止当前任务（PRD F-02-04）——有任务则 `stopping:true`，空闲时 `{stopping:false, task:null}`。
+/// 应用退出走 `POST /api/system/shutdown`，本端点永远不触发关闭。
 async fn stop_current(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    state.audit.record("app.stop.request", None, None, None, "ok", json!({})).await?;
-    tracing::info!("shutdown requested via POST /api/tasks/current/stop");
-    state.shutdown.trigger();
-    Ok(ok(json!({ "stopping": true })))
+    let outcome: StopOutcome = service::stop(&state, None).await?;
+    Ok(ok(outcome))
 }

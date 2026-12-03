@@ -1,7 +1,8 @@
 //! Agent / 会话 / 停止 REST 与 health（ARCH §9.2、§9.3、§12.2；验证项 #10）：用 mock Pi 走真实进程。
 //!
 //! 覆盖：状态快照 + `since` 补偿、NoModel 门控（400 + 指引）、模型清单 / 选择、provider 配置（脱敏、写 models.json、
-//! 重启生效）、消息 / 斜杠命令、abort / restart、会话列表 / 新建 / 重命名 / 删除 / 切换、`POST /api/tasks/current/stop`。
+//! 重启生效）、消息 / 斜杠命令、abort / restart、会话列表 / 新建 / 重命名 / 删除 / 切换。
+//! 应用关闭端点见 `tests/shutdown.rs`。
 
 mod common;
 
@@ -343,23 +344,4 @@ async fn sessions_rest_list_create_rename_delete_switch() {
     // 未登录令牌 → 401（Agent 拿不到 REST）
     let resp = oneshot(app(state.clone()), request(Method::GET, "/api/sessions", headers(None, HOST))).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn stop_endpoint_triggers_graceful_shutdown() {
-    if skip_without_node() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let state = mock_state(dir.path(), "ready").await;
-    project(&state, "方向E").await;
-    let mut shutdown = state.shutdown.subscribe();
-    let (status, body) = call(&state, Method::POST, "/api/tasks/current/stop", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["stopping"], json!(true));
-    tokio::time::timeout(Duration::from_secs(2), shutdown.changed())
-        .await
-        .expect("shutdown signalled")
-        .expect("channel open");
-    assert!(*shutdown.borrow());
 }

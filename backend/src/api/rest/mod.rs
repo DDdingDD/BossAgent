@@ -8,6 +8,7 @@ pub mod health;
 pub mod projects;
 pub mod sessions;
 pub mod settings;
+pub mod system;
 pub mod tasks;
 
 use axum::extract::rejection::JsonRejection;
@@ -30,6 +31,7 @@ pub fn router() -> Router<AppState> {
         .merge(confirmations::router())
         .merge(agent::router())
         .merge(sessions::router())
+        .merge(system::router())
         .merge(tasks::router())
         .fallback(|| async { AppError::not_found("接口不存在") })
 }
