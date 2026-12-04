@@ -5,7 +5,7 @@ describe('validateResumeFile', () => {
   it('accepts the four supported extensions regardless of case', () => {
     expect(validateResumeFile({ name: '简历.md', size: 10 })).toBeNull();
     expect(validateResumeFile({ name: 'resume.TXT', size: 10 })).toBeNull();
-    expect(validateResumeFile({ name: 'C:\\fakepath\\丁先生-架构师.PDF', size: 10 })).toBeNull();
+    expect(validateResumeFile({ name: 'C:\\fakepath\\示例-后端工程师.PDF', size: 10 })).toBeNull();
     expect(validateResumeFile({ name: '.docx', size: 10 })).toBeNull();
   });
 

@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn upload_name_is_sanitised_and_format_detected() {
-        assert_eq!(parse_upload_name("丁先生-架构师.pdf").unwrap(), ("丁先生-架构师".to_owned(), ResumeFormat::Pdf));
+        assert_eq!(parse_upload_name("示例-后端工程师.pdf").unwrap(), ("示例-后端工程师".to_owned(), ResumeFormat::Pdf));
         // 浏览器附带的目录部分一律去掉；扩展名不区分大小写
         assert_eq!(
             parse_upload_name("C:\\fakepath\\张三简历.PDF").unwrap(),
@@ -278,15 +278,15 @@ mod tests {
             project_id: 1,
             version: 2,
             format: "pdf".into(),
-            file_path: "projects/p_1/resume/v2-丁先生-架构师.pdf".into(),
-            raw_text_path: Some("projects/p_1/resume/v2-丁先生-架构师.txt".into()),
+            file_path: "projects/p_1/resume/v2-示例-后端工程师.pdf".into(),
+            raw_text_path: Some("projects/p_1/resume/v2-示例-后端工程师.txt".into()),
             text_chars: 2916,
             revision: 1,
             created_at: "2026-01-01T00:00:00+08:00".into(),
         };
         let view = ResumeView::new(&row);
         assert_eq!((view.id, view.version, view.format.as_str()), (7, 2, "pdf"));
-        assert_eq!(view.file_name, "v2-丁先生-架构师.pdf");
+        assert_eq!(view.file_name, "v2-示例-后端工程师.pdf");
         assert_eq!(view.file_path, row.file_path);
         assert_eq!((view.text_chars, view.needs_ocr), (2916, false));
         assert!(ResumeView::new(&ResumeRow { text_chars: MIN_TEXT_CHARS as i64 - 1, ..row }).needs_ocr);

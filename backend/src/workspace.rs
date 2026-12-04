@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn safe_name_strips_forbidden_characters_and_truncates() {
-        assert_eq!(safe_name("丁先生-架构师", "resume"), "丁先生-架构师");
+        assert_eq!(safe_name("示例-后端工程师", "resume"), "示例-后端工程师");
         // 禁止字符、控制字符与路径分隔符一律去掉；中文、空格、括号保留
         assert_eq!(safe_name(" a:b*c?d\"e|f<g>h/i\\j ", "resume"), "abcdefghij");
         assert_eq!(safe_name("张三\u{7f}\u{0}简历", "resume"), "张三简历");

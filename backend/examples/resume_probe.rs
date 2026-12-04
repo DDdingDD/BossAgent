@@ -2,7 +2,7 @@
 //! 只在终端打印格式、字节 / 字符数、CJK 占比、乱码（U+FFFD）数量与开头 / 中段节选，不写任何文件。
 //!
 //! ```text
-//! cargo run --manifest-path backend/Cargo.toml --example resume_probe -- resume/丁先生-架构师.pdf resume/resume.md
+//! cargo run --manifest-path backend/Cargo.toml --example resume_probe -- <简历文件.pdf> <简历文件.md>
 //! ```
 
 use std::path::Path;
