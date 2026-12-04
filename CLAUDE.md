@@ -14,7 +14,7 @@ The repository has four separately built components:
 - `crawler/`: Python JSONL sidecar; real mode preloads DrissionPage on the main thread before the stdin loop, while the self-test stays dependency-free.
 - `resources/`: Pi extension and bundled skills loaded by the backend-managed Pi process.
 
-`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M1 code implements 11 MCP tools, not the planned final set of 31, so verify implementation in `backend/src` rather than treating every documented module as present.
+`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M2 code implements 18 MCP tools (M1 had 11), not the planned final set of 32 (16 read + 16 write), so verify implementation in `backend/src` rather than treating every documented module as present.
 
 ## Setup and development
 
@@ -51,7 +51,7 @@ python crawler/worker.py --self-test
 node --test desktop/boss-login.test.mjs
 ```
 
-The non-incremental, three-job Rust settings limit disk pressure in this Windows workspace. Keep formatting-only cleanup separate from behavioral changes.
+The non-incremental, three-job Rust settings limit disk pressure in this Windows workspace. Keep formatting-only cleanup separate from behavioral changes. While `npm run dev` is running it holds `backend/target/debug/bossagent-backend.exe`: point `CARGO_TARGET_DIR` at a scratch directory for these checks instead of stopping the user's dev processes.
 
 Run individual tests with a name filter or a specific frontend test file:
 
@@ -111,4 +111,5 @@ Browser login, collection, and page actions share the global browser lock. Acqui
 - Backend integration fixtures live in `backend/tests/common/`: use the fake sidecar, BOSS mock, mock Pi, and a bound free CDP port. Inject fixture state before `serve()` so background startup cannot overwrite it.
 - Tests must never launch or kill the user's real Chrome or arbitrary real processes. Use a fake closer for CDP lifecycle tests and a profile path under a regular file to exercise launch failure.
 - rmcp argument-validation failures are `is_error` text results without `structuredContent`; do not use the normal structured-envelope helper when testing those failures.
+- Resume files live only under `<workspace>/resume/`, and the database stores their paths relative to the BossAgent home directory (`<HOME>`), never as absolute paths. A resume-source profile item's `source_quote` must match the resume text verbatim and its `source_ref` is always located by the server; only confirmed items are returned by `get_profile`, feed coarse scoring, and may be referenced by assessments. Tests build resumes from synthetic in-memory content: the user's real resumes in the repository-root `resume/` directory are personal samples and must never be committed, copied into tests or docs, or written to logs.
 - Update the PRD/architecture and relevant contract tests when changing external behavior, tool schemas, event envelopes, task states, or sidecar protocol messages.
