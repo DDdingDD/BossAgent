@@ -1,13 +1,15 @@
-//! 档案项服务（ARCH §7.8、§10.7；PRD F-03-03 / F-03-04 / F-03-06）：REST 与 MCP 共用的增改查、状态流转、合并与拆分。
+//! 档案项服务（ARCH §7.8、§10.7；PRD F-03-03 / F-03-04 / F-03-06）：REST 与 MCP 共用的增改查、状态流转、合并与拆分，
+//! 以及简历解析项的批量写入（MCP `upsert_profile_items`：逐项校验 + 原文定位 + 同键更新 / 跳过）。
 //! 状态机 `pending → confirmed | rejected`，`rejected` 可恢复为 pending；编辑已确认 / 已拒绝项的内容 → 回到 pending（D10）。
 //! 所有写操作都经 [`mutate_hook`]：审计 `profile.item.<via>` + 发布 `profile.updated{reason, counts}`。
-//! 服务端不信任调用方自报的来源：手动项的录入人与时间由服务端填写，联系方式一律拒收。
+//! 服务端不信任调用方自报的来源：手动项的录入人与时间由服务端填写，简历项的 `source_ref` 由服务端在原文中定位，联系方式一律拒收。
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::bus::KIND_PROFILE_UPDATED;
 use crate::error::AppError;
+use crate::resumes::parser::locate_quote;
 use crate::state::AppState;
 use crate::storage::repos::profile::{
     IDS_MAX, ITEM_STATUSES, NewProfileItem, PROFICIENCIES, PROFILE_KINDS, ProfileCounts, ProfileFilter,
@@ -758,6 +760,235 @@ pub async fn split(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+/// `upsert_profile_items` 里被拒的一项。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpsertRejection {
+    /// `items` 里的下标。
+    pub index: usize,
+    pub reason: String,
+}
+
+const QUOTE_NOT_FOUND: &str = "source_quote 在简历原文中找不到，请逐字照抄简历中的连续片段";
+
+/// 简历解析项的一批写入计划（D9 部分接受）：逐项校验并在简历原文中定位 `source_quote`，不访问数据库。
+/// 通过的项带上它在 `items` 里的下标，`source_ref` 由服务端填 `{resume_id, version, start, end}`；
+/// 被拒的项（校验失败 / 定位失败 / 与本批前面的项同键）只记下标与原因，不影响其余项。
+#[derive(Debug, Default)]
+pub struct ResumeUpsert {
+    pub accepted: Vec<(usize, NewItem)>,
+    pub rejected: Vec<UpsertRejection>,
+}
+
+pub fn plan_resume_items(resume_id: i64, version: i32, text: &str, items: Vec<NewItem>) -> ResumeUpsert {
+    let mut plan = ResumeUpsert::default();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        // 先归一化（去首尾空白）再校验与定位；自报的 source_ref 一律作废
+        let located = prepared(item, "").and_then(|item| {
+            let (start, end) = locate_quote(text, item.source_quote.as_deref().unwrap_or_default())
+                .ok_or_else(|| AppError::validation(QUOTE_NOT_FOUND))?;
+            Ok((item, start, end))
+        });
+        match located {
+            Ok((mut item, start, end)) => {
+                let key = (item.kind.clone(), item.label.clone());
+                match seen.iter().position(|k| *k == key) {
+                    Some(first) => plan.rejected.push(UpsertRejection {
+                        index,
+                        reason: format!("与本批第 {} 项重复（同类型同标题）", first + 1),
+                    }),
+                    None => {
+                        seen.push(key);
+                        item.source_ref =
+                            json!({ "resume_id": resume_id, "version": version, "start": start, "end": end });
+                        plan.accepted.push((index, item));
+                    }
+                }
+            }
+            Err(e) => plan.rejected.push(UpsertRejection { index, reason: e.message }),
+        }
+    }
+    plan
+}
+
+/// 通过校验的项将如何落库（键 = 简历版本 + 类型 + 标题）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    /// 没有同键项 → 新建 pending 项。
+    Create,
+    /// 已有同键的 pending 项 → 原地重写（保留 id 与状态）。
+    Update(i64),
+    /// 只有同键的已确认 / 已拒绝项 → 跳过，不动用户已经审过的项。
+    Skip,
+}
+
+async fn classify(
+    state: &AppState,
+    project_id: i64,
+    accepted: &[(usize, NewItem)],
+) -> Result<Vec<Disposition>, AppError> {
+    let keys: Vec<(i64, String, String)> = accepted
+        .iter()
+        .map(|(_, item)| (item.resume_id.unwrap_or_default(), item.kind.clone(), item.label.clone()))
+        .collect();
+    let dispositions = state
+        .db
+        .with_conn(move |c| {
+            keys.into_iter()
+                .map(|(resume_id, kind, label)| {
+                    let existing = ProfileItemRepo::by_source_key(c, project_id, resume_id, &kind, &label)?;
+                    Ok(match existing.iter().find(|r| r.status == PENDING) {
+                        Some(row) => Disposition::Update(row.id),
+                        None if !existing.is_empty() => Disposition::Skip,
+                        None => Disposition::Create,
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await?;
+    Ok(dispositions)
+}
+
+fn all_rejected(rejected: &[UpsertRejection]) -> AppError {
+    AppError::validation("没有可写入的档案项")
+        .with_details(json!({ "field": "items", "reason": "all_rejected", "rejected": rejected }))
+}
+
+/// `upsert_profile_items` 预览阶段的判定（按当前库、不写入）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpsertPreview {
+    /// 将新建的项数。
+    pub create: usize,
+    /// 将重写的既有 pending 项数。
+    pub update: usize,
+    /// 因同键的已确认 / 已拒绝项而将跳过的下标。
+    pub skipped: Vec<usize>,
+}
+
+/// 一批全部被拒时的错误（预览与重放同一口径）。
+pub fn ensure_acceptable(plan: &ResumeUpsert) -> Result<(), AppError> {
+    if plan.accepted.is_empty() {
+        return Err(all_rejected(&plan.rejected));
+    }
+    Ok(())
+}
+
+pub async fn preview_resume_upsert(
+    state: &AppState,
+    project_id: i64,
+    plan: &ResumeUpsert,
+) -> Result<UpsertPreview, AppError> {
+    let dispositions = classify(state, project_id, &plan.accepted).await?;
+    Ok(UpsertPreview {
+        create: dispositions.iter().filter(|d| **d == Disposition::Create).count(),
+        update: dispositions.iter().filter(|d| matches!(d, Disposition::Update(_))).count(),
+        skipped: plan
+            .accepted
+            .iter()
+            .zip(&dispositions)
+            .filter(|(_, d)| **d == Disposition::Skip)
+            .map(|((i, _), _)| *i)
+            .collect(),
+    })
+}
+
+/// `upsert_profile_items` 的结果。
+#[derive(Debug, Serialize, PartialEq)]
+pub struct UpsertOutcome {
+    pub created: Vec<ProfileItemView>,
+    pub updated: Vec<ProfileItemView>,
+    /// 跳过的下标。
+    pub skipped: Vec<usize>,
+    pub rejected: Vec<UpsertRejection>,
+    pub counts: ProfileCounts,
+}
+
+/// 一批写入的事务内结果。
+#[derive(Debug, Default)]
+struct UpsertRows {
+    created: Vec<ProfileItemRow>,
+    updated: Vec<ProfileItemRow>,
+    skipped: Vec<usize>,
+    counts: ProfileCounts,
+}
+
+/// 写入一批简历解析项（单事务）：新建 / 重写 / 跳过按 [`classify`] 的判定执行；新建与重写各审计一条、各发一次
+/// `profile.updated`。判定与写入在同一连接上完成，批内不会与用户在档案页的操作交错。
+pub async fn apply_resume_upsert(
+    state: &AppState,
+    project_id: i64,
+    plan: ResumeUpsert,
+) -> Result<UpsertOutcome, AppError> {
+    ensure_acceptable(&plan)?;
+    let dispositions = classify(state, project_id, &plan.accepted).await?;
+    let ts = now_iso();
+    let ResumeUpsert { accepted, rejected } = plan;
+    let out = state
+        .db
+        .with_conn(move |c| -> rusqlite::Result<Result<UpsertRows, AppError>> {
+            let tx = c.unchecked_transaction()?;
+            let mut rows = UpsertRows::default();
+            for ((index, item), disposition) in accepted.iter().zip(&dispositions) {
+                let new = to_new(project_id, item);
+                match disposition {
+                    Disposition::Create => {
+                        let id = ProfileItemRepo::insert(&tx, &new, &ts)?;
+                        rows.created.push(
+                            ProfileItemRepo::get(&tx, project_id, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                        );
+                    }
+                    Disposition::Update(id) => {
+                        ProfileItemRepo::update_extracted(&tx, project_id, *id, &new, &ts)?;
+                        rows.updated.push(
+                            ProfileItemRepo::get(&tx, project_id, *id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                        );
+                    }
+                    Disposition::Skip => rows.skipped.push(*index),
+                }
+            }
+            rows.counts = ProfileItemRepo::counts(&tx, project_id)?;
+            tx.commit()?;
+            Ok(Ok(rows))
+        })
+        .await?;
+    let UpsertRows { created, updated, skipped, counts } = out?;
+    let resume_id = created.iter().chain(&updated).find_map(|r| r.resume_id).unwrap_or_default();
+    for (rows, via) in [(&created, Via::Create), (&updated, Via::Update)] {
+        if !rows.is_empty() {
+            let detail = json!({
+                "ids": rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+                "count": rows.len(),
+                "source": "resume",
+                "resume_id": resume_id,
+            });
+            mutate_hook(state, project_id, via, None, detail, counts).await?;
+        }
+    }
+    Ok(UpsertOutcome {
+        created: created.into_iter().map(Into::into).collect(),
+        updated: updated.into_iter().map(Into::into).collect(),
+        skipped,
+        rejected,
+        counts,
+    })
+}
+
+/// 批量确认前的只读校验（MCP `confirm_profile_items` 的预览）：id 须全部属于本方向且为 pending；返回这些项。
+pub async fn pending(state: &AppState, project_id: i64, ids: &[i64]) -> Result<Vec<ProfileItemView>, AppError> {
+    let ids = normalize_ids(ids)?;
+    let out = state
+        .db
+        .with_conn(move |c| -> rusqlite::Result<Result<Vec<ProfileItemRow>, AppError>> {
+            let rows = ProfileItemRepo::get_many(c, project_id, &ids)?;
+            if let Some(e) = check_rows(&rows, &ids, &[PENDING], "只有待确认的档案项可以确认") {
+                return Ok(Err(e));
+            }
+            Ok(Ok(rows))
+        })
+        .await?;
+    Ok(out?.into_iter().map(Into::into).collect())
+}
+
 /// 第一个出现且非 null 的参数值。
 fn param<'a>(q: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().filter_map(|k| q.get(k)).find(|v| !v.is_null())
@@ -856,7 +1087,8 @@ mod tests {
             resume_id: None,
             ..manual("skill", "Rust", detail)
         };
-        let item = NewItem::from_json(&json!({ "kind": "skill", "label": "Rust", "detail": { "category": "语言" } })).unwrap();
+        let item =
+            NewItem::from_json(&json!({ "kind": "skill", "label": "Rust", "detail": { "category": "语言" } })).unwrap();
         assert_eq!(item, bare(json!({ "category": "语言" })));
         // 全字段：字符串形式的 resume_id 也接受；null 视为未给
         let item = NewItem::from_json(&json!({
@@ -867,7 +1099,8 @@ mod tests {
         assert_eq!((item.source.as_str(), item.resume_id), ("resume", Some(3)));
         assert_eq!(item.source_ref, json!({ "start": 0 }));
         assert_eq!(
-            NewItem::from_json(&json!({ "kind": "skill", "label": "Rust", "detail": {}, "proficiency": null })).unwrap(),
+            NewItem::from_json(&json!({ "kind": "skill", "label": "Rust", "detail": {}, "proficiency": null }))
+                .unwrap(),
             bare(json!({}))
         );
         for (bad, message) in [
@@ -882,7 +1115,12 @@ mod tests {
             assert_eq!((err.code, err.message.as_str()), (ErrorCode::Validation, message), "{bad}");
         }
         // 缺 detail 交给 validate_new 拒绝
-        assert_eq!(validate_new(&NewItem::from_json(&json!({ "kind": "skill", "label": "Rust" })).unwrap()).unwrap_err().message, "detail 必须是对象");
+        assert_eq!(
+            validate_new(&NewItem::from_json(&json!({ "kind": "skill", "label": "Rust" })).unwrap())
+                .unwrap_err()
+                .message,
+            "detail 必须是对象"
+        );
     }
 
     #[test]
@@ -1048,6 +1286,162 @@ mod tests {
             );
         }
         assert_eq!(parse_cursor(Some(&json!("|")), None).unwrap_err().code, ErrorCode::Validation);
+    }
+
+    #[test]
+    fn resume_items_are_planned_with_server_side_located_references() {
+        let text = "张三\n\n熟悉 Rust 与\nTokio，五年后端开发经验。负责过电商系统的设计与落地。";
+        let resume_item = |label: &str, quote: &str| NewItem {
+            source: "resume".into(),
+            resume_id: Some(7),
+            source_quote: Some(quote.into()),
+            source_ref: json!({ "by": "agent" }),
+            ..skill(label)
+        };
+        let items = vec![
+            resume_item("Rust", "熟悉 Rust 与 Tokio"),         // 跨行也能定位
+            resume_item("Rust", "负责过电商系统的设计与落地"), // 与本批第 1 项同键
+            resume_item("Tokio", "简历里完全没有这一句话"),    // 定位失败
+            NewItem {
+                proficiency: Some("专家".into()), ..resume_item("Axum", "五年后端开发经验。负责过")
+            }, // 校验失败
+        ];
+        let plan = plan_resume_items(7, 2, text, items);
+        assert_eq!(plan.accepted.len(), 1);
+        let (index, item) = &plan.accepted[0];
+        assert_eq!(*index, 0);
+        // 自报的 source_ref 被服务端定位结果替换；区间指向原文里的引文本身
+        let (start, end) =
+            (item.source_ref["start"].as_u64().unwrap() as usize, item.source_ref["end"].as_u64().unwrap() as usize);
+        assert_eq!((start, &text[start..end]), (8, "熟悉 Rust 与\nTokio"));
+        assert_eq!(item.source_ref, json!({ "resume_id": 7, "version": 2, "start": start, "end": end }));
+        assert_eq!(
+            plan.rejected,
+            [
+                UpsertRejection { index: 1, reason: "与本批第 1 项重复（同类型同标题）".into() },
+                UpsertRejection { index: 2, reason: QUOTE_NOT_FOUND.into() },
+                UpsertRejection {
+                    index: 3, reason: "proficiency 必须是 了解 / 熟悉 / 掌握 / 熟练 / 精通 之一".into()
+                },
+            ]
+        );
+        ensure_acceptable(&plan).unwrap();
+
+        // 全部被拒 → 错误列出各项原因
+        let none = plan_resume_items(
+            7,
+            2,
+            text,
+            vec![
+                resume_item("Go", "简历里完全没有这一句话"),
+                NewItem { source_quote: None, ..resume_item("Git", "x") },
+            ],
+        );
+        let err = ensure_acceptable(&none).unwrap_err();
+        assert_eq!((err.code, err.details["reason"].as_str()), (ErrorCode::Validation, Some("all_rejected")));
+        assert_eq!(err.details["rejected"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resume_upsert_creates_rewrites_and_skips_by_source_key() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::test_support::make_state(home.path(), None, None, 0);
+        // 简历 v1（id = 1）：简历项的 resume_id 有外键
+        let project_id = state
+            .db
+            .with_conn_blocking(|c| {
+                let id = ProjectRepo::create(c, "后端", "{}", "2026-01-01T00:00:00Z")?;
+                ResumeRepo::insert(
+                    c,
+                    id,
+                    1,
+                    "md",
+                    "ws/resume/v1-resume.md",
+                    Some("ws/resume/v1-resume.txt"),
+                    20,
+                    "2026-01-01T00:00:00Z",
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        let resume_item = |label: &str, quote: &str| NewItem {
+            source: "resume".into(),
+            resume_id: Some(1),
+            source_quote: Some(quote.into()),
+            source_ref: Value::Null,
+            ..skill(label)
+        };
+        let (text, quote, missing) =
+            ("熟悉 Rust 与 Tokio，五年后端开发经验", "熟悉 Rust 与 Tokio", "简历里完全没有这一句话");
+        let mut events = state.bus.subscribe();
+
+        // 首次写入：两项新建；第三项定位失败、第四项与第一项同键 → 被拒，不影响其余项
+        let items = vec![
+            resume_item("Rust", quote),
+            resume_item("Tokio", quote),
+            resume_item("Go", missing),
+            resume_item("Rust", quote),
+        ];
+        let plan = plan_resume_items(1, 1, text, items);
+        assert_eq!(
+            preview_resume_upsert(&state, project_id, &plan).await.unwrap(),
+            UpsertPreview { create: 2, update: 0, skipped: vec![] }
+        );
+        let out = apply_resume_upsert(&state, project_id, plan).await.unwrap();
+        assert_eq!((out.created.len(), out.updated.len(), out.skipped.len(), out.counts.pending), (2, 0, 0, 2));
+        assert_eq!(out.created.iter().map(|i| i.r#ref.as_str()).collect::<Vec<_>>(), ["[P-1]", "[P-2]"]);
+        assert_eq!(out.created[0].source_ref["end"].as_u64().unwrap() as usize, quote.len());
+        assert_eq!(out.rejected.iter().map(|r| r.index).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(get(&state, project_id, 1).await.unwrap().status, PENDING);
+
+        // 同一键再次抽取：pending 项被重写（id 不变、内容更新），事件与审计各一条
+        let detail = json!({ "category": "语言", "note": "重写" });
+        let again =
+            NewItem { detail: detail.clone(), proficiency: Some("掌握".into()), ..resume_item("Rust", quote) };
+        let plan = plan_resume_items(1, 1, text, vec![again]);
+        assert_eq!(
+            preview_resume_upsert(&state, project_id, &plan).await.unwrap(),
+            UpsertPreview { create: 0, update: 1, skipped: vec![] }
+        );
+        let out = apply_resume_upsert(&state, project_id, plan).await.unwrap();
+        assert_eq!((out.created.len(), out.updated.len(), out.updated[0].id), (0, 1, 1));
+        let rewritten = get(&state, project_id, 1).await.unwrap();
+        assert_eq!(
+            (rewritten.status.as_str(), rewritten.detail.clone(), rewritten.proficiency.as_deref()),
+            (PENDING, detail, Some("掌握"))
+        );
+        let reasons: Vec<Value> =
+            std::iter::from_fn(|| events.try_recv().ok()).map(|e| e.payload["reason"].clone()).collect();
+        assert_eq!(reasons, ["create", "update"]);
+        let actions: Vec<String> = state
+            .db
+            .with_conn_blocking(|c| {
+                let mut stmt = c.prepare("SELECT action FROM audit_log WHERE project_id = ?1 ORDER BY id")?;
+                let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
+                rows.collect()
+            })
+            .unwrap();
+        assert_eq!(actions, ["profile.item.create", "profile.item.update"]);
+
+        // 用户确认后再抽取同键项：跳过，不动已确认项
+        set_status(&state, project_id, &[1], StatusChange::Confirm).await.unwrap();
+        let plan = plan_resume_items(1, 1, text, vec![resume_item("Rust", quote)]);
+        assert_eq!(
+            preview_resume_upsert(&state, project_id, &plan).await.unwrap(),
+            UpsertPreview { create: 0, update: 0, skipped: vec![0] }
+        );
+        let out = apply_resume_upsert(&state, project_id, plan).await.unwrap();
+        assert_eq!((out.created.len(), out.updated.len(), out.skipped.clone()), (0, 0, vec![0]));
+        assert_eq!(get(&state, project_id, 1).await.unwrap().proficiency.as_deref(), Some("掌握"));
+        let all = ProfileFilter { status: None, kind: None, cursor: None, limit: 10 };
+        assert_eq!(list(&state, project_id, &all).await.unwrap().counts.confirmed, 1);
+
+        // 全部被拒 → 400，不写入
+        let err =
+            apply_resume_upsert(&state, project_id, plan_resume_items(1, 1, text, vec![resume_item("Go", missing)]))
+                .await
+                .unwrap_err();
+        assert_eq!(err.details["reason"], "all_rejected");
     }
 
     #[test]

@@ -35,7 +35,11 @@ impl BossAgentMcp {
     pub fn new(state: AppState) -> Self {
         Self {
             state,
-            tool_router: Self::projects_router() + Self::collection_router() + Self::jobs_router(),
+            tool_router: Self::projects_router()
+                + Self::collection_router()
+                + Self::jobs_router()
+                + Self::resumes_router()
+                + Self::profile_router(),
         }
     }
 

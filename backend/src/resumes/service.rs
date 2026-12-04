@@ -200,6 +200,15 @@ pub async fn latest_row(state: &AppState, project_id: i64) -> Result<ResumeRow, 
         .ok_or_else(|| AppError::not_found("尚未上传简历"))
 }
 
+/// 指定版本号的记录（MCP `get_resume`）；他方向 / 不存在 → 404。
+pub async fn row_by_version(state: &AppState, project_id: i64, version: i32) -> Result<ResumeRow, AppError> {
+    state
+        .db
+        .with_conn(move |c| ResumeRepo::by_version(c, project_id, version))
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("简历 v{version} 不存在")))
+}
+
 /// 读某版本的提取文本。
 pub async fn read_text(state: &AppState, project: &Project, id: i64) -> Result<ResumeText, AppError> {
     let row = get_row(state, project.id, id).await?;

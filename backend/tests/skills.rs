@@ -96,7 +96,7 @@ async fn bundled_skills_match_mcp_catalogue() {
     let client = connect(server.port, &pi_token(st, 1)).await.expect("pi client");
     let listed = client.list_tools(None).await.unwrap();
     let catalogue: BTreeSet<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(catalogue.len(), 11, "{catalogue:?}");
+    assert_eq!(catalogue.len(), 15, "{catalogue:?}");
     let tool = |name: &str| listed.tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("tool {name}"));
     let read_only = |name: &str| tool(name).annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
     let needs_confirmation = |name: &str| tool(name).input_schema["properties"].get("confirmation_id").is_some_and(Value::is_object);

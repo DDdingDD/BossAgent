@@ -72,6 +72,16 @@ impl ResumeRepo {
         .optional()
     }
 
+    /// 指定版本号的记录（MCP `get_resume` 的 `version`）。
+    pub fn by_version(conn: &Connection, project_id: i64, version: i32) -> rusqlite::Result<Option<ResumeRow>> {
+        conn.query_row(
+            &format!("SELECT {COLS} FROM resumes WHERE project_id = ?1 AND version = ?2"),
+            params![project_id, version],
+            row_to_resume,
+        )
+        .optional()
+    }
+
     /// 该方向的最新版本（没有上传过 → `None`）。
     pub fn latest(conn: &Connection, project_id: i64) -> rusqlite::Result<Option<ResumeRow>> {
         conn.query_row(

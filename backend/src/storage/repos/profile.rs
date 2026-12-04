@@ -182,6 +182,46 @@ impl ProfileItemRepo {
         )
     }
 
+    /// 同一简历版本 + 类型 + 标题的项（`id` 升序）：`upsert_profile_items` 据此决定更新既有的 pending 项还是跳过。
+    pub fn by_source_key(
+        conn: &Connection,
+        project_id: i64,
+        resume_id: i64,
+        kind: &str,
+        label: &str,
+    ) -> rusqlite::Result<Vec<ProfileItemRow>> {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLS} {FROM} WHERE p.project_id = ?1 AND p.resume_id = ?2 AND p.kind = ?3 AND p.label = ?4 ORDER BY p.id"
+        ))?;
+        let rows = stmt.query_map(params![project_id, resume_id, kind, label], row_to_item)?;
+        rows.collect()
+    }
+
+    /// 解析工具重写一个 pending 项（同一简历版本再次抽取）：只动内容与来源定位，不动状态 / 类型 / 简历版本；
+    /// 条件更新，只影响仍为 pending 的行。
+    pub fn update_extracted(
+        conn: &Connection,
+        project_id: i64,
+        id: i64,
+        item: &NewProfileItem,
+        ts: &str,
+    ) -> rusqlite::Result<usize> {
+        conn.execute(
+            "UPDATE profile_items SET label = ?3, detail_json = ?4, proficiency = ?5, source_quote = ?6, source_ref_json = ?7, \
+             updated_at = ?8 WHERE project_id = ?1 AND id = ?2 AND status = 'pending'",
+            params![
+                project_id,
+                id,
+                item.label,
+                json_text(&item.detail),
+                item.proficiency,
+                item.source_quote,
+                json_text(&item.source_ref),
+                ts
+            ],
+        )
+    }
+
     /// 把处于 `from` 中任一状态的项改为 `to`（条件更新：状态已被别处改动的行不计）；返回影响行数。
     pub fn set_status(
         conn: &Connection,
@@ -456,6 +496,47 @@ mod tests {
             assert_eq!(ProfileItemRepo::delete(c, 1, &ids)?, 2);
             assert_eq!(ProfileItemRepo::delete(c, 1, &[])?, 0);
             assert_eq!(ProfileItemRepo::counts(c, 1)?.pending, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn source_key_lookup_and_extracted_rewrite_keep_status() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            ProjectRepo::insert(c, "后端", "projects/p_1", "{}", T1)?;
+            ResumeRepo::insert(c, 1, 1, "pdf", "projects/p_1/resume/v1-a.pdf", None, 100, T1)?;
+            ResumeRepo::insert(c, 1, 2, "pdf", "projects/p_1/resume/v2-a.pdf", None, 100, T1)?;
+            let from_v1 = |label: &str| NewProfileItem { resume_id: Some(1), ..item("skill", label, "resume", Some("q")) };
+            let rust_v1 = ProfileItemRepo::insert(c, &from_v1("Rust"), T1)?;
+            let go_v1 = ProfileItemRepo::insert(c, &from_v1("Go"), T1)?;
+            let rust_v2 = ProfileItemRepo::insert(c, &NewProfileItem { resume_id: Some(2), ..from_v1("Rust") }, T1)?;
+
+            // 键 = 简历版本 + 类型 + 标题：其他版本、其他类型、手动项都不算
+            let keys = ProfileItemRepo::by_source_key(c, 1, 1, "skill", "Rust")?;
+            assert_eq!(keys.iter().map(|r| r.id).collect::<Vec<_>>(), [rust_v1]);
+            assert!(ProfileItemRepo::by_source_key(c, 1, 1, "skill", "rust")?.is_empty());
+            assert!(ProfileItemRepo::by_source_key(c, 2, 1, "skill", "Rust")?.is_empty());
+            assert_eq!(ProfileItemRepo::by_source_key(c, 1, 2, "skill", "Rust")?[0].id, rust_v2);
+
+            // 重写只动内容与来源定位：id / 状态 / 简历版本不变
+            let mut rewritten = from_v1("Rust");
+            rewritten.detail = json!({ "category": "语言", "years": 5 });
+            rewritten.proficiency = Some("掌握".into());
+            rewritten.source_quote = Some("五年 Rust 经验".into());
+            rewritten.source_ref = json!({ "resume_id": 1, "version": 1, "start": 3, "end": 9 });
+            assert_eq!(ProfileItemRepo::update_extracted(c, 1, rust_v1, &rewritten, T2)?, 1);
+            let got = ProfileItemRepo::get(c, 1, rust_v1)?.unwrap();
+            assert_eq!(
+                (got.status.as_str(), got.resume_id, got.updated_at.as_str(), got.source_quote.as_deref()),
+                ("pending", Some(1), T2, Some("五年 Rust 经验"))
+            );
+            assert_eq!((got.detail.clone(), got.proficiency.as_deref(), got.source_ref["start"].as_u64()), (rewritten.detail, Some("掌握"), Some(3)));
+            // 已确认的项不被重写
+            ProfileItemRepo::set_status(c, 1, &[go_v1], &["pending"], "confirmed", T2)?;
+            assert_eq!(ProfileItemRepo::update_extracted(c, 1, go_v1, &item("skill", "Go", "resume", Some("q")), T2)?, 0);
+            assert_eq!(ProfileItemRepo::get(c, 1, go_v1)?.unwrap().status, "confirmed");
             Ok(())
         })
         .unwrap();

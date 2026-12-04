@@ -100,6 +100,31 @@ pub async fn create_project_via_rest(state: &AppState, name: &str) -> Value {
     body["data"].clone()
 }
 
+/// 经 REST 上传一份简历（最简 multipart，字段 `file`）到当前方向，断言成功并返回 `data`（`ResumeView`）。
+pub async fn upload_resume(state: &AppState, file_name: &str, content: &[u8]) -> Value {
+    const BOUNDARY: &str = "BossAgentBoundary7f3a";
+    let mut body = format!(
+        "--{BOUNDARY}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\
+         content-type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(content);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    let mut req = request(
+        Method::POST,
+        "/api/resumes",
+        headers(state.cfg.runtime_token.as_deref(), &format!("127.0.0.1:{}", state.actual_port)),
+    );
+    req.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_str(&format!("multipart/form-data; boundary={BOUNDARY}")).unwrap());
+    *req.body_mut() = axum::body::Body::from(body);
+    let resp = oneshot(app(state.clone()), req).await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"].clone()
+}
+
 /// 等到任务终态且槽位、浏览器锁都已释放（15 s），返回终态 `TaskView` JSON。
 pub async fn wait_task_finished(state: &AppState, id: i64) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);

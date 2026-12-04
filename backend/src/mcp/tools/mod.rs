@@ -1,10 +1,13 @@
 //! MCP 工具目录（PRD §4.2）。按领域分组，各组一个 `#[tool_router]`，在 `BossAgentMcp::new` 里合成一个
-//! `ToolRouter`：`projects`（方向）、`collection`（采集配置 / 登录 / 采集任务与状态）、`jobs`（岗位库）。
+//! `ToolRouter`：`projects`（方向）、`collection`（采集配置 / 登录 / 采集任务与状态）、`jobs`（岗位库）、
+//! `resumes`（简历）、`profile`（求职档案）。
 //! 读工具 `readOnlyHint`；写工具两阶段确认（`stop_collection` 除外：停止不破坏数据，PRD F-02-04 免确认）。
 
 pub mod collection;
 pub mod jobs;
+pub mod profile;
 pub mod projects;
+pub mod resumes;
 
 pub use projects::BossAgentMcp;
 
