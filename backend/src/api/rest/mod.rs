@@ -6,7 +6,9 @@ pub mod confirmations;
 pub mod env;
 pub mod health;
 pub mod jobs;
+pub mod profile;
 pub mod projects;
+pub mod resumes;
 pub mod sessions;
 pub mod settings;
 pub mod system;
@@ -20,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::storage::repos::projects::Project;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -28,6 +31,8 @@ pub fn router() -> Router<AppState> {
         .route("/env/recheck", axum::routing::post(env::recheck))
         .merge(projects::router())
         .merge(jobs::router())
+        .merge(resumes::router())
+        .merge(profile::router())
         .merge(audit::router())
         .merge(settings::router())
         .merge(confirmations::router())
@@ -97,6 +102,15 @@ pub fn query_project_id(q: &Value) -> Result<Option<i64>, AppError> {
             .filter(|id| *id > 0)
             .map(Some)
             .ok_or_else(|| AppError::validation("project_id 必须是正整数")),
+    }
+}
+
+/// `?project_id=`：缺省 → 当前方向（未选择方向 → 404）；给了则必须是正整数且方向存在。
+/// 方向级 REST（岗位 / 候选 / 简历 / 档案）共用，范围永远由此决定而非请求体。
+pub async fn scope_project(state: &AppState, q: &Value) -> Result<Project, AppError> {
+    match query_project_id(q)? {
+        Some(id) => state.require_project(id).await,
+        None => state.require_current_project().await,
     }
 }
 

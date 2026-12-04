@@ -103,7 +103,9 @@ pub async fn upload(
             .with_conn(move |c| {
                 let version = ResumeRepo::next_version(c, project_id)?;
                 let file_path = format!("{workspace_dir}/resume/v{version}-{stem}.{ext}");
-                let raw_text_path = format!("{workspace_dir}/resume/v{version}-{stem}.txt");
+                // txt 原件与提取文本只差扩展名：文本另存为 `.utf8.txt`，原件字节不被覆盖
+                let text_ext = if ext == "txt" { "utf8.txt" } else { "txt" };
+                let raw_text_path = format!("{workspace_dir}/resume/v{version}-{stem}.{text_ext}");
                 let id = ResumeRepo::insert(
                     c,
                     project_id,
@@ -351,9 +353,11 @@ mod tests {
         assert_eq!(list(&state, project.id).await.unwrap().len(), 2);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
 
-        // 空文档：入库但标记 needs_ocr，版本号顺延为 3
+        // 空文档：入库但标记 needs_ocr，版本号顺延为 3；txt 的原件与文本文件并存（文本原样保留，不做裁剪）
         let empty = upload(&state, &project, "empty.txt", b"   ".to_vec()).await.unwrap();
         assert_eq!((empty.version, empty.text_chars, empty.needs_ocr), (3, 0, true));
+        assert_eq!(std::fs::read_to_string(dir.join("v3-empty.txt")).unwrap(), "   ");
+        assert_eq!(std::fs::read_to_string(dir.join("v3-empty.utf8.txt")).unwrap(), "   ");
 
         // 每次成功上传一条审计
         let project_id = project.id;

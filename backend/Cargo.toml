@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Web / MCP
-axum = { version = "0.8", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 rmcp = { version = "3.12", features = [
   "server",
   "client",

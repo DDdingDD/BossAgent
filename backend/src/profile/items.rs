@@ -115,6 +115,50 @@ pub struct NewItem {
     pub resume_id: Option<i64>,
 }
 
+impl NewItem {
+    /// 从 JSON 解析（REST 请求体 / MCP `upsert_profile_items` 的一项）：`source` 缺省 `manual`；
+    /// `source_quote` / `source_ref` / `resume_id` 可省略。字段取值是否合法由 [`validate_new`] 把关。
+    pub fn from_json(v: &Value) -> Result<Self, AppError> {
+        let obj = v.as_object().ok_or_else(|| AppError::validation("档案项必须是对象"))?;
+        let text = |key: &str| match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(AppError::validation(format!("{key} 必须是字符串"))),
+        };
+        let detail = match obj.get("detail") {
+            Some(d @ Value::Object(_)) => d.clone(),
+            None | Some(Value::Null) => Value::Null,
+            Some(_) => return Err(AppError::validation("detail 必须是对象")),
+        };
+        let source_ref = match obj.get("source_ref") {
+            Some(r @ Value::Object(_)) => r.clone(),
+            None | Some(Value::Null) => Value::Null,
+            Some(_) => return Err(AppError::validation("source_ref 必须是对象")),
+        };
+        let resume_id = match obj.get("resume_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let parsed = match v {
+                    Value::Number(n) => n.as_i64(),
+                    Value::String(s) => s.trim().parse().ok(),
+                    _ => None,
+                };
+                Some(parsed.filter(|id| *id > 0).ok_or_else(|| AppError::validation("resume_id 必须是正整数"))?)
+            }
+        };
+        Ok(Self {
+            kind: text("kind")?.unwrap_or_default(),
+            label: text("label")?.unwrap_or_default(),
+            detail,
+            proficiency: text("proficiency")?,
+            source: text("source")?.unwrap_or_else(|| "manual".to_owned()),
+            source_quote: text("source_quote")?,
+            source_ref,
+            resume_id,
+        })
+    }
+}
+
 /// 新建 / 合并 / 拆分共用的校验：类型、标题、详情、熟练度、来源规则、联系方式。不访问数据库。
 pub fn validate_new(item: &NewItem) -> Result<(), AppError> {
     let kind = item.kind.trim();
@@ -797,6 +841,46 @@ mod tests {
 
     fn skill(label: &str) -> NewItem {
         NewItem { proficiency: Some("熟悉".into()), ..manual("skill", label, json!({ "category": "语言" })) }
+    }
+
+    #[test]
+    fn new_items_are_parsed_from_json_with_manual_default() {
+        // 省略的字段取缺省值：manual 来源、无熟练度 / 原文引用 / 定位 / 简历版本
+        let bare = |detail: Value| NewItem {
+            proficiency: None,
+            source: "manual".into(),
+            source_quote: None,
+            source_ref: Value::Null,
+            resume_id: None,
+            ..manual("skill", "Rust", detail)
+        };
+        let item = NewItem::from_json(&json!({ "kind": "skill", "label": "Rust", "detail": { "category": "语言" } })).unwrap();
+        assert_eq!(item, bare(json!({ "category": "语言" })));
+        // 全字段：字符串形式的 resume_id 也接受；null 视为未给
+        let item = NewItem::from_json(&json!({
+            "kind": "skill", "label": "Rust", "detail": {}, "proficiency": "掌握", "source": "resume",
+            "source_quote": "熟悉 Rust 与 Tokio", "source_ref": { "start": 0 }, "resume_id": "3"
+        }))
+        .unwrap();
+        assert_eq!((item.source.as_str(), item.resume_id), ("resume", Some(3)));
+        assert_eq!(item.source_ref, json!({ "start": 0 }));
+        assert_eq!(
+            NewItem::from_json(&json!({ "kind": "skill", "label": "Rust", "detail": {}, "proficiency": null })).unwrap(),
+            bare(json!({}))
+        );
+        for (bad, message) in [
+            (json!("x"), "档案项必须是对象"),
+            (json!({ "kind": 1 }), "kind 必须是字符串"),
+            (json!({ "detail": [] }), "detail 必须是对象"),
+            (json!({ "source_ref": "x" }), "source_ref 必须是对象"),
+            (json!({ "resume_id": 0 }), "resume_id 必须是正整数"),
+            (json!({ "resume_id": "abc" }), "resume_id 必须是正整数"),
+        ] {
+            let err = NewItem::from_json(&bad).unwrap_err();
+            assert_eq!((err.code, err.message.as_str()), (ErrorCode::Validation, message), "{bad}");
+        }
+        // 缺 detail 交给 validate_new 拒绝
+        assert_eq!(validate_new(&NewItem::from_json(&json!({ "kind": "skill", "label": "Rust" })).unwrap()).unwrap_err().message, "detail 必须是对象");
     }
 
     #[test]
