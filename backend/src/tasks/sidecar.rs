@@ -30,7 +30,7 @@ use crate::util::now_iso;
 pub const TIMEOUT_PING: Duration = Duration::from_secs(10);
 /// `stop` 后等待 sidecar 自行退出的宽限，超时则 kill。
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
-/// 任务体发出 `stop` 后等待 sidecar 回 `done{stopped:true}` 的期限（ARCH §8.3），超时判 `STOP_TIMEOUT` 并重启 sidecar。
+/// 任务体发出 `stop` 后等待 sidecar 回 `done{stopped:true}` 的期限（ARCH §8.2、ADR-024），超时判 `STOP_TIMEOUT` 并重启 sidecar。
 pub const STOP_REPLY_DEADLINE: Duration = Duration::from_secs(15);
 /// sidecar 报 `LOGIN_TIMEOUT` 时的用户提示。
 pub const LOGIN_TIMEOUT_MESSAGE: &str = "BOSS 登录超时：10 分钟内未完成登录，请重新发起";

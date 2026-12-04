@@ -28,12 +28,12 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.8（草案） |
-| 日期 | 2026-12-03 |
+| 文档版本 | v0.9（草案） |
+| 日期 | 2026-12-04 |
 | 状态 | 待评审 |
 | 作者 | dxy |
 | 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/rpc-commands.md`、`docs/json.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6 |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示 |
 
 ### 0.1 目的与范围
 
@@ -667,7 +667,7 @@ flowchart LR
 
 ### 4.3 Skills
 
-目录：`<资源目录>/skills/<name>/SKILL.md`（Agent Skills 规范，Pi 原生识别，亦可被 Claude Code / Codex 使用）。Pi 原生从 `~/.agents/skills/` 与工作区祖先目录的 `.agents/skills/` 发现 Skill（前者在自管 Pi 目录下仍会被发现，属已知残余）；随包 Skill 通过扩展 `resources_discover` 注入 `skillPaths`，无需复制到每个工作区；开发期也可直接放在仓库 `.agents/skills/` 下调试。
+目录：`<资源目录>/skills/<name>/SKILL.md`（Agent Skills 规范，Pi 原生识别，亦可被 Claude Code / Codex 使用）。Pi 原生从 `~/.agents/skills/` 与工作区祖先目录的 `.agents/skills/` 发现 Skill（前者在自管 Pi 目录下仍会被发现，属已知残余）；随包 Skill 通过扩展 `resources_discover` 注入 `skillPaths`，无需复制到每个工作区；Pi 仅在启用 `read` / `bash` 工具时才把技能放进系统提示（让模型自行读文件），未启用时随包 SKILL.md 由扩展 `before_agent_start` 内联进系统提示（只内联 `<资源目录>/skills`，不含用户全局技能）；开发期也可直接放在仓库 `.agents/skills/` 下调试。
 
 | Skill | 触发 | 步骤 | 关键安全规则 |
 |---|---|---|---|
@@ -770,7 +770,7 @@ flowchart LR
 | project_id | INTEGER FK | |
 | boss_job_id | TEXT NOT NULL | 平台岗位稳定 ID；与 project_id 联合唯一，是岗位入库与沟通对齐的身份 |
 | encrypt_job_id | TEXT | 列表 API 的 encryptJobId，供页面招呼定位卡片；V2 增量加入，legacy 行可为 NULL，新入库必须非空 |
-| similarity_key | TEXT | md5(norm_company + norm_title + norm_city)，仅用于相似岗位分组与展示，不作为唯一键 |
+| similarity_key | TEXT | sha256(norm_company + norm_title + norm_city)（哈希算法为实现细节），仅用于相似岗位分组与展示，不作为唯一键 |
 | title, company, city, district | TEXT | |
 | salary_text, salary_avg, salary_tier | TEXT / REAL / TEXT | "15K-25K·14薪" → avg；tier：<8K / 8-15K / 15-30K / 30-50K / 50K+ |
 | experience, degree | TEXT | |

@@ -94,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "orphan task reconcile failed"),
     }
-    // 遗留 Chrome（上次进程被强杀）：按命令行归属（--user-data-dir=<HOME>/projects/…）识别并关闭（§4.4 规则 4）
+    // 遗留 Chrome（上次进程被强杀）：按命令行归属（--user-data-dir=<HOME>/projects/…）识别并关闭（§4.4 规则 5）
     let legacy = bossagent_backend::browser::cdp::reconcile_startup(&state).await;
     if !legacy.is_empty() {
         let pids: Vec<u32> = legacy.iter().map(|c| c.pid).collect();
