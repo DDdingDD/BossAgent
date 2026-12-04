@@ -136,7 +136,7 @@ impl JobFilter {
 }
 
 /// 第一个出现且非 null 的参数值。
-fn param<'a>(q: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+pub(crate) fn param<'a>(q: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().filter_map(|k| q.get(k)).find(|v| !v.is_null())
 }
 
@@ -181,7 +181,7 @@ fn flag(v: Option<&Value>) -> bool {
 }
 
 /// 页长：缺省 `default`，范围 `1..=max`。
-fn limit(v: Option<&Value>, (max, default): (u64, u64)) -> Result<usize, AppError> {
+pub(crate) fn limit(v: Option<&Value>, (max, default): (u64, u64)) -> Result<usize, AppError> {
     match v {
         None | Some(Value::Null) => Ok(default as usize),
         Some(raw) => query_u64(raw)
