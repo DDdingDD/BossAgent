@@ -14,6 +14,8 @@ desktop/release/
 *.db-shm
 *.db-wal
 logs/
+# 用户的真实简历样本（仅用于本地解析验证，永不入库）
+/resume/
 
 # Python
 __pycache__/
