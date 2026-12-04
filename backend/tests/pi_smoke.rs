@@ -1,9 +1,10 @@
 //! 真实 Pi 冒烟（ARCH §14.1 验证项 #3 #4 #11）。`#[ignore]`：本机全局安装 Pi 1.6.x 时用 `cargo test --ignored pi_smoke` 运行。
 //!
 //! 覆盖：随包扩展 `resources/pi-extensions/bossagent.ts` 被真实 Pi 以 `-e` 加载（`get_commands` 含 `bossagent:health`，
-//! 无 `extension_error`）；`resources_discover` 贡献的 `resources/skills` 被真实 Pi 识别（`skill:job-search` 命令）；
-//! `/bossagent:health` → `disposition:"handled"`，`entry_appended` 的 `bossagent.health` 条目里声明的工具恰为
-//! 11 个 `mcp__bossagent__*`，无内置工具与 `tool_search`；`--approve` 是一次性信任决定，前后 `trust.json` 无变化；
+//! 无 `extension_error`）；`resources_discover` 贡献的 `resources/skills` 被真实 Pi 识别（`skill:job-search` /
+//! `skill:resume-match` 命令）；`/bossagent:health` → `disposition:"handled"`，`entry_appended` 的 `bossagent.health`
+//! 条目里声明的工具恰为 18 个 `mcp__bossagent__*`，无内置工具与 `tool_search`；`--approve` 是一次性信任决定，前后
+//! `trust.json` 无变化；
 //! 条目里的 `agentDir` 指向自管目录 `<HOME>/agent/pi`，而非 `~/.pi/agent`（ADR-021）。
 //! 技能正文是否内联进系统提示（`before_agent_start`）需要模型回合，留给 S9 的真实模型 e2e 人工验收。
 
@@ -136,18 +137,38 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
     assert_eq!(health_cmd["source"], json!("extension"));
     assert!(health_cmd["sourceInfo"]["path"].as_str().is_some_and(|p| p.ends_with("bossagent.ts")), "{health_cmd}");
 
-    // `resources_discover` → skillPaths：真实 Pi 读到了随包技能（front-matter 合法才会出现在命令表）
-    let skill_cmd = commands.iter().find(|c| c["name"] == "skill:job-search").expect("随包技能 job-search 被 Pi 识别");
-    assert_eq!(skill_cmd["source"], json!("skill"));
-    let skill_path = skill_cmd["sourceInfo"]["path"].as_str().expect("skill path");
-    assert!(skill_path.replace('\\', "/").ends_with("resources/skills/job-search/SKILL.md"), "{skill_path}");
+    // `resources_discover` → skillPaths：真实 Pi 读到了随包技能（front-matter 合法才会出现在命令表；清单同 `skills.rs`）
+    for skill in ["job-search", "resume-match"] {
+        let skill_cmd = commands.iter().find(|c| c["name"] == format!("skill:{skill}")).unwrap_or_else(|| panic!("随包技能 {skill} 被 Pi 识别"));
+        assert_eq!(skill_cmd["source"], json!("skill"));
+        let skill_path = skill_cmd["sourceInfo"]["path"].as_str().expect("skill path");
+        assert!(skill_path.replace('\\', "/").ends_with(&format!("resources/skills/{skill}/SKILL.md")), "{skill_path}");
+    }
 
     // MCP 服务器在 Pi 内后台连接：工具未就绪前 health 条目可能偏少，轮询直到齐全（上限 15 s）
-    let mut expected: Vec<String> =
-        ["list_projects", "get_project", "create_project", "update_project_config", "request_login", "start_collection", "stop_collection", "get_login_state", "get_task_status", "search_jobs", "get_job"]
-            .iter()
-            .map(|t| format!("mcp__bossagent__{t}"))
-            .collect();
+    let mut expected: Vec<String> = [
+        "list_projects",
+        "get_project",
+        "create_project",
+        "update_project_config",
+        "request_login",
+        "start_collection",
+        "stop_collection",
+        "get_login_state",
+        "get_task_status",
+        "search_jobs",
+        "get_job",
+        "get_resume",
+        "get_profile",
+        "upsert_profile_items",
+        "confirm_profile_items",
+        "list_candidates",
+        "set_candidate_status",
+        "save_job_assessments",
+    ]
+    .iter()
+    .map(|t| format!("mcp__bossagent__{t}"))
+    .collect();
     expected.sort();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut attempts = 0;
@@ -164,9 +185,9 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
     };
     eprintln!("health tools ready after {attempts} attempt(s): {}", data["tools"]);
 
-    // 验证项 #4：恰好 11 个 mcp__bossagent__*，无内置工具、无 tool_search
+    // 验证项 #4：恰好 18 个 mcp__bossagent__*，无内置工具、无 tool_search
     assert!(tool_names(&data).iter().all(|t| t.starts_with("mcp__bossagent__")), "{data}");
-    assert_eq!(state.pi.snapshot().health_tools, Some(11));
+    assert_eq!(state.pi.snapshot().health_tools, Some(18));
     assert_eq!(data["piVersion"], json!(pkg.version));
     assert_eq!(data["model"], snap.model.as_ref().map(|m| m["id"].clone()).unwrap_or(Value::Null), "条目记录当前模型 id");
     // 验证项 #11：Pi 使用的是自管目录，不是 ~/.pi/agent

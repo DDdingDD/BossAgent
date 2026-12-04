@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use common::mcp::{connect, create_project_via_rest, pi_token, spawn_server};
 use serde_json::Value;
 
-/// M1 随包的技能目录（新增技能时同步；扩展按目录自动内联，无需改动）。
-const SKILLS: [&str; 1] = ["job-search"];
+/// 随包的技能目录，按目录名升序（新增技能时同步；扩展按目录自动内联，无需改动）。
+const SKILLS: [&str; 2] = ["job-search", "resume-match"];
 
 /// `resources/skills`（相对 `backend/`）。
 fn skills_dir() -> PathBuf {
@@ -125,5 +125,20 @@ async fn bundled_skills_match_mcp_catalogue() {
     // 岗位技能覆盖 M1 的采集 / 搜索链路：读配置、登录、启动、轮询、检索、详情、停止
     for name in ["get_project", "get_login_state", "start_collection", "get_task_status", "search_jobs", "get_job", "stop_collection"] {
         assert!(backticked(tools_section(&skills[0].body)).any(|t| t == name), "job-search 缺少 {name}");
+    }
+    // 简历技能覆盖 M2 的档案 / 画像 / 匹配链路：读简历、写档案、确认、读档案、写配置、检索、评估、候选
+    for name in [
+        "get_resume",
+        "upsert_profile_items",
+        "confirm_profile_items",
+        "get_profile",
+        "update_project_config",
+        "search_jobs",
+        "get_job",
+        "save_job_assessments",
+        "set_candidate_status",
+        "list_candidates",
+    ] {
+        assert!(backticked(tools_section(&skills[1].body)).any(|t| t == name), "resume-match 缺少 {name}");
     }
 }
