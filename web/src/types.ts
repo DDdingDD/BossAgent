@@ -517,19 +517,21 @@ export interface JobCard {
   similarity_key: string | null;
 }
 
-/** M1 只有候选人记录可读；简历 / 面试 / 沟通在 M2+ 接入前恒空。 */
+/** M2 只有候选人记录可读；简历 / 面试 / 沟通在 M3+ 接入前恒空。 */
 export interface JobRelated {
-  candidate: Record<string, unknown> | null;
+  candidate: CandidateRecord | null;
   resumes: unknown[];
   interviews: unknown[];
   conversation: unknown;
 }
 
-/** 详情 = 列表项 + JD + 福利 + 关联；读取即清零 `is_new`（PRD F-02-06）。 */
+/** 详情 = 列表项 + JD + 福利 + 关联 + Agent 评估；读取即清零 `is_new`（PRD F-02-06）。 */
 export interface JobDetail extends JobCard {
   description: string;
   welfare: string[];
   related: JobRelated;
+  /** Agent 匹配分析（PRD F-05-04）；未评估 → null。 */
+  agent_assessment: AgentAssessment | null;
 }
 
 export interface JobList {
@@ -554,6 +556,112 @@ export interface JobsFilterMeta {
   fetched_at: string | null;
   cached: boolean;
   stale: boolean;
+}
+
+/* ---------- 简历 / 档案 / 候选：ARCH §9.2、§10.7；PRD F-03 / F-05 ---------- */
+
+/** 简历版本（`ResumeView`）：`file_path` 相对 HOME，界面只用 `file_name` 展示。 */
+export interface ResumeView {
+  id: number;
+  project_id: number;
+  version: number;
+  /** `md` / `txt` / `pdf` / `docx`。 */
+  format: string;
+  file_name: string;
+  file_path: string;
+  /** 提取文本的非空白字符数。 */
+  text_chars: number;
+  /** 没有文本层（扫描件 / 空文档）：无法抽取档案项，需上传文本版。 */
+  needs_ocr: boolean;
+  revision: number;
+  created_at: string;
+}
+
+/** `GET /api/resumes/:id/text`：`text` ≤ 200 KB（超出按字符边界截断），`chars` 为完整文本的字符数。 */
+export interface ResumeText {
+  text: string;
+  chars: number;
+  truncated: boolean;
+}
+
+/** 8 类：basic_info skill experience project education cert achievement summary。 */
+export type ProfileKind = 'basic_info' | 'skill' | 'experience' | 'project' | 'education' | 'cert' | 'achievement' | 'summary' | string;
+export type ProfileStatus = 'pending' | 'confirmed' | 'rejected';
+/** 简历解析（仅 MCP 写入）/ 手动录入 / 对话中用户确认。 */
+export type ProfileSource = 'resume' | 'manual' | 'conversation' | string;
+
+/** 档案项（`ProfileItemView`，REST / MCP 共用）；`ref` 形如 `[P-12]`。 */
+export interface ProfileItem {
+  id: number;
+  ref: string;
+  project_id: number;
+  resume_id: number | null;
+  resume_version: number | null;
+  kind: ProfileKind;
+  label: string;
+  detail: Record<string, unknown>;
+  /** 仅 skill 可设：了解 / 熟悉 / 掌握 / 熟练 / 精通。 */
+  proficiency: string | null;
+  source: ProfileSource;
+  source_quote: string | null;
+  /** 简历项 `{resume_id, version, start, end}`（偏移为原文字节偏移）；手动项 `{by:"user", at}`；对话项 `{pi_session_id, message_id}`；可有 `merged_from` / `split_from`。 */
+  source_ref: Record<string, unknown> | null;
+  status: ProfileStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProfileCounts {
+  pending: number;
+  confirmed: number;
+  rejected: number;
+}
+
+export interface ProfilePage {
+  items: ProfileItem[];
+  /** 游标 `<kind>|<id>`，更换筛选须从头翻。 */
+  next_cursor: string | null;
+  counts: ProfileCounts;
+}
+
+/** `GET /api/profile/summary`：只由已确认项生成；没有已确认项 → null。 */
+export interface ProfileSummaryView {
+  counts: ProfileCounts;
+  skills: string[];
+  years: number | null;
+  education: { level: number; label: string } | null;
+  source_item_ids: number[];
+}
+
+export type CandidateStatus = 'new' | 'triaging' | 'shortlisted' | 'applied' | 'interviewing' | 'closed' | 'skipped' | string;
+
+/** 候选人记录（岗位详情 `related.candidate`）。 */
+export interface CandidateRecord {
+  status: CandidateStatus;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type CandidateCard = JobCard & CandidateRecord;
+
+export interface CandidatePage {
+  items: CandidateCard[];
+  next_cursor: string | null;
+  total: number;
+}
+
+/** Agent 匹配分析（PRD F-05-02 / F-05-04）：verdict recommend 推荐 / review 可看 / skip 不建议。 */
+export interface AgentAssessment {
+  verdict: string;
+  /** 引用的已确认档案项 `[P-n]`。 */
+  covered: string[];
+  to_confirm: string[];
+  gaps: string[];
+  risks: string[];
+  reasons: string[];
+  model: string | null;
+  assessed_at: string;
 }
 
 /* ---------- 桌面桥接（preload.cjs） ---------- */

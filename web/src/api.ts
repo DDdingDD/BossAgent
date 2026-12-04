@@ -8,6 +8,8 @@ import type {
   AgentStateResponse,
   AppSettings,
   AuditItem,
+  CandidateCard,
+  CandidatePage,
   EnvReport,
   HealthResponse,
   JobDetail,
@@ -18,9 +20,15 @@ import type {
   PiMessage,
   PiModel,
   PiSnapshot,
+  ProfileCounts,
+  ProfileItem,
+  ProfilePage,
+  ProfileSummaryView,
   Project,
   ProviderUpsertBody,
   ProviderView,
+  ResumeText,
+  ResumeView,
   TaskCurrentResponse,
   TaskEventsResponse,
   TaskLogsResponse,
@@ -29,6 +37,34 @@ import type {
   StopOutcome,
   LoginStateView,
 } from './types';
+
+/** `POST /api/profile/items` 请求体（手动 / 对话来源；简历来源只能由解析工具写入）。 */
+export interface ProfileItemBody {
+  kind: string;
+  label: string;
+  detail?: Record<string, unknown>;
+  /** 仅 skill 可设。 */
+  proficiency?: string | null;
+  source?: 'manual' | 'conversation';
+  source_quote?: string;
+  source_ref?: Record<string, unknown>;
+}
+
+/** `PATCH /api/profile/items/:id`：缺省字段保持不变；`proficiency: null` 清除；`status` 只接受 `pending`（恢复已拒绝项）。 */
+export interface ProfileItemPatch {
+  label?: string;
+  detail?: Record<string, unknown>;
+  proficiency?: string | null;
+  status?: 'pending';
+}
+
+export interface ProfileListQuery {
+  status: string;
+  /** 空串 / 缺省 = 全部类型。 */
+  kind?: string;
+  cursor?: string | null;
+  limit?: number;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -57,7 +93,10 @@ function buildQuery(params: Record<string, string | number | boolean | null | un
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  if (init.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  // multipart 的 Content-Type（含 boundary）由运行时生成，手动设置会让服务端解析不出字段
+  if (init.body !== undefined && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   let response: Response;
   try {
     response = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: 'no-store' });
@@ -79,6 +118,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (isRecord(body) && body.ok === true) return body.data as T;
   return body as T;
+}
+
+/** multipart 上传（简历）：响应信封与错误映射与 [`request`] 相同。 */
+export function upload<T>(path: string, form: FormData): Promise<T> {
+  return request<T>(path, { method: 'POST', body: form });
 }
 
 function asErrorBody(body: unknown): { code: string; message: string; details?: unknown } | null {
@@ -191,5 +235,57 @@ export const api = {
     /** 读取即清零该岗位的 `is_new`；跨方向 404。 */
     get: (id: number, projectId?: number) => request<JobDetail>(`/api/jobs/${id}${buildQuery({ project_id: projectId })}`),
     related: (id: number, projectId?: number) => request<JobRelated>(`/api/jobs/${id}/related${buildQuery({ project_id: projectId })}`),
+    /** 加入 / 更新候选（PRD F-05-03）：400 `VALIDATION{reason:"illegal_transition", from, to, reachable}`；岗位不存在 404。 */
+    setCandidate: (id: number, body: { status: string; note?: string | null }, projectId?: number) =>
+      request<CandidateCard>(`/api/jobs/${id}/candidate${buildQuery({ project_id: projectId })}`, { ...json(body), method: 'PUT' }),
+    /** 移出候选；不是候选 → 404。 */
+    removeCandidate: (id: number, projectId?: number) =>
+      request<{ removed: boolean }>(`/api/jobs/${id}/candidate${buildQuery({ project_id: projectId })}`, { method: 'DELETE' }),
+  },
+
+  /** 候选列表（PRD F-05-03）：`limit` 服务端上限 200；游标 `<updated_at>|<job_id>`。 */
+  candidates: {
+    list: (query: { status?: string; cursor?: string | null; limit?: number }, projectId?: number) =>
+      request<CandidatePage>(`/api/candidates${buildQuery({ ...query, project_id: projectId })}`),
+  },
+
+  // 简历版本（PRD F-03-01 / F-03-05）：只收 md / txt / pdf / docx，≤ 10 MB；错误 `VALIDATION{field:"file", reason}` / `PARSE_FAILED{reason}`
+  resumes: {
+    upload: (file: File, projectId?: number) => {
+      const form = new FormData();
+      form.append('file', file);
+      return upload<ResumeView>(`/api/resumes${buildQuery({ project_id: projectId })}`, form);
+    },
+    /** 新版本在前。 */
+    list: (projectId?: number) => request<{ items: ResumeView[] }>(`/api/resumes${buildQuery({ project_id: projectId })}`).then((r) => r.items),
+    get: (id: number, projectId?: number) => request<ResumeView>(`/api/resumes/${id}${buildQuery({ project_id: projectId })}`),
+    /** 提取文本（≤ 200 KB）；文件缺失 404。 */
+    text: (id: number, projectId?: number) => request<ResumeText>(`/api/resumes/${id}/text${buildQuery({ project_id: projectId })}`),
+  },
+
+  // 档案项（PRD F-03-03 / F-03-04 / F-03-06 / F-03-07）：写操作由服务端发布 profile.updated
+  profile: {
+    /** `id` 升序（录入顺序）；`limit` 服务端上限 200；返回三种状态的计数。 */
+    list: (query: ProfileListQuery, projectId?: number) => request<ProfilePage>(`/api/profile/items${buildQuery({ ...query, project_id: projectId })}`),
+    /** 单项（对话 `[P-n]` 定位用）；已合并 / 已拆分 → 404。 */
+    get: (id: number, projectId?: number) => request<ProfileItem>(`/api/profile/items/${id}${buildQuery({ project_id: projectId })}`),
+    create: (body: ProfileItemBody, projectId?: number) => request<ProfileItem>(`/api/profile/items${buildQuery({ project_id: projectId })}`, json(body)),
+    /** 编辑已确认 / 已拒绝项的内容 → 回到 pending。 */
+    patch: (id: number, patch: ProfileItemPatch, projectId?: number) =>
+      request<ProfileItem>(`/api/profile/items/${id}${buildQuery({ project_id: projectId })}`, { ...json(patch), method: 'PATCH' }),
+    /** `{ ids }`（全部须为 pending）→ `{ confirmed, counts }`；违规 id 见 `details.ids`。 */
+    confirm: (ids: number[], projectId?: number) =>
+      request<{ confirmed: number; counts: ProfileCounts }>(`/api/profile/items/confirm${buildQuery({ project_id: projectId })}`, json({ ids })),
+    /** `{ ids }`（pending / confirmed）→ `{ rejected, counts }`。 */
+    reject: (ids: number[], projectId?: number) =>
+      request<{ rejected: number; counts: ProfileCounts }>(`/api/profile/items/reject${buildQuery({ project_id: projectId })}`, json({ ids })),
+    /** `{ ids（≥ 2，同类型、均 pending）, label, detail, proficiency? }` → 新的 pending 项。 */
+    merge: (body: { ids: number[]; label: string; detail: Record<string, unknown>; proficiency?: string | null }, projectId?: number) =>
+      request<ProfileItem>(`/api/profile/items/merge${buildQuery({ project_id: projectId })}`, json(body)),
+    /** 原项须 pending；`{ items: [{ label, detail, proficiency? }] }`（2–10）→ `{ items }`。 */
+    split: (id: number, items: { label: string; detail: Record<string, unknown>; proficiency?: string | null }[], projectId?: number) =>
+      request<{ items: ProfileItem[] }>(`/api/profile/items/${id}/split${buildQuery({ project_id: projectId })}`, json({ items })),
+    /** 只含已确认项；没有已确认项 → null。 */
+    summary: (projectId?: number) => request<ProfileSummaryView | null>(`/api/profile/summary${buildQuery({ project_id: projectId })}`),
   },
 };

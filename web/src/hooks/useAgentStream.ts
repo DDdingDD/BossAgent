@@ -15,6 +15,7 @@ import type {
   PiAgentEvent,
   PiMessage,
   PiSnapshot,
+  ProfileCounts,
   Ticket,
   ToolCallBlock,
   ToolEnvelope,
@@ -50,6 +51,14 @@ export interface JobsUpdated {
   rejected: number;
 }
 
+/** `profile.updated`（档案项增删改 / 确认 / 拒绝 / 合并 / 拆分后发出）：档案页据此重拉列表与计数。 */
+export interface ProfileUpdated {
+  seq: number;
+  /** create | update | confirm | reject | merge | split。 */
+  reason: string;
+  counts: ProfileCounts | null;
+}
+
 export interface StreamState {
   snapshot: PiSnapshot | null;
   messages: PiMessage[];
@@ -61,6 +70,8 @@ export interface StreamState {
   confirmationResolutions: Record<string, ConfirmationResolution>;
   /** 最近一次岗位库变更；只保留最新一条，页面按 seq 去重。 */
   jobsUpdated: JobsUpdated | null;
+  /** 最近一次档案变更；只保留最新一条，页面按 seq 去重。 */
+  profileUpdated: ProfileUpdated | null;
   lastSeq: number;
   connection: ConnectionState;
 }
@@ -75,6 +86,7 @@ export type Action =
   | { type: 'confirmationResolved'; payload: ConfirmationResolved; seq?: number }
   | { type: 'confirmationsHydrated'; tickets: Ticket[]; knownIds: string[] }
   | { type: 'jobsUpdated'; payload: unknown; seq: number }
+  | { type: 'profileUpdated'; payload: unknown; seq: number }
   | { type: 'seq'; seq: number };
 
 export const initialState: StreamState = {
@@ -85,6 +97,7 @@ export const initialState: StreamState = {
   confirmations: {},
   confirmationResolutions: {},
   jobsUpdated: null,
+  profileUpdated: null,
   lastSeq: 0,
   connection: 'connecting',
 };
@@ -267,7 +280,7 @@ function applyAgentEvent(state: StreamState, event: PiAgentEvent): StreamState {
   }
 }
 
-/** `jobs.updated` 载荷 `{reason, inserted, updated, rejected}`；缺字段按 0 处理（reason 为 M2 的重评分预留）。 */
+/** `jobs.updated` 载荷 `{reason, inserted, updated, rejected}`；缺字段按 0 处理（`rescore` 为档案确认后的全库重评分）。 */
 export function parseJobsUpdated(payload: unknown, seq: number): JobsUpdated {
   const record = isRecord(payload) ? payload : {};
   const count = (key: string) => (typeof record[key] === 'number' ? (record[key] as number) : 0);
@@ -277,6 +290,18 @@ export function parseJobsUpdated(payload: unknown, seq: number): JobsUpdated {
     inserted: count('inserted'),
     updated: count('updated'),
     rejected: count('rejected'),
+  };
+}
+
+/** `profile.updated` 载荷 `{reason, counts}`；counts 形状不符时记 null（页面以列表接口的计数为准）。 */
+export function parseProfileUpdated(payload: unknown, seq: number): ProfileUpdated {
+  const record = isRecord(payload) ? payload : {};
+  const raw = isRecord(record.counts) ? record.counts : null;
+  const count = (key: string) => (typeof raw?.[key] === 'number' ? (raw[key] as number) : 0);
+  return {
+    seq,
+    reason: typeof record.reason === 'string' ? record.reason : '',
+    counts: raw ? { pending: count('pending'), confirmed: count('confirmed'), rejected: count('rejected') } : null,
   };
 }
 
@@ -293,6 +318,8 @@ export function reducer(state: StreamState, action: Action): StreamState {
       return { ...state, messages: action.messages, pendingBlocks: null, toolRuns: toolRunsFromMessages(action.messages) };
     case 'jobsUpdated':
       return { ...state, jobsUpdated: parseJobsUpdated(action.payload, action.seq) };
+    case 'profileUpdated':
+      return { ...state, profileUpdated: parseProfileUpdated(action.payload, action.seq) };
     case 'seq':
       return action.seq > state.lastSeq ? { ...state, lastSeq: action.seq } : state;
     case 'confirmationCreated': {
@@ -428,6 +455,9 @@ export function useAgentStream(projectId: number | null) {
       }
       case 'jobs.updated':
         dispatch({ type: 'jobsUpdated', payload: env.payload, seq: env.seq });
+        break;
+      case 'profile.updated':
+        dispatch({ type: 'profileUpdated', payload: env.payload, seq: env.seq });
         break;
       default:
         break;

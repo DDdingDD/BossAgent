@@ -113,7 +113,7 @@ export function App() {
           {page === 'chat' ? <Chat stream={stream} projects={projects} onOpenSettings={() => setPage('settings')} onNotice={onNotice} /> : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
           {page === 'jobs' ? <Jobs projects={projects} stream={stream} tasks={tasks} onNotice={onNotice} onOpenSettings={() => setPage('settings')} /> : null}
-          {page === 'resume' ? <Resume /> : null}
+          {page === 'resume' ? <Resume projects={projects} stream={stream} onNotice={onNotice} /> : null}
           {page === 'interviews' ? <Interviews /> : null}
         </div>
         <TaskPanel stream={tasks} projectId={projects.projectId} />

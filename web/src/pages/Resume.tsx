@@ -1,9 +1,343 @@
-// 简历页：M2 交付（ARCH §17），M0 占位。
+// 简历与档案页（PRD F-03 / F-05 入口）：左栏上传 + 版本历史（F-03-05）；右栏求职画像摘要（F-03-07）+ 档案项列表（F-03-04 / F-03-06）。
+// 列表数据走 useProfile（状态 Tab + 类型筛选 + 游标翻页，`profile.updated` 到达时重拉）；写操作全部走 REST，结果经全局提示反馈。
 
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PlaceholderPage } from '../components/PlaceholderPage';
+import { FileText, LoaderCircle, Plus, RefreshCw } from 'lucide-react';
+import { api, errorMessage } from '../api';
+import { Modal } from '../components/Modal';
+import { PageHeader } from '../components/PageHeader';
+import { ProfileItemList, type CardActions } from '../components/profile/ProfileItemList';
+import { ProfileItemModal, type EditorState } from '../components/profile/ProfileItemModal';
+import { ResumeTextDrawer } from '../components/profile/ResumeTextDrawer';
+import { ResumeUploader } from '../components/profile/ResumeUploader';
+import type { useAgentStream } from '../hooks/useAgentStream';
+import { useProfile } from '../hooks/useProfile';
+import type { useProjects } from '../hooks/useProjects';
+import { IDS_MAX, chunk, collectIds } from '../profile/batch';
+import { BUTTON, CHIP, HINT, PRIMARY, SECTION } from '../profile/styles';
+import type { ProfileItem, ProfileStatus, ProfileSummaryView, ResumeView } from '../types';
+import { formatTime } from '../util';
 
-export function Resume() {
+interface ResumeProps {
+  projects: ReturnType<typeof useProjects>;
+  stream: ReturnType<typeof useAgentStream>;
+  onNotice: (message: string) => void;
+}
+
+function yearsText(years: number): string {
+  return Number.isInteger(years) ? String(years) : years.toFixed(1);
+}
+
+export function Resume({ projects, stream, onNotice }: ResumeProps) {
   const { t } = useTranslation();
-  return <PlaceholderPage name={t('app.nav.resume')} />;
+  const projectId = projects.projectId;
+  const [tab, setTab] = useState<ProfileStatus>('pending');
+  const [kind, setKind] = useState('');
+  const [selected, setSelected] = useState<number[]>([]);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<number>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [confirmAllOpen, setConfirmAllOpen] = useState(false);
+  const [viewer, setViewer] = useState<{ resume: ResumeView; highlight: Record<string, unknown> | null } | null>(null);
+  const [resumes, setResumes] = useState<ResumeView[]>([]);
+  const [resumesLoading, setResumesLoading] = useState(false);
+  const [resumesError, setResumesError] = useState<string | null>(null);
+  const [resumesNonce, setResumesNonce] = useState(0);
+  const [summary, setSummary] = useState<ProfileSummaryView | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [summaryNonce, setSummaryNonce] = useState(0);
+  const updatedSeq = stream.profileUpdated?.seq ?? null;
+  const list = useProfile(projectId, { status: tab, kind }, updatedSeq);
+
+  useEffect(() => {
+    if (projectId === null) {
+      setResumes([]);
+      setResumesError(null);
+      setResumesLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setResumesLoading(true);
+    api.resumes
+      .list(projectId)
+      .then((items) => {
+        if (cancelled) return;
+        setResumes(items);
+        setResumesError(null);
+        setResumesLoading(false);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setResumesError(errorMessage(e));
+        setResumesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, resumesNonce]);
+
+  // 画像摘要只由已确认项构成：任何档案变更（本页或 Agent）后重拉
+  useEffect(() => {
+    if (projectId === null) {
+      setSummary(null);
+      setSummaryError(null);
+      return undefined;
+    }
+    let cancelled = false;
+    api.profile
+      .summary(projectId)
+      .then((view) => {
+        if (cancelled) return;
+        setSummary(view);
+        setSummaryError(null);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setSummaryError(errorMessage(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, updatedSeq, summaryNonce]);
+
+  // 换方向：勾选 / 编辑器 / 抽屉 / 二次确认都只对旧方向有意义
+  useEffect(() => {
+    setSelected([]);
+    setEditor(null);
+    setViewer(null);
+    setConfirmAllOpen(false);
+  }, [projectId]);
+
+  const reloadResumes = useCallback(() => setResumesNonce((n) => n + 1), []);
+
+  if (projectId === null) {
+    return (
+      <div className="flex h-full flex-col">
+        <PageHeader title={t('resume.title')} />
+        <div className="p-6 text-sm text-ink-3">{t('resume.noProject')}</div>
+      </div>
+    );
+  }
+
+  const markBusy = (ids: number[], on: boolean) =>
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      ids.forEach((id) => (on ? next.add(id) : next.delete(id)));
+      return next;
+    });
+
+  /** 单项写操作：标记忙碌 → REST → 提示并重拉列表；失败只提示，不改本地状态。 */
+  const run = async (ids: number[], done: string, action: () => Promise<unknown>) => {
+    markBusy(ids, true);
+    try {
+      await action();
+      onNotice(done);
+      setSelected((prev) => prev.filter((id) => !ids.includes(id)));
+      list.reload();
+    } catch (e) {
+      onNotice(t('resume.actions.failed', { message: errorMessage(e) }));
+    } finally {
+      markBusy(ids, false);
+    }
+  };
+
+  const changeTab = (next: ProfileStatus) => {
+    setTab(next);
+    setSelected([]);
+  };
+
+  const changeKind = (next: string) => {
+    setKind(next);
+    setSelected([]);
+  };
+
+  const toggleSelect = (id: number) => setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+
+  const openMerge = () => {
+    const items = list.items.filter((item) => selected.includes(item.id));
+    if (items.length < 2 || items.some((item) => item.kind !== items[0].kind)) return;
+    setEditor({ mode: 'merge', items });
+  };
+
+  /** 「全部确认」覆盖当前筛选之外的全部待确认项：先把 id 取全，再按服务端上限分批提交。 */
+  const confirmAll = async () => {
+    setBatchBusy(true);
+    try {
+      const ids = await collectIds((cursor) => api.profile.list({ status: 'pending', limit: IDS_MAX, cursor }, projectId));
+      let confirmed = 0;
+      for (const batch of chunk(ids, IDS_MAX)) {
+        confirmed += (await api.profile.confirm(batch, projectId)).confirmed;
+      }
+      onNotice(t('resume.actions.confirmDone', { n: confirmed }));
+    } catch (e) {
+      onNotice(t('resume.actions.failed', { message: errorMessage(e) }));
+    } finally {
+      setConfirmAllOpen(false);
+      setBatchBusy(false);
+      setSelected([]);
+      list.reload();
+    }
+  };
+
+  const showQuote = async (item: ProfileItem) => {
+    if (item.resume_id === null) return;
+    try {
+      const known = resumes.find((resume) => resume.id === item.resume_id);
+      const resume = known ?? (await api.resumes.get(item.resume_id, projectId));
+      setViewer({ resume, highlight: item.source_ref });
+    } catch (e) {
+      onNotice(t('resume.actions.failed', { message: errorMessage(e) }));
+    }
+  };
+
+  const onUploaded = (resume: ResumeView) => {
+    reloadResumes();
+    onNotice(
+      resume.needs_ocr
+        ? t('resume.upload.uploadedNeedsOcr', { version: resume.version })
+        : t('resume.upload.uploaded', { name: resume.file_name, version: resume.version }),
+    );
+  };
+
+  const onSaved = (message: string) => {
+    setEditor(null);
+    setSelected([]);
+    onNotice(message);
+    list.reload();
+  };
+
+  const card: CardActions = {
+    onEdit: (item) => setEditor({ mode: 'edit', item }),
+    onConfirm: (item) => void run([item.id], t('resume.actions.confirmDone', { n: 1 }), () => api.profile.confirm([item.id], projectId)),
+    onReject: (item) => void run([item.id], t('resume.actions.rejectDone', { n: 1 }), () => api.profile.reject([item.id], projectId)),
+    onRestore: (item) => void run([item.id], t('resume.actions.restoreDone'), () => api.profile.patch(item.id, { status: 'pending' }, projectId)),
+    onSplit: (item) => setEditor({ mode: 'split', item }),
+    onShowQuote: (item) => void showQuote(item),
+  };
+
+  const pendingTotal = list.counts?.pending ?? 0;
+
+  return (
+    <div className="flex h-full flex-col">
+      <PageHeader title={t('resume.title')}>
+        <button type="button" onClick={() => setEditor({ mode: 'create' })} className={BUTTON}>
+          <Plus className="h-3.5 w-3.5" />
+          {t('resume.actions.create')}
+        </button>
+      </PageHeader>
+      <div className="flex min-h-0 flex-1">
+        <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-r border-border">
+          <div className="border-b border-border p-4">
+            <ResumeUploader projectId={projectId} disabled={false} onUploaded={onUploaded} />
+          </div>
+          <div className="p-4">
+            <div className="flex items-center justify-between">
+              <h3 className={SECTION}>{t('resume.upload.title')}</h3>
+              <button type="button" disabled={resumesLoading} onClick={reloadResumes} className="p-1 text-ink-3 hover:text-ink" title={t('jobs.filter.refresh')}>
+                <RefreshCw className={`h-3.5 w-3.5 ${resumesLoading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+            {resumesError ? <div className="mt-2 text-xs text-bad">{t('resume.upload.loadFailed', { message: resumesError })}</div> : null}
+            {!resumesError && resumes.length === 0 ? (
+              <div className="mt-2 text-xs text-ink-3">{resumesLoading ? t('common.loading') : t('resume.upload.empty')}</div>
+            ) : null}
+            <ul className="mt-2 space-y-1.5">
+              {resumes.map((resume, index) => (
+                <li key={resume.id} className="rounded-lg border border-border bg-canvas p-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs text-accent">v{resume.version}</span>
+                    {index === 0 ? <span className="rounded-full bg-ok-soft px-1.5 py-0 text-[11px] text-ok">{t('resume.upload.latest')}</span> : null}
+                    <span className="ml-auto text-xs uppercase text-ink-3">{resume.format}</span>
+                  </div>
+                  <div className="mt-1 truncate text-xs text-ink-2" title={resume.file_name}>
+                    {resume.file_name}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-3">
+                    <span>{t('resume.upload.columns.chars', { n: resume.text_chars })}</span>
+                    <span>{formatTime(resume.created_at)}</span>
+                    {resume.needs_ocr ? <span className="rounded-full bg-warn-soft px-1.5 py-0 text-[11px] text-warn">{t('resume.upload.needsOcr')}</span> : null}
+                  </div>
+                  {resume.needs_ocr ? <div className="mt-1 text-xs text-warn">{t('resume.upload.needsOcrHint')}</div> : null}
+                  <button type="button" onClick={() => setViewer({ resume, highlight: null })} className={`${BUTTON} mt-2`}>
+                    <FileText className="h-3.5 w-3.5" />
+                    {t('resume.upload.viewText')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </aside>
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          <section className="border-b border-border px-4 py-3">
+            <div className="flex items-center gap-2">
+              <h3 className={SECTION}>{t('resume.summary.title')}</h3>
+              <button
+                type="button"
+                onClick={() => setSummaryNonce((n) => n + 1)}
+                className="p-1 text-ink-3 hover:text-ink"
+                title={t('jobs.filter.refresh')}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+              <span className={HINT}>{t('resume.summary.hint')}</span>
+            </div>
+            {summaryError ? <div className="mt-1 text-xs text-bad">{t('resume.summary.loadFailed', { message: summaryError })}</div> : null}
+            {!summaryError && summary === null ? <div className="mt-1 text-xs text-ink-3">{t('resume.summary.empty')}</div> : null}
+            {summary ? (
+              <dl className="mt-2 grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1 text-sm">
+                <dt className="text-ink-3">{t('resume.summary.skills')}</dt>
+                <dd className="flex min-w-0 flex-wrap gap-1">
+                  {summary.skills.length === 0 ? <span className="text-ink-3">—</span> : summary.skills.map((skill) => <span key={skill} className={CHIP}>{skill}</span>)}
+                </dd>
+                <dt className="text-ink-3">{t('resume.summary.years')}</dt>
+                <dd className="text-ink">{summary.years === null ? <span className="text-ink-3">—</span> : t('resume.summary.yearsValue', { years: yearsText(summary.years) })}</dd>
+                <dt className="text-ink-3">{t('resume.summary.education')}</dt>
+                <dd className="text-ink">{summary.education ? summary.education.label : <span className="text-ink-3">—</span>}</dd>
+              </dl>
+            ) : null}
+          </section>
+          <ProfileItemList
+            list={list}
+            tab={tab}
+            onTabChange={changeTab}
+            kind={kind}
+            onKindChange={changeKind}
+            selected={selected}
+            onToggleSelect={toggleSelect}
+            onMerge={openMerge}
+            onConfirmAll={() => setConfirmAllOpen(true)}
+            busyIds={busyIds}
+            card={card}
+          />
+        </div>
+
+        {viewer ? <ResumeTextDrawer resume={viewer.resume} projectId={projectId} highlight={viewer.highlight} onClose={() => setViewer(null)} /> : null}
+      </div>
+
+      {editor ? <ProfileItemModal editor={editor} projectId={projectId} onClose={() => setEditor(null)} onSaved={onSaved} /> : null}
+
+      {confirmAllOpen ? (
+        <Modal
+          title={t('resume.items.confirmAllTitle')}
+          onClose={() => setConfirmAllOpen(false)}
+          footer={
+            <div className="flex justify-end gap-2">
+              <button type="button" disabled={batchBusy} onClick={() => setConfirmAllOpen(false)} className={BUTTON}>
+                {t('common.cancel')}
+              </button>
+              <button type="button" disabled={batchBusy} onClick={() => void confirmAll()} className={PRIMARY}>
+                {batchBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+                {t('resume.items.confirmAllAction', { n: pendingTotal })}
+              </button>
+            </div>
+          }
+        >
+          <div className="text-sm text-ink-2">{t('resume.items.confirmAllBody', { n: pendingTotal })}</div>
+          <div className="mt-2 text-xs text-ink-3">{t('resume.items.confirmAllHint')}</div>
+        </Modal>
+      ) : null}
+    </div>
+  );
 }

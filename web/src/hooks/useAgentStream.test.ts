@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialState, parseJobsUpdated, reducer } from './useAgentStream';
+import { initialState, parseJobsUpdated, parseProfileUpdated, reducer } from './useAgentStream';
 import type { ConfirmationResolved, Ticket } from '../types';
 
 function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
@@ -84,5 +84,33 @@ describe('jobs.updated tracking', () => {
   it('tolerates unknown payloads', () => {
     expect(parseJobsUpdated(undefined, 1)).toEqual({ seq: 1, reason: '', inserted: 0, updated: 0, rejected: 0 });
     expect(parseJobsUpdated({ inserted: 'x', updated: 2 }, 3)).toEqual({ seq: 3, reason: '', inserted: 0, updated: 2, rejected: 0 });
+  });
+
+  it('carries the rescore reason emitted after profile confirmation', () => {
+    const state = reducer(initialState, { type: 'jobsUpdated', payload: { reason: 'rescore', inserted: 0, updated: 12, rejected: 0 }, seq: 9 });
+    expect(state.jobsUpdated).toEqual({ seq: 9, reason: 'rescore', inserted: 0, updated: 12, rejected: 0 });
+  });
+});
+
+describe('profile.updated tracking', () => {
+  it('keeps only the latest change and clears it on project switch', () => {
+    let state = reducer(initialState, {
+      type: 'profileUpdated',
+      payload: { reason: 'confirm', counts: { pending: 2, confirmed: 5, rejected: 1 } },
+      seq: 21,
+    });
+    expect(state.profileUpdated).toEqual({ seq: 21, reason: 'confirm', counts: { pending: 2, confirmed: 5, rejected: 1 } });
+
+    state = reducer(state, { type: 'profileUpdated', payload: { reason: 'merge', counts: { pending: 1, confirmed: 5, rejected: 1 } }, seq: 22 });
+    expect(state.profileUpdated).toEqual({ seq: 22, reason: 'merge', counts: { pending: 1, confirmed: 5, rejected: 1 } });
+
+    state = reducer(state, { type: 'reset' });
+    expect(state.profileUpdated).toBeNull();
+  });
+
+  it('tolerates unknown payloads and malformed counts', () => {
+    expect(parseProfileUpdated(undefined, 1)).toEqual({ seq: 1, reason: '', counts: null });
+    expect(parseProfileUpdated({ reason: 'create', counts: 'x' }, 2)).toEqual({ seq: 2, reason: 'create', counts: null });
+    expect(parseProfileUpdated({ reason: 'split', counts: { pending: 3 } }, 3)).toEqual({ seq: 3, reason: 'split', counts: { pending: 3, confirmed: 0, rejected: 0 } });
   });
 });
