@@ -1,4 +1,4 @@
-import type { DesktopSettings } from './types';
+import type { DesktopSettings, TaskView } from './types';
 
 declare global {
   interface Window {
@@ -9,6 +9,7 @@ declare global {
       setSettings: (settings: Omit<DesktopSettings, 'supported'>) => Promise<DesktopSettings>;
       setTheme: (theme: 'dark' | 'light') => void;
       openPath: (target: string) => Promise<void>;
+      startBossLogin: (projectId: number) => Promise<TaskView>;
     };
   }
 }

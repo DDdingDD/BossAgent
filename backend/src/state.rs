@@ -65,6 +65,8 @@ pub struct AppState {
     pub zhipin: Arc<ZhipinClient>,
     /// 方向级 Cookie 桶：值仅内存，按方向隔离，不跨方向回退（ARCH §11.5）。
     pub cookies: Arc<CookieJar>,
+    /// 应用内扫码任务的一次性 Cookie 提交项；值只经内存通道，不入库。
+    pub in_app_logins: Arc<crate::tasks::login::InAppLoginRegistry>,
     /// CDP 探测缓存（`GET /api/health` 轮询，2 s）；预检不走缓存。
     pub cdp_probe: Arc<crate::browser::cdp::ProbeCache>,
 }
@@ -103,6 +105,7 @@ impl AppState {
             http: crate::zhipin::http::loopback_client(Duration::from_secs(1), Duration::from_millis(500)),
             zhipin: Arc::new(ZhipinClient::new()),
             cookies: Arc::new(CookieJar::new()),
+            in_app_logins: Arc::new(crate::tasks::login::InAppLoginRegistry::new()),
             cdp_probe: Arc::new(crate::browser::cdp::ProbeCache::new(Duration::from_secs(2))),
         }
     }

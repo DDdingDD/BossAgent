@@ -4,3 +4,4 @@
 {"id":"c4","type":"stop"}
 {"id":"c5","type":"process_partial","file":"<path>/crawl_partial.json"}
 {"id":"c6","type":"ocr","file":"<path>/resume/raw.pdf","dpi":200}
+{"id":"c7","type":"login","chrome_profile":"<path>","port":9333,"headless":true,"cookies":[{"name":"wt2","value":"fake-wt2","domain":".zhipin.com","path":"/","secure":true,"http_only":true,"expires_at":"2026-12-09T00:00:00+08:00"}]}

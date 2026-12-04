@@ -13,6 +13,7 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createBossLogin } from './boss-login.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isPackaged = app.isPackaged;
@@ -35,6 +36,7 @@ let bossagentHome = '';
 let layout = null;
 let backendError = '';
 let isQuitting = false;
+let bossLogin = null;
 let desktopSettings = normalizeSettings();
 
 function normalizeSettings(value = {}) {
@@ -468,6 +470,7 @@ app.whenReady().then(async () => {
     await startBackend();
     attachRuntimeTokenInjection();
     attachContentSecurityPolicy();
+    bossLogin = createBossLogin({ BrowserWindow, session, backendUrl, runtimeToken, getMainWindow: () => mainWindow });
     await createWindow();
     await syncTray();
   } catch (error) {
@@ -479,6 +482,12 @@ app.whenReady().then(async () => {
 });
 
 ipcMain.handle('bossagent:settings:get', () => ({ supported: true, ...desktopSettings }));
+
+ipcMain.handle('bossagent:boss-login:start', async (event, projectId) => {
+  if (!trustedUrl(event.senderFrame?.url || '')) throw new Error('Untrusted boss-login request');
+  if (!bossLogin) throw new Error('BOSS 登录尚未就绪');
+  return bossLogin.start(projectId);
+});
 
 ipcMain.handle('bossagent:settings:set', async (_event, value) => {
   desktopSettings = normalizeSettings(value);
@@ -510,7 +519,8 @@ app.on('before-quit', (event) => {
   if (isQuitting) return;
   event.preventDefault();
   isQuitting = true;
-  stopBackend().finally(() => app.quit());
+  const loginCleanup = bossLogin?.shutdown() ?? Promise.resolve();
+  loginCleanup.finally(stopBackend).finally(() => app.quit());
 });
 
 app.on('window-all-closed', () => {

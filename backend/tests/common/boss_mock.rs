@@ -34,6 +34,10 @@ impl BossMock {
 async fn user_info(State(mock): State<Arc<BossMock>>) -> Json<Value> {
     *mock.hits.lock().unwrap() += 1;
     let reply = mock.replies.lock().unwrap().pop_front().unwrap_or_else(|| json!({ "code": 0, "zpData": { "userId": 42, "name": "张三" } }));
+    // 测试可用 __delay_ms 卡住指定一次响应，验证调用方的取消与绝对截止。
+    if let Some(delay) = reply.get("__delay_ms").and_then(Value::as_u64) {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     Json(reply)
 }
 

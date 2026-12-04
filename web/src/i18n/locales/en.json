@@ -64,7 +64,7 @@
     "belongsTo": "Task belongs to: {{name}}",
     "queued": "Waiting for the browser lock…",
     "login": {
-      "waiting": "Finish logging in in the Chrome window (valid for 10 minutes)",
+      "waiting": "Finish logging in in the login window (valid for 10 minutes)",
       "stopped": "Login cancelled",
       "done": "Logged in; cookie expires {{expires}}"
     },
@@ -205,18 +205,21 @@
   },
   "login": {
     "title": "Log in to BOSS Zhipin",
-    "intro": "A dedicated Chrome window opens for this job-search track (separate profile — it does not touch the Chrome you use every day).",
+    "introInApp": "The official BOSS login page opens inside the app. After login, a temporary headless Chrome saves this track's login state so collection can continue after a restart.",
+    "introChrome": "A dedicated Chrome window opens for this job-search track (separate profile — it does not touch the Chrome you use every day).",
     "steps": {
-      "scan": "Scan the QR code / sign in inside Chrome. If a security check appears, complete it yourself — BossAgent never bypasses verification.",
-      "detect": "Detected automatically within ~3 seconds of a successful login; there is no “I'm logged in” button.",
-      "timeout": "Ends after 10 minutes and releases the browser; you can stop it from the task panel at any time."
+      "scan": "Scan the QR code / sign in on the official BOSS page. If a security check appears, complete it yourself — BossAgent never bypasses verification.",
+      "detect": "Successful login is detected automatically; there is no “I'm logged in” button.",
+      "timeout": "Ends after 10 minutes and cleans up login resources; you can stop it from the task panel at any time."
     },
     "bound": "This app is bound to BOSS account #{{id}}. This track must sign in with the same account; other accounts are rejected and the binding never changes automatically.",
     "unbound": "The first account that signs in becomes the app's only BOSS account; every job-search track must use that same account afterwards.",
-    "browserRunning": "Chrome for this track is already running (port {{port}}) and will be reused.",
+    "browserRunning": "Chrome for this track is already running (port {{port}}) and will be reused when needed.",
     "current": "Login status",
-    "start": "Open Chrome to log in",
-    "started": "Login task started — finish signing in inside the Chrome window."
+    "startInApp": "Scan QR code in app",
+    "startChrome": "Open Chrome to log in",
+    "chromeFallback": "Use Chrome instead",
+    "started": "Login task started — finish signing in in the login window."
   },
   "collectConfig": {
     "title": "Collection settings",
@@ -377,8 +380,8 @@
       "browserStale": "Registered (port {{port}}) but not running",
       "browserNone": "Not started",
       "reloginTitle": "Log in again",
-      "relogin": "Open Chrome to log in",
-      "reloginHint": "Scan again when the login expired or a refresh is recommended; opens this track's dedicated Chrome.",
+      "relogin": "Log in to BOSS",
+      "reloginHint": "Scan again when the login expired or a refresh is recommended; uses in-app login by default, with this track's dedicated Chrome as a fallback.",
       "noProject": "Select a job-search track on the left first"
     },
     "health": "Health",

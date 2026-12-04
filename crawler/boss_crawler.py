@@ -34,6 +34,7 @@ import json
 import os
 import random
 import re
+import socket
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -132,18 +133,89 @@ def iso_expiry(expires: Any) -> str | None:
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def valid_cookie_domain(domain: Any) -> bool:
+    """只允许 BOSS 裸域或其合法 DNS 子域；欺骗后缀、端口、路径与空标签均不匹配。"""
+    if not isinstance(domain, str):
+        return False
+    normalized = domain.lower().removeprefix(".")
+    if normalized != COOKIE_DOMAIN_SUFFIX and not normalized.endswith("." + COOKIE_DOMAIN_SUFFIX):
+        return False
+    return all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is not None for label in normalized.split("."))
+
+
+def epoch_expiry(expires_at: Any, index: int) -> float | None:
+    """Rust 的 ISO ``expires_at`` → CDP epoch 秒；错误消息不带原始值，避免泄漏敏感输入。"""
+    if expires_at is None:
+        return None
+    if not isinstance(expires_at, str):
+        raise WorkerError("PARSE_ERROR", f"cookies[{index}].expires_at 必须是 ISO 8601 字符串或 null")
+    try:
+        parsed = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("missing timezone")
+        expires = parsed.timestamp()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise WorkerError("PARSE_ERROR", f"cookies[{index}].expires_at 不是带时区的合法 ISO 8601 时间") from exc
+    if expires <= 0:
+        raise WorkerError("PARSE_ERROR", f"cookies[{index}].expires_at 必须晚于 Unix epoch")
+    return expires
+
+
+def prepare_login_cookies(raw: Any) -> list[dict[str, Any]]:
+    """校验 Rust 注入的登录 Cookie，并映射为 DrissionPage ``page.set.cookies`` 字段。
+
+    只接受登录态三项、非空字符串值和 BOSS 域；``http_only`` / ``expires_at`` 分别转成 CDP 的
+    ``httpOnly`` / ``expires``。任何错误消息只含数组下标或字段名，绝不包含 Cookie 值。
+    """
+    if not isinstance(raw, list):
+        raise WorkerError("PARSE_ERROR", "login.cookies 必须是数组")
+    items: list[dict[str, Any]] = []
+    for index, cookie in enumerate(raw):
+        if not isinstance(cookie, dict):
+            raise WorkerError("PARSE_ERROR", f"cookies[{index}] 必须是对象")
+        name, value, domain = cookie.get("name"), cookie.get("value"), cookie.get("domain")
+        if name not in COOKIE_NAMES:
+            raise WorkerError("PARSE_ERROR", f"cookies[{index}].name 只允许 wt2 / __zp_stoken__ / bst")
+        if not isinstance(value, str) or not value:
+            raise WorkerError("PARSE_ERROR", f"cookies[{index}] 的 Cookie 值不得为空")
+        if not valid_cookie_domain(domain):
+            raise WorkerError("PARSE_ERROR", f"cookies[{index}].domain 必须是 zhipin.com 或其子域")
+        item: dict[str, Any] = {"name": name, "value": value, "domain": domain.strip()}
+        if cookie.get("path") is not None:
+            if not isinstance(cookie["path"], str) or not cookie["path"].startswith("/"):
+                raise WorkerError("PARSE_ERROR", f"cookies[{index}].path 必须是以 / 开头的字符串")
+            item["path"] = cookie["path"]
+        for source, target in (("secure", "secure"), ("http_only", "httpOnly")):
+            if cookie.get(source) is not None:
+                if not isinstance(cookie[source], bool):
+                    raise WorkerError("PARSE_ERROR", f"cookies[{index}].{source} 必须是 bool")
+                item[target] = cookie[source]
+        expires = epoch_expiry(cookie.get("expires_at"), index)
+        if expires is not None:
+            item["expires"] = expires
+        items.append(item)
+    if not any(item["name"] == "wt2" for item in items):
+        raise WorkerError("COOKIE_EXPIRED", "注入 Cookie 缺少登录态 wt2，请重新登录")
+    return items
+
+
 def export_cookies(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """从 CDP cookie 列表挑出登录态三项；值为空或域不匹配的丢弃。"""
+    """从 CDP cookie 列表挑出登录态三项；值为空或域不匹配的丢弃，保留可用的 Cookie 元数据。"""
     items: list[dict[str, Any]] = []
     for cookie in raw:
         name = cookie.get("name")
         domain = cookie.get("domain") or ""
         value = cookie.get("value") or ""
-        normalized_domain = domain.lstrip(".")
-        domain_matches = normalized_domain == COOKIE_DOMAIN_SUFFIX or normalized_domain.endswith("." + COOKIE_DOMAIN_SUFFIX)
-        if name not in COOKIE_NAMES or not domain_matches or not value:
+        if name not in COOKIE_NAMES or not valid_cookie_domain(domain) or not value:
             continue
-        items.append({"name": name, "value": value, "domain": domain, "expires_at": iso_expiry(cookie.get("expires"))})
+        item = {"name": name, "value": value, "domain": domain, "expires_at": iso_expiry(cookie.get("expires"))}
+        if isinstance(cookie.get("path"), str) and cookie["path"]:
+            item["path"] = cookie["path"]
+        if isinstance(cookie.get("secure"), bool):
+            item["secure"] = cookie["secure"]
+        if isinstance(cookie.get("httpOnly"), bool):
+            item["http_only"] = cookie["httpOnly"]
+        items.append(item)
     return items
 
 
@@ -473,6 +545,8 @@ class DrissionBackend(Backend):
             raise WorkerError("CHROME_LAUNCH_FAILED", f"无法创建 Chrome profile 目录：{exc}", {"path": str(profile)}) from exc
 
         self._stop_requested = False
+        if cmd.get("cookies") is not None:
+            return self._login_with_cookies(cmd, profile, port, stop, emit)
         page = self._attach(profile, port, emit)
         emit.log("info", "已打开 BOSS 登录页，请在 Chrome 中完成登录（扫码或手机号验证码）；10 分钟内未完成将超时")
         try:
@@ -494,6 +568,28 @@ class DrissionBackend(Backend):
                 emit.log("info", "登录任务已停止")
                 return JobResult(data={"stopped": True})
 
+        expires = self._emit_login_cookies(page, emit)
+        return JobResult(data={"cookie_expires_at": expires})
+
+    def _login_with_cookies(self, cmd: dict[str, Any], profile: Path, port: int, stop: StopToken, emit: Any) -> JobResult:
+        """应用内登录：注入已有 Cookie 后只探测一次，不打开登录页、不进入扫码轮询。"""
+        headless = cmd.get("headless", False)
+        if not isinstance(headless, bool):
+            raise WorkerError("PARSE_ERROR", "login.headless 必须是 bool")
+        cookies = prepare_login_cookies(cmd.get("cookies"))
+        page = self._attach(profile, port, emit, headless=headless)
+        try:
+            page.set.cookies(cookies)
+        except Exception as exc:
+            # DrissionPage 异常可能回显整个 cookie dict；只透传异常类型，不记录值。
+            raise WorkerError("NETWORK", f"注入 BOSS 登录 Cookie 失败（{type(exc).__name__}）") from exc
+        emit.log("info", f"已注入 {len(cookies)} 项 BOSS 登录 Cookie（{'、'.join(i['name'] for i in cookies)}）")
+        if stop.stopped or self._stop_requested:
+            emit.log("info", "登录任务已停止")
+            return JobResult(data={"stopped": True})
+        if not verify_logged_in(page):
+            self._check_page(page)
+            raise WorkerError("COOKIE_EXPIRED", "注入的 BOSS 登录 Cookie 已失效，请重新登录")
         expires = self._emit_login_cookies(page, emit)
         return JobResult(data={"cookie_expires_at": expires})
 
@@ -916,8 +1012,11 @@ class DrissionBackend(Backend):
             return page
         return self._attach(profile, port, emit)
 
-    def _attach(self, profile: Path, port: int, emit: Any) -> Any:
-        """启动或接管 Chrome（端口已在监听且 DevTools 可达 → 直接接管，不再写 prefs）。"""
+    def _attach(self, profile: Path, port: int, emit: Any, headless: bool = False) -> Any:
+        """启动或接管 Chrome（端口已在监听且 DevTools 可达 → 直接接管，不再写 prefs）。
+
+        ``headless`` 仅作为新实例的启动参数；接管既有 Chrome 时 DrissionPage 不会重启或修改其实例。
+        """
         from DrissionPage import ChromiumOptions, ChromiumPage
         from DrissionPage.common import Settings
 
@@ -928,6 +1027,14 @@ class DrissionBackend(Backend):
         opts.set_pref("useAutomationExtension", False)
         opts.set_argument(f"--window-size={WINDOW_SIZE}")
         opts.set_argument("--lang=zh-CN")
+        if headless:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    existing = True
+            except OSError:
+                existing = False
+            if not existing:
+                opts.headless()
         opts.set_user_data_path(str(profile))
         opts.set_local_port(port)
         try:

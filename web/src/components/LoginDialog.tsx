@@ -1,4 +1,4 @@
-// 登录 BOSS 直聘对话框（PRD F-02-01、AC-02-11）：说明流程与账号绑定规则 → POST /api/tasks/login。
+// 登录 BOSS 直聘对话框（PRD F-02-01、AC-02-11）：桌面端默认应用内扫码，保留外部 Chrome 备用路径。
 // 登录成功由后端自动检测（没有「已登录」按钮）；进度与结果看任务面板，10 分钟超时由后端兜底。
 
 import { useState } from 'react';
@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { LoaderCircle, UserRoundCheck } from 'lucide-react';
 import { ApiError, api, errorMessage } from '../api';
 import { startErrorKey } from '../collection/configForm';
+import { isDesktop } from '../theme';
 import type { LoginStateView } from '../types';
 import { Modal } from './Modal';
 
@@ -26,12 +27,17 @@ export function LoginDialog({ projectId, loginState, onClose, onStarted }: Login
   const [starting, setStarting] = useState(false);
   const [failure, setFailure] = useState<{ code: string; message: string } | null>(null);
 
-  const start = async () => {
+  const desktop = isDesktop();
+  const start = async (mode: 'in_app' | 'chrome') => {
     if (starting) return;
     setStarting(true);
     setFailure(null);
     try {
-      await api.tasks.startLogin(projectId);
+      if (mode === 'in_app') {
+        await window.bossagentDesktop!.startBossLogin(projectId);
+      } else {
+        await api.tasks.startLogin(projectId);
+      }
       onStarted();
     } catch (e) {
       setFailure({ code: e instanceof ApiError ? e.code : '', message: errorMessage(e) });
@@ -54,14 +60,19 @@ export function LoginDialog({ projectId, loginState, onClose, onStarted }: Login
           <button type="button" onClick={onClose} className={BUTTON}>
             {t('common.cancel')}
           </button>
-          <button type="button" disabled={starting} onClick={() => void start()} className={PRIMARY} autoFocus>
+          {desktop ? (
+            <button type="button" disabled={starting} onClick={() => void start('chrome')} className={BUTTON}>
+              {t('login.chromeFallback')}
+            </button>
+          ) : null}
+          <button type="button" disabled={starting} onClick={() => void start(desktop ? 'in_app' : 'chrome')} className={PRIMARY} autoFocus>
             {starting ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <UserRoundCheck className="h-4 w-4" />}
-            {starting ? t('common.loading') : t('login.start')}
+            {starting ? t('common.loading') : t(desktop ? 'login.startInApp' : 'login.startChrome')}
           </button>
         </div>
       }
     >
-      <p className="text-sm leading-6 text-ink-2">{t('login.intro')}</p>
+      <p className="text-sm leading-6 text-ink-2">{t(desktop ? 'login.introInApp' : 'login.introChrome')}</p>
       <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm leading-6 text-ink-2">
         <li>{t('login.steps.scan')}</li>
         <li>{t('login.steps.detect')}</li>

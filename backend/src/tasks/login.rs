@@ -6,11 +6,15 @@
 //! Cookie 值只在 [`bind_account`] 内经过内存，不进日志 / 审计 / 任何响应。
 //! 登录态门禁（[`login_snapshot`]）与作废（[`invalidate_login`]）供采集执行器复用。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::json;
 use time::OffsetDateTime;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::browser::cdp::{self, Preflight};
 use crate::browser_lock::{LockKind, Owner};
@@ -19,9 +23,12 @@ use crate::state::AppState;
 use crate::storage::repos::settings::{SettingsRepo, KEY_BOSS_ACCOUNT_ID};
 use crate::tasks::queue::{Progress, TaskKind};
 use crate::tasks::service::{self, Finish, Outcome, TaskRunCtx, TaskView};
-use crate::tasks::sidecar::{SidecarClient, SidecarCommand};
+use crate::tasks::sidecar::{ExportedCookie, SidecarClient, SidecarCommand};
 use crate::util::now_iso;
-use crate::zhipin::cookies::{cookie_expires_key, derive_status, CookieBucket, LoginSnapshot, LoginStatus};
+use crate::zhipin::cookies::{
+    cookie_expires_key, derive_status, is_boss_cookie_domain, is_safe_cookie_value, parse_iso, CookieBucket, LoginSnapshot,
+    LoginStatus, COOKIE_NAMES, MAX_SUBMITTED_COOKIES,
+};
 use crate::zhipin::user::UserInfo;
 
 /// 审计 action：首次登录绑定统一账号。
@@ -36,10 +43,82 @@ pub fn profile_dir(state: &AppState, project_id: i64) -> PathBuf {
     state.paths.project_workspace(project_id).join(PROFILE_DIR_NAME)
 }
 
-/// `POST /api/tasks/login`：按 ADR-023 时序入队并 spawn 任务体，返回 `running` 视图。
+/// 等待 Electron 主进程提交 Cookie 的应用内登录任务。值只经一次性内存通道，不进任务参数或持久化。
+#[derive(Default)]
+pub struct InAppLoginRegistry {
+    pending: Mutex<HashMap<i64, PendingInAppLogin>>,
+}
+
+struct PendingInAppLogin {
+    project_id: i64,
+    sender: oneshot::Sender<Vec<ExportedCookie>>,
+}
+
+/// 任务体持有的登记守卫：正常、取消、超时或 panic 退出都会移除待提交项。
+pub struct InAppLoginRegistration {
+    registry: Arc<InAppLoginRegistry>,
+    task_id: i64,
+}
+
+impl Drop for InAppLoginRegistration {
+    fn drop(&mut self) {
+        self.registry.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.task_id);
+    }
+}
+
+impl InAppLoginRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(self: &Arc<Self>, task_id: i64, project_id: i64) -> (oneshot::Receiver<Vec<ExportedCookie>>, InAppLoginRegistration) {
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(task_id, PendingInAppLogin { project_id, sender });
+        (receiver, InAppLoginRegistration { registry: self.clone(), task_id })
+    }
+
+    fn ensure_pending(&self, task_id: i64, project_id: i64) -> Result<(), AppError> {
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        match pending.get(&task_id) {
+            Some(item) if item.project_id == project_id => Ok(()),
+            _ => Err(AppError::cookie_not_ready("应用内登录任务已结束或方向不匹配，请重新发起登录")),
+        }
+    }
+
+    fn submit(&self, task_id: i64, project_id: i64, items: Vec<ExportedCookie>) -> Result<(), AppError> {
+        let sender = {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            match pending.get(&task_id) {
+                Some(item) if item.project_id == project_id => pending.remove(&task_id).map(|item| item.sender),
+                _ => None,
+            }
+        }
+        .ok_or_else(|| AppError::cookie_not_ready("应用内登录任务已接受 Cookie 或已经结束，请勿重复提交"))?;
+        sender
+            .send(items)
+            .map_err(|_| AppError::cookie_not_ready("应用内登录任务已结束，请重新发起登录"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginMode {
+    Chrome,
+    InApp,
+}
+
+/// `POST /api/tasks/login`：外部 Chrome 备用入口，按 ADR-023 时序入队并返回 `running` 视图。
+pub async fn start_login(state: &AppState, project_id: i64) -> Result<TaskView, AppError> {
+    start_with_mode(state, project_id, LoginMode::Chrome).await
+}
+
+/// `POST /api/tasks/login/in-app`：任务与浏览器锁先占位，等待 Electron 主进程提交扫码 Cookie。
+pub async fn start_in_app_login(state: &AppState, project_id: i64) -> Result<TaskView, AppError> {
+    start_with_mode(state, project_id, LoginMode::InApp).await
+}
+
 /// 同步错误：503 `SIDECAR_UNAVAILABLE`（拉起 sidecar 失败，不占队列与锁）· 409 `TASK_RUNNING` · 409 `BROWSER_BUSY` ·
 /// 409 `CDP_PORT_IN_USE`。预检结论 `Ours` 时附带已有实例，否则由 sidecar 启动新 Chrome 并在 `login_state{pending}` 登记 pid。
-pub async fn start_login(state: &AppState, project_id: i64) -> Result<TaskView, AppError> {
+async fn start_with_mode(state: &AppState, project_id: i64, mode: LoginMode) -> Result<TaskView, AppError> {
     let project = state.require_project(project_id).await?;
     let port = cdp::cdp_port(state).await;
     let sidecar = service::ensure_sidecar(state).await?;
@@ -55,7 +134,11 @@ pub async fn start_login(state: &AppState, project_id: i64) -> Result<TaskView, 
         Err(e) => return Err(e),
     };
     let reuse = matches!(preflight, Preflight::Ours(_));
-    let row = service::enqueue(state, &project, TaskKind::Login, json!({ "port": port, "reuse_instance": reuse })).await?;
+    let params = match mode {
+        LoginMode::Chrome => json!({ "port": port, "reuse_instance": reuse }),
+        LoginMode::InApp => json!({ "port": port, "reuse_instance": reuse, "mode": "in_app" }),
+    };
+    let row = service::enqueue(state, &project, TaskKind::Login, params).await?;
     guard.set_task_id(row.id);
     let cancel = service::launch(state, &slot, &row, TaskKind::Login).await;
     let view = service::task_view(state, row.clone());
@@ -73,30 +156,155 @@ pub async fn start_login(state: &AppState, project_id: i64) -> Result<TaskView, 
         lock: guard,
         slot,
     };
-    tokio::spawn(run_login(state.clone(), ctx, sidecar, reuse));
+    match mode {
+        LoginMode::Chrome => tokio::spawn(run_login(state.clone(), ctx, sidecar, reuse)),
+        LoginMode::InApp => {
+            let (receiver, registration) = state.in_app_logins.register(row.id, project_id);
+            tokio::spawn(run_in_app_login(state.clone(), ctx, sidecar, reuse, receiver, registration))
+        }
+    };
     Ok(view)
 }
 
-/// 任务体：下发 `login` → 事件循环 → 终态前按 `cookies` 事件绑定账号 → 收尾。10 min 硬上限由 [`service::dispatch_sidecar`] 兜底。
-async fn run_login(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient, reuse: bool) {
+/// Electron 主进程提交候选 Cookie：先验证格式与账号可读，再一次性交给等待中的任务体。
+pub async fn submit_in_app_cookies(state: &AppState, task_id: i64, project_id: i64, items: Vec<ExportedCookie>) -> Result<(), AppError> {
+    state.in_app_logins.ensure_pending(task_id, project_id)?;
+    if items.len() > MAX_SUBMITTED_COOKIES {
+        return Err(AppError::validation(format!("Cookie 最多提交 {MAX_SUBMITTED_COOKIES} 项")));
+    }
+    for item in &items {
+        if !COOKIE_NAMES.contains(&item.name.as_str()) {
+            return Err(AppError::validation("Cookie 名称不在 BOSS 登录白名单内"));
+        }
+        if !is_boss_cookie_domain(&item.domain) {
+            return Err(AppError::validation("Cookie 域名必须属于 zhipin.com"));
+        }
+        if !is_safe_cookie_value(&item.value) {
+            return Err(AppError::validation("Cookie 值为空、超长或含控制字符"));
+        }
+        if item.path.as_deref().is_some_and(|p| !p.starts_with('/') || p.len() > 1024 || p.chars().any(char::is_control)) {
+            return Err(AppError::validation("Cookie path 不合法"));
+        }
+        if item.expires_at.as_deref().is_some_and(|v| parse_iso(v).is_none()) {
+            return Err(AppError::validation("Cookie expires_at 必须是 ISO 8601 时间"));
+        }
+    }
+    let bucket = CookieBucket::from_export(project_id, items.clone(), &now_iso())?;
+    let header = bucket.header().ok_or_else(|| AppError::cookie_not_ready("方向桶为空"))?;
+    // 这里只确认扫码已产生可用登录态；最终账号绑定仍以 sidecar 播种后再导出的 Cookie 为准。
+    state.zhipin.get_user_info(&header).await?;
+    state.in_app_logins.submit(task_id, project_id, items)
+}
+
+/// 外部 Chrome 任务体：登录页仍由用户操作，终态处理与应用内路径共用。
+async fn run_login(state: AppState, ctx: TaskRunCtx, sidecar: SidecarClient, reuse: bool) {
     let (task_id, project_id) = (ctx.task_id, ctx.project_id);
     let hint = if reuse { "附着到已打开的 Chrome，请确认登录状态" } else { "请在弹出的 Chrome 中完成 BOSS 登录（扫码 / 手机号），10 分钟内未完成将超时" };
     service::append_log(&state, task_id, project_id, ctx.log_file.as_deref(), "info", &format!("登录任务开始：CDP 端口 {}；{hint}", ctx.cdp_port), None, None);
-    let cmd = SidecarCommand::Login { id: format!("login-{task_id}"), chrome_profile: ctx.profile_dir.clone(), port: ctx.cdp_port };
-    let outcome = service::dispatch_sidecar(&state, sidecar.clone(), cmd, &mut ctx, state.task_limits.login_timeout, &mut ()).await;
-    let finish = match outcome {
-        Outcome::Done(_) => match bind_exported_cookies(&state, &mut ctx).await {
-            Ok((bound, user, names, expires_at)) => {
-                let message = match bound {
-                    BindOutcome::Bound => format!("统一账号已绑定（账号 {}）", user.user_id),
-                    BindOutcome::Verified => "登录账号与已绑定账号一致".to_owned(),
-                };
-                service::append_log(&state, task_id, project_id, ctx.log_file.as_deref(), "info", &message, None, None);
-                // stats 只含 cookie 名与到期时间，不含值
-                Finish::done(Some(json!({ "account_id": user.user_id, "cookie_names": names, "cookie_expires_at": expires_at })))
+    let cmd = SidecarCommand::Login {
+        id: format!("login-{task_id}"),
+        chrome_profile: ctx.profile_dir.clone(),
+        port: ctx.cdp_port,
+        cookies: vec![],
+        headless: false,
+    };
+    let timeout = state.task_limits.login_timeout;
+    let deadline = Instant::now() + timeout;
+    drive_login(state, ctx, sidecar, cmd, deadline, false).await;
+}
+
+/// 应用内扫码任务体：等待阶段没有 sidecar 浏览器命令，取消与超时可直接终态。
+async fn run_in_app_login(
+    state: AppState,
+    mut ctx: TaskRunCtx,
+    sidecar: SidecarClient,
+    reuse: bool,
+    mut receiver: oneshot::Receiver<Vec<ExportedCookie>>,
+    _registration: InAppLoginRegistration,
+) {
+    let (task_id, project_id) = (ctx.task_id, ctx.project_id);
+    service::append_log(
+        &state,
+        task_id,
+        project_id,
+        ctx.log_file.as_deref(),
+        "info",
+        "请在 BossAgent 扫码窗口中完成 BOSS 登录，10 分钟内未完成将超时",
+        None,
+        None,
+    );
+    let deadline = Instant::now() + state.task_limits.login_timeout;
+    let hard_deadline = tokio::time::sleep_until(deadline);
+    tokio::pin!(hard_deadline);
+    let mut renew = tokio::time::interval(state.task_limits.lease_renew);
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    enum Wait {
+        Cookies(Vec<ExportedCookie>),
+        Cancelled,
+        Timeout,
+        Closed,
+    }
+    let waited = loop {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.changed() => break Wait::Cancelled,
+            result = &mut receiver => break match result {
+                Ok(items) => Wait::Cookies(items),
+                Err(_) => Wait::Closed,
+            },
+            _ = renew.tick() => ctx.lock.renew(service::LOGIN_LEASE_SECS),
+            _ = &mut hard_deadline => break Wait::Timeout,
+        }
+    };
+    let items = match waited {
+        Wait::Cookies(items) => items,
+        Wait::Cancelled => {
+            if let Err(e) = service::finish(&state, ctx, Finish::stopped(None)).await {
+                tracing::error!(task_id, error = %e, "in-app login task finish failed");
             }
-            Err(e) => Finish::failed(e),
-        },
+            return;
+        }
+        Wait::Timeout => {
+            if let Err(e) = service::finish(&state, ctx, Finish::failed(service::login_timeout())).await {
+                tracing::error!(task_id, error = %e, "in-app login task finish failed");
+            }
+            return;
+        }
+        Wait::Closed => {
+            let error = AppError::cookie_not_ready("应用内扫码窗口已关闭，未收到登录 Cookie");
+            if let Err(e) = service::finish(&state, ctx, Finish::failed(error)).await {
+                tracing::error!(task_id, error = %e, "in-app login task finish failed");
+            }
+            return;
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        if let Err(e) = service::finish(&state, ctx, Finish::failed(service::login_timeout())).await {
+            tracing::error!(task_id, error = %e, "in-app login task finish failed");
+        }
+        return;
+    }
+    service::append_log(&state, task_id, project_id, ctx.log_file.as_deref(), "info", "扫码登录已确认，正在后台保存并验证登录态", None, None);
+    let cmd = SidecarCommand::Login {
+        id: format!("login-{task_id}"),
+        chrome_profile: ctx.profile_dir.clone(),
+        port: ctx.cdp_port,
+        cookies: items,
+        headless: true,
+    };
+    drive_login(state, ctx, sidecar, cmd, deadline, !reuse).await;
+}
+
+/// 下发 `login` → 事件循环 → 终态前按 `cookies` 事件绑定账号 → 收尾。
+/// 等待、sidecar 与最终账号网络复核共用绝对截止；本地提交完整结束，临时实例清理不覆盖业务终态。
+async fn drive_login(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient, cmd: SidecarCommand, deadline: Instant, close_temporary: bool) {
+    let (task_id, project_id) = (ctx.task_id, ctx.project_id);
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let outcome = service::dispatch_sidecar(&state, sidecar.clone(), cmd, &mut ctx, timeout, &mut ()).await;
+    let finish = match outcome {
+        Outcome::Done(_) => bind_with_deadline(&state, &mut ctx, deadline).await,
         Outcome::Cancelled(_) => Finish::stopped(None),
         Outcome::Error(e) => {
             let code = service::failure_code(&e);
@@ -112,28 +320,80 @@ async fn run_login(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient,
         }
         Outcome::SidecarExited => Finish::failed(service::sidecar_exited()),
     };
+    if close_temporary {
+        close_temporary_after_deadline_check(&state, &ctx, deadline).await;
+    }
     if let Err(e) = service::finish(&state, ctx, finish).await {
         tracing::error!(task_id, error = %e, "login task finish failed");
     }
 }
 
-/// 终态前处理 sidecar 导出的 Cookie：构造方向桶 → `getUserInfo` 读取账号 → [`bind_account`]。
-/// 返回绑定结论、账号、cookie 名与到期时间（用于 `tasks.stats`）。
-async fn bind_exported_cookies(
-    state: &AppState,
-    ctx: &mut TaskRunCtx,
-) -> Result<(BindOutcome, UserInfo, Vec<String>, Option<String>), AppError> {
-    let items = ctx.cookies.take().ok_or_else(|| AppError::cookie_not_ready("sidecar 未导出登录 Cookie（缺少 cookies 事件）"))?;
-    let mut bucket = CookieBucket::from_export(ctx.project_id, items, &now_iso())?;
-    if bucket.expires_at.is_none() {
-        bucket.expires_at = ctx.cookie_expires_at.clone();
-    }
+/// 最终账号网络复核与扫码等待、sidecar 共用截止并响应停止；一旦取得账号并开始本地提交，
+/// 不再用取消 / 超时打断 `bind_account`，避免只写一半却报告 stopped / timeout。
+async fn bind_with_deadline(state: &AppState, ctx: &mut TaskRunCtx, deadline: Instant) -> Finish {
+    let (task_id, project_id) = (ctx.task_id, ctx.project_id);
+    let prepared = (|| {
+        let items = ctx.cookies.take().ok_or_else(|| AppError::cookie_not_ready("sidecar 未导出登录 Cookie（缺少 cookies 事件）"))?;
+        let mut bucket = CookieBucket::from_export(project_id, items, &now_iso())?;
+        if bucket.expires_at.is_none() {
+            bucket.expires_at = ctx.cookie_expires_at.clone();
+        }
+        let header = bucket.header().ok_or_else(|| AppError::cookie_not_ready("方向桶为空"))?;
+        Ok::<_, AppError>((bucket, header))
+    })();
+    let (bucket, header) = match prepared {
+        Ok(value) => value,
+        Err(e) => return Finish::failed(e),
+    };
     let names: Vec<String> = bucket.names().into_iter().map(str::to_owned).collect();
-    let header = bucket.header().ok_or_else(|| AppError::cookie_not_ready("方向桶为空"))?;
-    let user = state.zhipin.get_user_info(&header).await?;
     let expires_at = bucket.expires_at.clone();
-    let bound = bind_account(state, ctx.project_id, &user, bucket).await?;
-    Ok((bound, user, names, expires_at))
+    let mut cancel = ctx.cancel.clone();
+    let user = {
+        let request = state.zhipin.get_user_info(&header);
+        tokio::pin!(request);
+        let hard_deadline = tokio::time::sleep_until(deadline);
+        tokio::pin!(hard_deadline);
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => return Finish::stopped(None),
+            _ = &mut hard_deadline => return Finish::failed(service::login_timeout()),
+            result = &mut request => result,
+        }
+    };
+    let user = match user {
+        Ok(user) => user,
+        Err(e) => return Finish::failed(e),
+    };
+    // 本地账号 / 审计 / 到期时间与 CookieJar 是一个不可中途放弃的提交阶段。
+    let bound = match bind_account(state, project_id, &user, bucket).await {
+        Ok(bound) => bound,
+        Err(e) => return Finish::failed(e),
+    };
+    let message = match bound {
+        BindOutcome::Bound => format!("统一账号已绑定（账号 {}）", user.user_id),
+        BindOutcome::Verified => "登录账号与已绑定账号一致".to_owned(),
+    };
+    service::append_log(state, task_id, project_id, ctx.log_file.as_deref(), "info", &message, None, None);
+    // stats 只含 cookie 名与到期时间，不含值
+    Finish::done(Some(json!({ "account_id": user.user_id, "cookie_names": names, "cookie_expires_at": expires_at })))
+}
+
+/// 只清理已登记的临时实例。到点后不再启动新关闭操作；已启动的关闭必须完成才能放锁，
+/// 否则后台 taskkill 可能与下一任务复用同一实例竞争。清理失败只告警，不覆盖业务终态。
+async fn close_temporary_after_deadline_check(state: &AppState, ctx: &TaskRunCtx, deadline: Instant) {
+    let (task_id, project_id, port) = (ctx.task_id, ctx.project_id, ctx.cdp_port);
+    if Instant::now() >= deadline {
+        if state.browsers.get(port).is_some() {
+            service::append_log(state, task_id, project_id, ctx.log_file.as_deref(), "warn", "已达到任务截止，未再启动临时后台 Chrome 清理；保留登记供后续清理", None, None);
+        }
+        return;
+    }
+    let closed = cdp::close_instances(state, |inst| inst.port == port && inst.project_id == project_id, |inst| cdp::close_instance(&state.http, inst)).await;
+    if !closed.is_empty() {
+        service::append_log(state, task_id, project_id, ctx.log_file.as_deref(), "info", "临时后台 Chrome 已关闭", None, None);
+    } else if state.browsers.get(port).is_some() {
+        service::append_log(state, task_id, project_id, ctx.log_file.as_deref(), "warn", "临时后台 Chrome 未能关闭，已保留登记供后续清理", None, None);
+    }
 }
 
 /// 绑定结论。

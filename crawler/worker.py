@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -493,7 +494,7 @@ class _FakeListener:
 
 
 class FakePage:
-    """collect 用到的 ChromiumPage 子集（``get`` / ``listen`` / ``scroll`` / ``run_js`` / ``cookies`` / ``new_tab``）。
+    """浏览器页面替身（``get`` / ``set.cookies`` / ``listen`` / ``scroll`` / ``run_js`` / ``cookies`` / ``new_tab``）。
 
     ``pages``：``{(关键词, 城市码): [首屏卡片, 滚动 1 屏后的响应, …]}``，用尽的屏不再产生响应；
     ``details``：``{encrypt_job_id: detail.json 响应体 | None}``，None 表示没有响应（走 DOM 兜底），缺省给完整 JD；
@@ -517,6 +518,8 @@ class FakePage:
         self.verify = verify
         self.on_get = on_get
         self.gets: list[str] = []
+        self.cookie_sets: list[list[dict[str, Any]]] = []
+        self.set = SimpleNamespace(cookies=self._set_cookies)
         self.scrolls = 0
         self.title = "about:blank"
         self._url = "about:blank"
@@ -566,6 +569,9 @@ class FakePage:
     def new_tab(self, url: str) -> _FakeTab:
         return _FakeTab('<pre>{"code":0,"zpData":{}}</pre>' if self.logged_in else "<html>请登录</html>")
 
+    def _set_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        self.cookie_sets.append([dict(cookie) for cookie in cookies])
+
     def cookies(self, **kwargs: Any) -> list[dict[str, Any]]:
         return [{"name": "wt2", "value": "fake-wt2", "domain": ".zhipin.com", "expires": 1800000000}]
 
@@ -605,8 +611,8 @@ def self_test() -> int:
     events = [json.loads(l) for l in lines if l]
     check([e["seq"] for e in events] == list(range(1, len(events) + 1)), "seq 必须从 1 连续递增")
     check(all("\n" not in l for l in lines), "每个事件只占一行")
-    # done(c1) · login(c2)：log/pending/log/ok/cookies/done · collect(c3)：log/progress/jobs_batch/done · done(c4) · process_partial(c5)：jobs_batch/done · error(c6) · 5 个 error
-    expected_types = ["done", "log", "login_state", "log", "login_state", "cookies", "done", "log", "progress", "jobs_batch", "done", "done", "jobs_batch", "done"] + ["error"] * 6
+    # done(c1) · login(c2)：log/pending/log/ok/cookies/done · collect(c3)：log/progress/jobs_batch/done · done(c4) · process_partial(c5)：jobs_batch/done · error(c6) · login(c7)：同上 · 5 个 error
+    expected_types = ["done", "log", "login_state", "log", "login_state", "cookies", "done", "log", "progress", "jobs_batch", "done", "done", "jobs_batch", "done", "error", "log", "login_state", "log", "login_state", "cookies", "done"] + ["error"] * 5
     check([e["type"] for e in events] == expected_types, f"回放类型不符：{[e['type'] for e in events]}")
     check(events[0]["data"]["pong"] is True and events[0]["data"]["worker_version"] == WORKER_VERSION, "ping 回包")
     check(events[2]["state"] == "pending" and events[2]["pid"] == FAKE_PID, "login 先报 login_state pending + pid")
@@ -620,11 +626,12 @@ def self_test() -> int:
     check(events[11]["data"] == {"stopped": True} and events[11]["id"] == "c4", "无活动任务时 stop{id} 立即回包")
     check(events[13]["id"] == "c5" and events[13]["stats"]["stopped"] is False and "partial_file" not in events[13], "process_partial 在工作线程以 done{stats} 收尾")
     check(events[14]["code"] == "INTERNAL" and events[14]["id"] == "c6", "ocr 尚未实现")
-    check(events[15]["code"] == "PARSE_ERROR" and events[15]["id"] is None, "非 JSON 行 → PARSE_ERROR 无 id")
-    check(events[16]["code"] == "INTERNAL" and events[16]["id"] == "x9", "未知命令 → INTERNAL")
-    check(events[17]["code"] == "PARSE_ERROR" and events[17]["id"] is None, "缺 id 的 ping → PARSE_ERROR")
-    check(events[18]["code"] == "PARSE_ERROR" and "keywords" in events[18]["message"], "collect 缺字段逐项列出")
-    check(events[19]["code"] == "PARSE_ERROR" and events[19]["id"] == "pp0" and "file" in events[19]["message"], "process_partial 缺 file → PARSE_ERROR")
+    check(events[16]["state"] == "pending" and events[18]["state"] == "ok" and events[20]["id"] == "c7", "带 Cookie / headless 的 golden login 回放")
+    check(events[21]["code"] == "PARSE_ERROR" and events[21]["id"] is None, "非 JSON 行 → PARSE_ERROR 无 id")
+    check(events[22]["code"] == "INTERNAL" and events[22]["id"] == "x9", "未知命令 → INTERNAL")
+    check(events[23]["code"] == "PARSE_ERROR" and events[23]["id"] is None, "缺 id 的 ping → PARSE_ERROR")
+    check(events[24]["code"] == "PARSE_ERROR" and "keywords" in events[24]["message"], "collect 缺字段逐项列出")
+    check(events[25]["code"] == "PARSE_ERROR" and events[25]["id"] == "pp0" and "file" in events[25]["message"], "process_partial 缺 file → PARSE_ERROR")
     check(w.active is None, "回放结束后没有在途任务")
 
     # 2. env 回显：只含键名
@@ -774,6 +781,8 @@ def self_test() -> int:
     root_cookie = export_cookies([{"name": "bst", "value": "b", "domain": "zhipin.com", "expires": -1}])
     check([i["domain"] for i in root_cookie] == ["zhipin.com"], "裸域 zhipin.com 是合法 Cookie 域")
     check(all(set(i) == {"name", "value", "domain", "expires_at"} for i in exported), "导出字段固定为 name / value / domain / expires_at")
+    exported_meta = export_cookies([{"name": "wt2", "value": "v", "domain": ".zhipin.com", "expires": -1, "path": "/", "secure": False, "httpOnly": True}])
+    check(exported_meta[0]["path"] == "/" and exported_meta[0]["secure"] is False and exported_meta[0]["http_only"] is True, "导出保留 path / secure，并把 CDP httpOnly 映射为 http_only")
     check(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", exported[0]["expires_at"]) and "2027-01-1" in exported[0]["expires_at"], f"到期时间为本地时区 ISO：{exported[0]['expires_at']}")
     check(exported[1]["expires_at"] is None, "会话 cookie（expires -1）→ expires_at null")
     check(cookie_expires_at(exported) == exported[0]["expires_at"] and cookie_expires_at([exported[1]]) is None, "到期取三项最晚者")
@@ -887,6 +896,127 @@ def self_test() -> int:
     blocker = Path(tmp) / "blocker"
     blocker.write_text("not a dir", encoding="utf-8")
     check(not write_partial(blocker / PARTIAL_FILE_NAME, [], [], stopped=False), "父路径不是目录 → False，不抛")
+
+    # 9b. 应用内 Cookie 登录：attach(headless) → inject → probe → export；不打开 LOGIN_URL、不进入扫码轮询
+    def attach_fake(backend: Any, page: FakePage, order: list[str]) -> None:
+        def attach(profile: Path, port: int, emit: Emitter, headless: bool = False) -> FakePage:
+            order.append(f"attach:{headless}")
+            emit.login_state("pending", pid=FAKE_PID)
+            return page
+
+        backend._attach = attach
+
+    cookie_cmd = {
+        **_login_cmd("cookie-login"),
+        "chrome_profile": str(Path(tmp) / "cookie-login" / ".chrome_profile"),
+        "headless": True,
+        "cookies": [
+            {"name": "wt2", "value": "cookie-secret", "domain": ".zhipin.com", "path": "/", "secure": True, "http_only": True, "expires_at": FAKE_EXPIRES},
+            {"name": "bst", "value": "bst-secret", "domain": "www.zhipin.com"},
+        ],
+    }
+    page_login = FakePage()
+    backend_login = _real_backend(page_login)
+    order: list[str] = []
+    attach_fake(backend_login, page_login, order)
+
+    def record_inject(cookies: list[dict[str, Any]]) -> None:
+        order.append("inject")
+        page_login._set_cookies(cookies)
+
+    original_new_tab = page_login.new_tab
+
+    def record_probe(url: str) -> _FakeTab:
+        order.append("probe")
+        return original_new_tab(url)
+
+    original_export = backend_login._emit_login_cookies
+
+    def record_export(page: FakePage, emit: Emitter) -> str | None:
+        order.append("export")
+        return original_export(page, emit)
+
+    page_login.set.cookies = record_inject
+    page_login.new_tab = record_probe
+    backend_login._emit_login_cookies = record_export
+    buf_login = io.StringIO()
+    w_login = Worker(buf_login, backend=backend_login)
+    w_login.handle(cookie_cmd)
+    check(w_login.wait(5), "Cookie 登录应在 5 s 内结束")
+    ev_login = _events(buf_login)
+    check(order == ["attach:True", "inject", "probe", "export"], f"Cookie 登录顺序：{order}")
+    check(page_login.gets == [], f"Cookie 登录不得打开 LOGIN_URL 或其他导航页：{page_login.gets}")
+    expected_injected = [
+        {"name": "wt2", "value": "cookie-secret", "domain": ".zhipin.com", "path": "/", "secure": True, "httpOnly": True, "expires": datetime.fromisoformat(FAKE_EXPIRES).timestamp()},
+        {"name": "bst", "value": "bst-secret", "domain": "www.zhipin.com"},
+    ]
+    check(page_login.cookie_sets == [expected_injected], f"Cookie 字段映射：{page_login.cookie_sets}")
+    check(ev_login[-1]["type"] == "done" and ev_login[-1]["id"] == "cookie-login", f"Cookie 登录成功收尾：{ev_login[-1]}")
+    check("cookie-secret" not in buf_login.getvalue() and "bst-secret" not in buf_login.getvalue(), "日志与错误不得泄漏注入的 Cookie 值")
+
+    # 欺骗域 / 非子域在附着前拒绝；缺 wt2 按登录态失效处理，均不得回显 Cookie 值
+    for index, domain in enumerate(("evilzhipin.com", "zhipin.com.evil.com", "evil.com/.zhipin.com")):
+        page_bad = FakePage()
+        backend_bad = _real_backend(page_bad)
+        order_bad: list[str] = []
+        attach_fake(backend_bad, page_bad, order_bad)
+        secret = f"domain-secret-{index}"
+        buf_bad = io.StringIO()
+        w_bad = Worker(buf_bad, backend=backend_bad)
+        w_bad.handle({**cookie_cmd, "id": f"cookie-bad-{index}", "cookies": [{"name": "wt2", "value": secret, "domain": domain}]})
+        check(w_bad.wait(5), "非法域任务应结束")
+        check(_events(buf_bad)[-1]["code"] == "PARSE_ERROR", f"欺骗域必须拒绝：{domain}")
+        check(not order_bad and not page_bad.cookie_sets and page_bad.gets == [], "非法域不得附着或注入")
+        check(secret not in buf_bad.getvalue(), "域校验错误不得回显 Cookie 值")
+
+    page_missing = FakePage()
+    backend_missing = _real_backend(page_missing)
+    order_missing: list[str] = []
+    attach_fake(backend_missing, page_missing, order_missing)
+    buf_missing = io.StringIO()
+    w_missing = Worker(buf_missing, backend=backend_missing)
+    w_missing.handle({**cookie_cmd, "id": "cookie-missing", "cookies": [{"name": "bst", "value": "missing-secret", "domain": ".zhipin.com"}]})
+    check(w_missing.wait(5), "缺 wt2 任务应结束")
+    check(_events(buf_missing)[-1]["code"] == "COOKIE_EXPIRED" and not order_missing, "缺 wt2 → COOKIE_EXPIRED，且不附着浏览器")
+    check("missing-secret" not in buf_missing.getvalue(), "缺 wt2 错误不得回显其他 Cookie 值")
+
+    # 注入后探针失败仍走现有 COOKIE_EXPIRED / VERIFY_PAGE；不打开登录页兜底
+    for suffix, logged_in, verify, expected_code in (("expired", False, False, "COOKIE_EXPIRED"), ("verify", False, True, "VERIFY_PAGE")):
+        page_fail = FakePage(logged_in=logged_in, verify=verify)
+        if verify:
+            page_fail.title = "安全验证"
+        backend_fail = _real_backend(page_fail)
+        order_fail: list[str] = []
+        attach_fake(backend_fail, page_fail, order_fail)
+        buf_fail = io.StringIO()
+        w_fail = Worker(buf_fail, backend=backend_fail)
+        w_fail.handle({**cookie_cmd, "id": f"cookie-{suffix}"})
+        check(w_fail.wait(5), f"{expected_code} 任务应结束")
+        check(_events(buf_fail)[-1]["code"] == expected_code, f"注入后探针失败 → {expected_code}")
+        check(len(page_fail.cookie_sets) == 1 and page_fail.gets == [], f"{expected_code} 前已注入，但不得打开登录页")
+
+    # 已停止的 Cookie 登录在注入后直接收尾，不探针、不导出；旧停止语义不回退
+    page_login_stop = FakePage()
+    backend_login_stop = _real_backend(page_login_stop)
+    order_stop: list[str] = []
+    attach_fake(backend_login_stop, page_login_stop, order_stop)
+
+    def stop_inject(cookies: list[dict[str, Any]]) -> None:
+        order_stop.append("inject")
+        page_login_stop._set_cookies(cookies)
+
+    def stop_probe(url: str) -> _FakeTab:
+        order_stop.append("probe")
+        return _FakeTab("<html>请登录</html>")
+
+    page_login_stop.set.cookies = stop_inject
+    page_login_stop.new_tab = stop_probe
+    stopped_login = threading.Event()
+    stopped_login.set()
+    buf_login_stop = io.StringIO()
+    result_login_stop = backend_login_stop.login({**cookie_cmd, "id": "cookie-stop"}, StopToken(stopped_login), Emitter(Worker(buf_login_stop)))
+    check(result_login_stop.data == {"stopped": True} and order_stop == ["attach:True", "inject"], f"停止时不探针、不导出：{order_stop}")
+    check(page_login_stop.gets == [] and not [e for e in _events(buf_login_stop) if e["type"] == "cookies"], "停止路径不导航、不发 cookies")
 
     # 10. 真实 collect 循环（DrissionBackend + FakePage，不等待）：探针 / cookie、FAST 刷新、详情兜底、待补详情、三种上限、失效与验证页
     work = Path(tmp) / "p1"

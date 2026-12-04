@@ -16,6 +16,7 @@ use crate::tasks::collection;
 use crate::tasks::login;
 use crate::tasks::logs::LogLine;
 use crate::tasks::service::{self, StopOutcome, TaskView};
+use crate::tasks::sidecar::ExportedCookie;
 
 pub const LIST_DEFAULT: u64 = 20;
 pub const LIST_MAX: u64 = 100;
@@ -26,6 +27,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tasks", get(list))
         .route("/tasks/login", post(start_login))
+        .route("/tasks/login/in-app", post(start_in_app_login))
+        .route("/tasks/login/{id}/cookies", post(submit_in_app_cookies))
         .route("/tasks/collection", post(start_collection))
         .route("/tasks/collection/process-partial", post(start_process_partial))
         .route("/tasks/current", get(current))
@@ -72,6 +75,22 @@ async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<J
 async fn start_login(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
     let project = body_project(&state, &body).await?;
     Ok(ok(login::start_login(&state, project.id).await?))
+}
+
+/// `POST /tasks/login/in-app` `{}`（可选 `project_id`）：启动应用内扫码任务；Cookie 由 Electron 主进程另行提交。
+async fn start_in_app_login(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let project = body_project(&state, &body).await?;
+    Ok(ok(login::start_in_app_login(&state, project.id).await?))
+}
+
+/// `POST /tasks/login/:id/cookies` `{project_id,cookies[]}`：只接受该任务对应方向的 BOSS 白名单 Cookie。
+/// 候选登录态尚未就绪时返回错误但保持扫码任务运行；响应不包含 Cookie 或账号信息。
+async fn submit_in_app_cookies(State(state): State<AppState>, Id(task_id): Id, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let project_id = body.get("project_id").and_then(query_i64).filter(|id| *id > 0).ok_or_else(|| AppError::validation("project_id 必须是正整数"))?;
+    let items: Vec<ExportedCookie> = serde_json::from_value(body.get("cookies").cloned().unwrap_or_else(|| json!([])))
+        .map_err(|_| AppError::validation("cookies 必须是符合协议的 Cookie 数组"))?;
+    login::submit_in_app_cookies(&state, task_id, project_id, items).await?;
+    Ok(ok(json!({ "accepted": true })))
 }
 
 /// `POST /tasks/collection` `{}`（可选 `project_id`）：按已保存的采集配置启动采集任务（ARCH §7.6）。

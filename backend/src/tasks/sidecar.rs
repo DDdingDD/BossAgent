@@ -57,6 +57,12 @@ pub enum SidecarCommand {
         id: String,
         chrome_profile: PathBuf,
         port: u16,
+        /// 应用内扫码后由 Electron 主进程提交、仅用于后台播种的 Cookie；旧外部登录省略。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cookies: Vec<ExportedCookie>,
+        /// 仅应用内登录播种使用无窗口实例；附着已有实例时由 sidecar 忽略。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        headless: bool,
     },
     Collect {
         id: String,
@@ -246,6 +252,12 @@ pub struct ExportedCookie {
     pub value: String,
     pub domain: String,
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_only: Option<bool>,
 }
 
 impl std::fmt::Debug for ExportedCookie {
@@ -255,6 +267,9 @@ impl std::fmt::Debug for ExportedCookie {
             .field("value", &"***")
             .field("domain", &self.domain)
             .field("expires_at", &self.expires_at)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("http_only", &self.http_only)
             .finish()
     }
 }

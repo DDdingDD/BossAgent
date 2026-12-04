@@ -1,6 +1,6 @@
 # BossAgent 需求文档（PRD）
 
-> **版本** v0.8（草案） · **日期** 2026-12-03 · **状态** 待评审 · **作者** dxy
+> **版本** v0.10（草案） · **日期** 2026-12-04 · **状态** 待评审 · **作者** dxy
 > **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
 
 ---
@@ -28,12 +28,12 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.9（草案） |
+| 文档版本 | v0.10（草案） |
 | 日期 | 2026-12-04 |
 | 状态 | 待评审 |
 | 作者 | dxy |
 | 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/rpc-commands.md`、`docs/json.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示 |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示；v0.10 登录体验修订：桌面端默认在隔离的应用内窗口完成 BOSS 官方扫码，主进程直传白名单 Cookie，临时 headless Chrome 播种方向 profile 以保留重启免登录；外部 Chrome 与 MCP 登录保留为备用，补充 Cookie 边界、取消 / 超时与临时实例清理验收口径 |
 
 ### 0.1 目的与范围
 
@@ -260,7 +260,7 @@ flowchart LR
 
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
-| F-02-01 | 登录 BOSS | 拉起带持久化配置目录的 Chrome，用户完成扫码 / 安全校验；首次成功登录绑定全应用唯一稳定平台账号 ID，后续所有方向必须登录同一账号，身份不符则拒绝并提示人工处理，禁止自动换绑。Chrome profile 与 `CookieJar` 按 `project_id → CookieBucket` 隔离，桶内保存账号身份与过期信息，禁止跨方向回退；显示登录状态（可用 / 建议刷新 / 已失效） | P0 |
+| F-02-01 | 登录 BOSS | 桌面端默认在应用自有的隔离模态窗口展示 BOSS 官方登录页，由用户完成扫码 / 安全校验，不打开可见外部 Chrome；保留带持久化配置目录的 Chrome 登录作为备用，MCP `request_login` 使用该备用路径。扫码成功后以无窗口的临时 Chrome 将登录态写入当前方向的持久化 profile；首次成功登录绑定全应用唯一稳定平台账号 ID，后续所有方向必须登录同一账号，身份不符则拒绝并提示人工处理，禁止自动换绑。Chrome profile 与 `CookieJar` 按 `project_id → CookieBucket` 隔离，桶内保存账号身份与过期信息，禁止跨方向回退；Cookie 值不得进入渲染进程、Electron 持久化存储、数据库、任务参数、日志或 API 响应；显示登录状态（可用 / 建议刷新 / 已失效） | P0 |
 | F-02-02 | 采集配置 | 关键词（多个）、城市（多选，BOSS 城市码）、筛选条件（职位类型、全职/兼职、薪资区间、经验、学历、行业、公司规模、融资阶段）、数量上限（每次新增目标数、最大岗位数、最大滚动次数）、最低薪资、黑名单关键词 / 公司 | P0 |
 | F-02-03 | 启动采集 | 串行任务；运行中再次启动返回 409 并提示；登录、页面写预览或执行持有浏览器锁时，以非阻塞 `try_acquire` 获取失败并返回 409，不排队自动执行 | P0 |
 | F-02-04 | 进度与日志 | 实时进度（关键词 i/n、城市 j/m、已采集 / 新增数）、日志流（全局 `/ws/tasks` 推送）、`POST /api/tasks/current/stop` 停止按钮 | P0 |
@@ -274,14 +274,14 @@ flowchart LR
 | F-02-12 | 求职记录同步 | 同步账号下沟通中 / 已投递 / 面试 / 收藏记录并关联岗位库 | P2 |
 
 **交互细节**
-- 登录：点击"登录 BOSS"→ 系统以非阻塞 `try_acquire` 获取浏览器锁，忙即 409；系统通知"将在 Chrome 中打开 BOSS 直聘，请完成扫码 / 安全校验，检测到登录后自动继续（最长等待 10 分钟，可取消）"；后端经 sidecar 每 3 s 检测一次登录态（沿用 BossFlow 的预检探针），以上限 10 分钟的登录租约长轮询，检测成功即自动关闭对话框并更新状态，不再需要"已登录"按钮；超时记为 `failed(LOGIN_TIMEOUT)`，用户可随时取消。登录任务与锁租约同生命周期，存活时续租，完成、取消、超时和崩溃同步释放 / 对账，避免任务仍运行而锁独立过期。
+- 登录：点击"登录 BOSS"→ 系统以非阻塞 `try_acquire` 获取浏览器锁，忙即 409。桌面端默认打开应用自有的 BOSS 官方扫码窗口；用户在窗口内完成扫码 / 安全校验，主进程检测到有效登录 Cookie 后交由后端核验，并通过无窗口的临时 Chrome 写入当前方向的 `.chrome_profile`，随后自动关闭扫码窗口和新建的临时 Chrome，不再需要"已登录"按钮。复用当前方向已登记 Chrome 时不得将其关闭。保留"使用 Chrome 登录"备用入口，沿用 sidecar 每 3 s 探针的外部浏览器流程；MCP `request_login` 也走该路径。两种模式的扫码 / 浏览器等待、sidecar 工作与账号网络复核都以 10 分钟为上限、可随时取消；进入本地账号提交后须完整结束，已启动的 Chrome 关闭也须完成后才释放锁，不能以超时为由制造半提交或后台关闭竞争。登录任务与锁租约同生命周期，存活时续租，完成、取消、超时和崩溃同步释放 / 对账；超时记为 `failed(LOGIN_TIMEOUT)`，清理失败只告警并保留登记，不覆盖业务终态。应用内扫码的 Cookie 只经 Electron 主进程直传回环后端，不经过 React、Electron 持久化存储或任务参数。
 - CDP 端口：下发前探测 `http://127.0.0.1:<调试端口>/json/version`（默认 9333）。占用者若是本应用已登记且属于其他方向的实例，先经 CDP `Browser.close` 结束再下发；若是未登记的外部应用，登录与采集均不下发、不附加到未知实例，返回 `CDP_PORT_IN_USE` 并提示在设置中更换端口（设置项 `cdp.port`）或关闭占用进程。
 - 采集：进度条 + 日志面板（2000 行环形缓冲）；"停止"→ 任务进入 `stopping`，优雅停止并保留已入库岗位；（P1）同时保存 partial 快照供断点续采。启动时将上次进程遗留的 `queued / running / stopping` 任务对账为 `failed(TASK_ORPHANED)`，不自动续跑。
 - 节奏：沿用 BossFlow 的随机延迟（请求间 0.8–1.8s、关键词 / 城市随机顺序、详情批次间停顿）；不沿用 BossFlow 的随机 UA 与窗口随机化（采集 Chrome 与页面动作共用同一登录身份，须与 F-10-11 的指纹一致性要求一致）；出现安全验证时暂停并提示用户在浏览器中处理，**不自动绕过**。
 - 新增标记：`is_new=1` 表示"新入库且尚未处理"；查看详情、加入候选或完成 Agent 匹配分析后清零，再次采集不重置。"昨天新增"等时间语义必须按 `first_seen_at` 过滤，不依赖 `is_new`。
 
 **验收标准**
-- AC-02-1：登录一次后再次启动无需登录（Cookie 持久化），登录状态正确显示。
+- AC-02-1：任一种登录方式成功后再次启动无需登录（Cookie 持久化），登录状态正确显示；应用内扫码成功后即使尚未采集就重启应用，也能直接使用当前方向的 Chrome profile 采集并重新导出内存 Cookie。
 - AC-02-2：配置 2 关键词 × 2 城市、上限 60，完成后岗位库新增 ≤ 60 条且每条含 JD 全文。
 - AC-02-3（P0）：采集中途停止，已采集且详情完整的岗位已入库，日志显示"已停止"。
 - AC-02-4：每条岗位有粗评分、理由、置信度。
@@ -291,7 +291,7 @@ flowchart LR
 - AC-02-8：首次登录绑定稳定平台账号 ID 后，其他方向登录不同账号会被拒绝且不自动换绑；任一桶 Cookie 缺失或过期时不得跨方向回退。
 - AC-02-9：登录任务存活期间锁租约持续有效，完成、取消、超时和模拟崩溃后锁与任务状态一致；停止任务经 `stopping` 收敛，重启后遗留 `queued / running / stopping` 均标记 `failed(TASK_ORPHANED)` 且不自动续跑。
 - AC-02-10：切方向后仍能经 `/ws/tasks` 收到原方向任务进度；重连可按 current / history / 全局 seq 补偿，`POST /api/tasks/current/stop` 可停止当前任务。
-- AC-02-11：点击"登录 BOSS"后无需手动点击"已登录"，扫码成功后 3 s 内登录态变为可用；10 分钟内未完成则任务 `failed(LOGIN_TIMEOUT)` 且锁已释放；取消后任务与锁同样释放。
+- AC-02-11：点击"登录 BOSS"后无需手动点击"已登录"。桌面端默认只显示应用自有的扫码窗口，扫码成功后自动核验账号、播种持久化登录态并变为可用；临时 Chrome 不显示窗口，新建实例在结束后关闭，复用实例保留。Cookie 值不进入渲染进程或任何持久化业务记录。10 分钟内未完成则任务 `failed(LOGIN_TIMEOUT)` 且锁已释放；取消或关闭扫码窗口后任务与锁同样释放；外部 Chrome 备用入口仍可使用。
 - AC-02-12：调试端口被外部进程占用时，登录与采集不附加到该实例，返回 `CDP_PORT_IN_USE` 并提示改端口；占用者为本应用其他方向的已登记实例时先关闭再下发。
 
 **异常与边界**

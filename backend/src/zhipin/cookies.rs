@@ -19,6 +19,21 @@ use crate::tasks::sidecar::ExportedCookie;
 pub const COOKIE_NAMES: [&str; 3] = ["wt2", "__zp_stoken__", "bst"];
 /// 必须存在的一项（登录态凭据）；缺失即桶不可用。
 pub const REQUIRED_COOKIE: &str = "wt2";
+/// Cookie 提交的数量与字段上限（REST 全局 body 上限之外的领域约束）。
+pub const MAX_SUBMITTED_COOKIES: usize = 16;
+pub const MAX_COOKIE_VALUE_BYTES: usize = 16 * 1024;
+
+/// 是否属于 BOSS 官方 Cookie 域；只按 DNS 标签后缀匹配，拒绝 `evilzhipin.com` 等欺骗域名。
+pub fn is_boss_cookie_domain(domain: &str) -> bool {
+    let domain = domain.trim().trim_end_matches('.').trim_start_matches('.').to_ascii_lowercase();
+    !domain.is_empty() && domain.len() <= 253 && (domain == "zhipin.com" || domain.ends_with(".zhipin.com"))
+}
+
+/// Cookie 值能否安全进入请求头与浏览器注入：非空、有界且不含控制字符。
+pub fn is_safe_cookie_value(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= MAX_COOKIE_VALUE_BYTES && !value.chars().any(char::is_control)
+}
+
 /// 距到期 ≤ 3 天 → `refresh_recommended`（PRD F-09-03「建议刷新时间」）。
 pub const REFRESH_RECOMMENDED_SECS: i64 = 3 * 86400;
 /// 设置键 `login.cookie_expires_at.<project_id>`（方向级，不跨方向读取）。
@@ -52,12 +67,12 @@ impl fmt::Debug for CookieBucket {
 }
 
 impl CookieBucket {
-    /// 从 sidecar `cookies` 事件构造：只保留 [`COOKIE_NAMES`] 中值非空的项（同名取首个），
+    /// 从 sidecar `cookies` 事件构造：只保留 [`COOKIE_NAMES`] 中值非空、域名为 BOSS 官方域的项（同名取首个），
     /// 缺 [`REQUIRED_COOKIE`] → `COOKIE_NOT_READY`；多余项（统计 / 偏好类 cookie）直接丢弃。
     pub fn from_export(project_id: i64, items: Vec<ExportedCookie>, now: &str) -> Result<Self, AppError> {
         let mut kept = Vec::new();
         for name in COOKIE_NAMES {
-            if let Some(item) = items.iter().find(|c| c.name == name && !c.value.trim().is_empty()) {
+            if let Some(item) = items.iter().find(|c| c.name == name && is_safe_cookie_value(&c.value) && is_boss_cookie_domain(&c.domain)) {
                 kept.push(item.clone());
             }
         }
@@ -252,6 +267,9 @@ mod tests {
             value: value.to_owned(),
             domain: ".zhipin.com".to_owned(),
             expires_at: expires_at.map(str::to_owned),
+            path: None,
+            secure: None,
+            http_only: None,
         }
     }
 

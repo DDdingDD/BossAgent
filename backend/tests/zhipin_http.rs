@@ -290,6 +290,9 @@ fn cookie_buckets_are_project_scoped_and_never_show_values_in_debug() {
         value: value.to_owned(),
         domain: ".zhipin.com".to_owned(),
         expires_at: Some(expires_at.to_owned()),
+        path: None,
+        secure: None,
+        http_only: None,
     };
     let jar = CookieJar::new();
     for (project, token) in [(1, "SECRET-ONE"), (2, "SECRET-TWO")] {

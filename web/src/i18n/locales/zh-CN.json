@@ -64,7 +64,7 @@
     "belongsTo": "任务属于：{{name}}",
     "queued": "等待浏览器锁…",
     "login": {
-      "waiting": "请在弹出的 Chrome 中完成登录（10 分钟内有效）",
+      "waiting": "请在打开的登录窗口中完成登录（10 分钟内有效）",
       "stopped": "登录已取消",
       "done": "登录成功，Cookie 到期 {{expires}}"
     },
@@ -205,18 +205,21 @@
   },
   "login": {
     "title": "登录 BOSS 直聘",
-    "intro": "将为当前求职方向打开一个独立的 Chrome 窗口（专用配置目录，不影响你日常使用的 Chrome）。",
+    "introInApp": "将在应用内打开 BOSS 官方登录窗口；成功后通过无窗口的临时 Chrome 保存当前方向的登录态，便于重启后继续采集。",
+    "introChrome": "将为当前求职方向打开一个独立的 Chrome 窗口（专用配置目录，不影响你日常使用的 Chrome）。",
     "steps": {
-      "scan": "在 Chrome 中完成扫码 / 登录；若出现安全验证，请手动完成——BossAgent 不会自动绕过任何验证。",
-      "detect": "登录成功后约 3 秒内自动识别，无需再点「已登录」。",
-      "timeout": "10 分钟内未完成会自动结束并释放浏览器；可随时在任务面板停止。"
+      "scan": "在打开的 BOSS 官方登录窗口中完成扫码 / 登录；若出现安全验证，请手动完成——BossAgent 不会自动绕过任何验证。",
+      "detect": "登录成功后自动识别，无需再点「已登录」。",
+      "timeout": "10 分钟内未完成会自动结束并清理登录资源；可随时在任务面板停止。"
     },
     "bound": "应用已绑定 BOSS 账号 #{{id}}，本方向必须登录同一账号；登录其他账号会被拒绝，不会自动换绑。",
     "unbound": "首次成功登录的账号会绑定为本应用唯一的 BOSS 账号，之后的求职方向都必须登录同一账号。",
-    "browserRunning": "本方向的 Chrome 已在运行（端口 {{port}}），将直接复用。",
+    "browserRunning": "本方向的 Chrome 已在运行（端口 {{port}}），登录时将按需复用。",
     "current": "登录状态",
-    "start": "打开 Chrome 登录",
-    "started": "登录任务已启动，请在弹出的 Chrome 中完成登录。"
+    "startInApp": "应用内扫码登录",
+    "startChrome": "打开 Chrome 登录",
+    "chromeFallback": "使用 Chrome 登录",
+    "started": "登录任务已启动，请在打开的登录窗口中完成登录。"
   },
   "collectConfig": {
     "title": "采集配置",
@@ -377,8 +380,8 @@
       "browserStale": "已登记（端口 {{port}}）但未运行",
       "browserNone": "未启动",
       "reloginTitle": "重新登录",
-      "relogin": "打开 Chrome 登录",
-      "reloginHint": "登录态失效或建议刷新时重新扫码；将打开当前方向的专用 Chrome。",
+      "relogin": "登录 BOSS",
+      "reloginHint": "登录态失效或建议刷新时重新扫码；默认使用应用内登录，也可选择当前方向的专用 Chrome。",
       "noProject": "请先在左侧选择求职方向"
     },
     "health": "健康状态",

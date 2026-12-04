@@ -48,6 +48,7 @@ npm --prefix web test
 npm --prefix web run build
 
 python crawler/worker.py --self-test
+node --test desktop/boss-login.test.mjs
 ```
 
 The non-incremental, three-job Rust settings limit disk pressure in this Windows workspace. Keep formatting-only cleanup separate from behavioral changes.
@@ -78,6 +79,8 @@ cargo test --manifest-path backend/Cargo.toml --test mqtt_spike -- --ignored --n
 
 React page switching lives in `App.tsx` without a router. Agent events use the project-scoped `/ws/agent` stream (`useAgentStream`); task progress uses the independent global `/ws/tasks` stream (`useTaskStream`) so tasks continue across project switches. Task-stream sequence numbers and Agent-stream sequence numbers are different domains. Preserve the strict `PiAgentEvent` discriminated union—adding a catch-all string event member prevents TypeScript narrowing.
 
+Desktop login defaults to `desktop/boss-login.mjs`: an application-owned modal `BrowserWindow` loads the official BOSS page in a non-persistent isolated session, with no application preload or runtime-token injection. Only Electron main reads and submits whitelisted cookies directly to authenticated loopback Rust; the renderer bridge exposes only `startBossLogin(projectId) -> TaskView`. Rust validates the candidate and uses the sidecar `login` command with cookies plus `headless:true` to seed the project's Chrome profile, then closes only a newly launched registered temporary instance. `POST /api/tasks/login` and MCP `request_login` retain the external-Chrome fallback. Cookie values must never enter renderer JavaScript, Electron persistent storage, SQLite, task parameters, logs, audit entries, URLs, or API responses.
+
 ### Rust backend
 
 `main.rs` performs environment parsing, migrations, startup reconciliation, `AppState` construction, loopback listening, and graceful shutdown. `lib.rs` exposes modules for integration tests. `AppState` shares the SQLite handle, event buses, task queue, browser lock, Pi manager, confirmation store, project-scoped cookies, and process registries.
@@ -104,7 +107,7 @@ Browser login, collection, and page actions share the global browser lock. Acqui
 - Keep `tasks::service::dispatch_sidecar`'s `tokio::select!` biased with the outbound-request branch first. Stop/login/collect commands must not be overtaken by a continuously ready event stream.
 - Python handles `stop` on its main thread without waiting for the browser worker. Collection stop completion is reported by the task's own `done` event with `stats.stopped`.
 - Task progress belongs on `/ws/tasks`, not `/ws/agent`. Stopping the current task is distinct from `POST /api/system/shutdown`.
-- Never pass the runtime token to subprocesses, renderer JavaScript, URLs, or logs. Cookies remain project-scoped and in memory; do not add cross-project fallback.
+- Never pass the runtime token to subprocesses, renderer JavaScript, URLs, or logs. Cookies remain project-scoped and in memory; do not add cross-project fallback. In-app QR cookies may pass only through Electron main, the authenticated loopback submission endpoint, Rust memory, and the sidecar seeding command; never expose them to React or persist them as application data.
 - Backend integration fixtures live in `backend/tests/common/`: use the fake sidecar, BOSS mock, mock Pi, and a bound free CDP port. Inject fixture state before `serve()` so background startup cannot overwrite it.
 - Tests must never launch or kill the user's real Chrome or arbitrary real processes. Use a fake closer for CDP lifecycle tests and a profile path under a regular file to exercise launch failure.
 - rmcp argument-validation failures are `is_error` text results without `structuredContent`; do not use the normal structured-envelope helper when testing those failures.

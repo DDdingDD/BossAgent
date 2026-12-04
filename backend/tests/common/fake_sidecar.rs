@@ -120,7 +120,15 @@ pub fn spawn_with(steps: Vec<Step>, ignore_stop: bool) -> Fake {
 
 /// 构造一条导出 cookie。
 pub fn cookie(name: &str, value: &str, expires_at: Option<&'static str>) -> ExportedCookie {
-    ExportedCookie { name: name.to_owned(), value: value.to_owned(), domain: ".zhipin.com".to_owned(), expires_at: expires_at.map(str::to_owned) }
+    ExportedCookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain: ".zhipin.com".to_owned(),
+        expires_at: expires_at.map(str::to_owned),
+        path: None,
+        secure: None,
+        http_only: None,
+    }
 }
 
 /// 登录成功剧本：Chrome 就绪（带 pid）→ 日志 → `login_state{ok}` → `cookies` → `done`。

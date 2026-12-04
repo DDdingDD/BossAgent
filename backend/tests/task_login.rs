@@ -83,13 +83,236 @@ async fn wait_received(fake: &fake_sidecar::Fake, want: &str) {
     }
 }
 
+async fn wait_boss_hits(boss: &BossMock, want: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while boss.hits() < want {
+        assert!(Instant::now() < deadline, "BOSS mock 未达到 {want} 次调用");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn start_login(state: &AppState) -> (StatusCode, Value) {
     rest(state, Method::POST, "/api/tasks/login", Some(&json!({}))).await
+}
+
+async fn start_in_app(state: &AppState) -> (StatusCode, Value) {
+    rest(state, Method::POST, "/api/tasks/login/in-app", Some(&json!({}))).await
+}
+
+fn submitted_cookie(name: &str, value: &str, domain: &str) -> Value {
+    json!({
+        "name": name,
+        "value": value,
+        "domain": domain,
+        "expires_at": "2027-01-10T00:00:00+08:00",
+        "path": "/",
+        "secure": true,
+        "http_only": true,
+    })
+}
+
+fn submitted_cookies() -> Vec<Value> {
+    vec![
+        submitted_cookie("wt2", fake_sidecar::SECRET_WT2, ".zhipin.com"),
+        submitted_cookie("__zp_stoken__", fake_sidecar::SECRET_STOKEN, ".zhipin.com"),
+        submitted_cookie("bst", fake_sidecar::SECRET_BST, ".zhipin.com"),
+    ]
+}
+
+async fn submit_cookies(state: &AppState, task_id: i64, project_id: i64, cookies: Value) -> (StatusCode, Value) {
+    rest(state, Method::POST, &format!("/api/tasks/login/{task_id}/cookies"), Some(&json!({ "project_id": project_id, "cookies": cookies }))).await
 }
 
 // ---------------------------------------------------------------------------
 // 用例
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn in_app_login_validates_submission_seeds_headless_and_cleans_up() {
+    let f = setup(vec![], fake_sidecar::login_ok_steps(Some("2027-01-10T00:00:00+08:00"))).await;
+    let st = &f.state;
+    let (status, body) = start_in_app(st).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["status"], json!("running"));
+    assert_eq!(body["data"]["params"], json!({ "port": f.port, "reuse_instance": false, "mode": "in_app" }));
+    let id = body["data"]["id"].as_i64().unwrap();
+    assert!(!f.fake.received("login"), "等待扫码时不能启动 Chrome");
+
+    let other = common::project(st, "其他方向").await;
+    let (status, body) = submit_cookies(st, id, other.id, json!(submitted_cookies())).await;
+    assert_eq!((status, body["code"].clone()), (StatusCode::CONFLICT, json!("COOKIE_NOT_READY")), "禁止跨方向提交");
+    let (status, body) = submit_cookies(st, id, f.project_id, json!([submitted_cookie("wt2", "BAD-DOMAIN", "evilzhipin.com")])).await;
+    assert_eq!((status, body["code"].clone()), (StatusCode::BAD_REQUEST, json!("VALIDATION")));
+    let (status, body) = submit_cookies(st, id, f.project_id, json!([submitted_cookie("bst", "ONLY-BST", ".zhipin.com")])).await;
+    assert_eq!((status, body["code"].clone()), (StatusCode::CONFLICT, json!("COOKIE_NOT_READY")));
+    assert_eq!(f.boss.hits(), 0, "格式与任务校验失败不应访问 BOSS");
+
+    let (status, body) = submit_cookies(st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!((status, body["data"]["accepted"].clone()), (StatusCode::OK, json!(true)), "{body}");
+    assert!(!body.to_string().contains("SECRET"));
+    wait_received(&f.fake, "login").await;
+    let command = f.fake.login_command().unwrap();
+    assert_eq!(command["headless"], json!(true));
+    assert_eq!(command["cookies"].as_array().unwrap().len(), 3);
+    assert_eq!(command["cookies"][0]["path"], json!("/"));
+    assert_eq!(command["cookies"][0]["secure"], json!(true));
+    assert_eq!(command["cookies"][0]["http_only"], json!(true));
+
+    // 一次性通道：重复提交不会再次访问 BOSS，也不会启动第二个浏览器命令。
+    let (status, body) = submit_cookies(st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!((status, body["code"].clone()), (StatusCode::CONFLICT, json!("COOKIE_NOT_READY")));
+    let done = wait_task_finished(st, id).await;
+    assert_eq!(done["status"], json!("done"));
+    assert_eq!(done["stats"]["account_id"], json!(42));
+    assert!(!done.to_string().contains("SECRET"));
+    assert_eq!(f.boss.hits(), 2, "提交时验证一次，sidecar 再导出后绑定前复核一次");
+    assert!(st.browsers.get(f.port).is_none(), "临时后台实例必须注销");
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+    fake_sidecar::assert_no_secrets_everywhere(st);
+}
+
+#[tokio::test]
+async fn in_app_login_expired_candidate_keeps_waiting_and_can_retry() {
+    let f = setup(vec![json!({ "code": 0, "zpData": { "userId": 0 } })], fake_sidecar::login_ok_steps(None)).await;
+    let st = &f.state;
+    let (_, body) = start_in_app(st).await;
+    let id = body["data"]["id"].as_i64().unwrap();
+    let (status, body) = submit_cookies(st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!((status, body["code"].clone()), (StatusCode::CONFLICT, json!("COOKIE_EXPIRED")));
+    assert_eq!(f.boss.hits(), 1);
+    assert!(!f.fake.received("login"));
+    let (_, current) = rest(st, Method::GET, &format!("/api/tasks/{id}"), None).await;
+    assert_eq!(current["data"]["status"], json!("running"), "候选失效不结束扫码任务");
+
+    let (status, _) = submit_cookies(st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!(status, StatusCode::OK);
+    let done = wait_task_finished(st, id).await;
+    assert_eq!(done["status"], json!("done"));
+    assert_eq!(f.boss.hits(), 3, "失效候选一次、重试验证一次、最终绑定复核一次");
+}
+
+#[tokio::test]
+async fn in_app_login_stop_renew_lease_without_touching_sidecar() {
+    let mut f = setup(vec![], vec![Step::Sleep(Duration::from_secs(60))]).await;
+    f.state.task_limits = TaskLimits { lease_renew: Duration::from_millis(40), ..TaskLimits::default() };
+    let st = f.state.clone();
+    let (_, body) = start_in_app(&st).await;
+    let id = body["data"]["id"].as_i64().unwrap();
+    let lease_before = st.browser_lock.holder().unwrap().lease_expires_at.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_ne!(st.browser_lock.holder().unwrap().lease_expires_at.unwrap(), lease_before);
+
+    let (status, _) = rest(&st, Method::POST, &format!("/api/tasks/{id}/stop"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let done = wait_task_finished(&st, id).await;
+    assert_eq!(done["status"], json!("stopped"));
+    assert!(f.fake.commands.lock().unwrap().is_empty(), "未播种前停止不应发送 login 或 stop 到 sidecar");
+    let (status, _) = submit_cookies(&st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn in_app_login_timeout_releases_resources_without_restarting_sidecar() {
+    let mut f = setup(vec![], vec![Step::Sleep(Duration::from_secs(60))]).await;
+    f.state.task_limits = TaskLimits { login_timeout: Duration::from_millis(250), ..TaskLimits::default() };
+    let st = f.state.clone();
+    let (_, body) = start_in_app(&st).await;
+    let id = body["data"]["id"].as_i64().unwrap();
+    let done = wait_task_finished(&st, id).await;
+    assert_eq!((done["status"].clone(), done["error_code"].clone()), (json!("failed"), json!("LOGIN_TIMEOUT")));
+    assert!(st.sidecar.read().await.running(), "等待扫码超时不应关闭健康 sidecar");
+    assert!(f.fake.commands.lock().unwrap().is_empty());
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+
+    // 超时后的新任务可立即占位并正常停止。
+    let (_, body) = start_in_app(&st).await;
+    let second = body["data"]["id"].as_i64().unwrap();
+    let _ = rest(&st, Method::POST, &format!("/api/tasks/{second}/stop"), None).await;
+    assert_eq!(wait_task_finished(&st, second).await["status"], json!("stopped"));
+}
+
+#[tokio::test]
+async fn in_app_login_final_binding_shares_deadline() {
+    let mut f = setup(
+        vec![
+            json!({ "code": 0, "zpData": { "userId": 42 } }),
+            json!({ "__delay_ms": 2_000, "code": 0, "zpData": { "userId": 42 } }),
+        ],
+        fake_sidecar::login_ok_steps(None),
+    )
+    .await;
+    f.state.task_limits = TaskLimits { login_timeout: Duration::from_millis(300), ..TaskLimits::default() };
+    let st = f.state.clone();
+    let (_, body) = start_in_app(&st).await;
+    let id = body["data"]["id"].as_i64().unwrap();
+    let (status, body) = submit_cookies(&st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = wait_task_finished(&st, id).await;
+    assert_eq!((done["status"].clone(), done["error_code"].clone()), (json!("failed"), json!("LOGIN_TIMEOUT")));
+    assert_eq!(f.boss.hits(), 2, "必须卡在最终复核而非候选 Cookie 验证");
+    assert!(boss_mock::get_setting(&st, KEY_BOSS_ACCOUNT_ID).await.is_none(), "超时取消复核后不得绑定账号");
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+}
+
+#[tokio::test]
+async fn in_app_login_stop_interrupts_final_binding() {
+    let f = setup(
+        vec![
+            json!({ "code": 0, "zpData": { "userId": 42 } }),
+            json!({ "__delay_ms": 2_000, "code": 0, "zpData": { "userId": 42 } }),
+        ],
+        fake_sidecar::login_ok_steps(None),
+    )
+    .await;
+    let st = f.state.clone();
+    let (_, body) = start_in_app(&st).await;
+    let id = body["data"]["id"].as_i64().unwrap();
+    let (status, _) = submit_cookies(&st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!(status, StatusCode::OK);
+    wait_boss_hits(&f.boss, 2).await;
+    let (status, _) = rest(&st, Method::POST, &format!("/api/tasks/{id}/stop"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let done = wait_task_finished(&st, id).await;
+    assert_eq!(done["status"], json!("stopped"));
+    assert!(boss_mock::get_setting(&st, KEY_BOSS_ACCOUNT_ID).await.is_none());
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+}
+
+#[tokio::test]
+async fn in_app_login_cancel_after_network_does_not_interrupt_local_binding() {
+    let f = setup(vec![], fake_sidecar::login_ok_steps(None)).await;
+    let st = f.state.clone();
+    let (_, body) = start_in_app(&st).await;
+    let id = body["data"]["id"].as_i64().unwrap();
+
+    // 持住 SQLite 连接，让最终网络复核之后的本地绑定停在提交阶段。
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let db = st.db.clone();
+    let held = tokio::spawn(async move {
+        db.with_conn(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    entered_rx.await.unwrap();
+    let (status, _) = submit_cookies(&st, id, f.project_id, json!(submitted_cookies())).await;
+    assert_eq!(status, StatusCode::OK);
+    wait_boss_hits(&f.boss, 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    st.tasks.cancel(Some(id)).unwrap().expect("取消当前登录任务");
+    release_tx.send(()).unwrap();
+    held.await.unwrap();
+
+    let done = wait_task_finished(&st, id).await;
+    assert_eq!(done["status"], json!("done"), "本地提交已开始时取消不得制造半提交");
+    assert_eq!(boss_mock::get_setting(&st, KEY_BOSS_ACCOUNT_ID).await.as_deref(), Some("42"));
+    assert_eq!(st.cookies.get(f.project_id).unwrap().account_id, Some(42));
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+}
 
 #[tokio::test]
 async fn login_success_binds_account_persists_expiry_and_never_logs_values() {

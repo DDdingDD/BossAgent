@@ -1,7 +1,7 @@
 # BossAgent 软件架构文档
 
-> **版本** v0.8（M1 缺陷复核回写） · **日期** 2026-12-04 · **状态** M0 已落地；M1「采集与岗位库」已复核并修复自动化可复现缺陷，真实 Chrome / 真实模型端到端与 MQTT spike 实跑仍待人工验收 · **作者** dxy
-> **依据** 《BossAgent 需求文档（PRD）》v0.9 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
+> **版本** v0.9（应用内扫码登录） · **日期** 2026-12-04 · **状态** M0 已落地；M1「采集与岗位库」已复核并修复自动化可复现缺陷，真实 Chrome / 真实模型端到端与 MQTT spike 实跑仍待人工验收 · **作者** dxy
+> **依据** 《BossAgent 需求文档（PRD）》v0.10 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
 
 ---
 
@@ -74,6 +74,8 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 
 **v0.8 M1 缺陷复核回写**（2026-12-04）：统一账号设置读取改为 fail-closed，损坏或读取失败不得当作首次绑定；sidecar 广播 `Lagged` 以 `SIDECAR_EVENT_LOST` 失败并重启，不再静默继续；删除方向由任务 reservation 与 `ProjectDelete` 浏览器锁双重保护；退出先停止并等待活动任务收尾，超时后才进入既有有界强杀；`WorkerError` 快照由 sidecar 落盘、Rust 校验入库，失败任务保留 `partial_file / pending_details` 续采入口；修正跨组合 `combo_new`、stdin EOF 停止与 Cookie 域名边界。Web 任务流以连接代际隔离旧请求，仅新连接首快照允许低 seq 重置，日志按游标分页补齐；Jobs 空方向 / 非法筛选不再遗留 loading。详见 §7–§9、§14.1–§14.3、ADR-016 / ADR-023 / ADR-024 与附录 C。
 
+**v0.9 应用内扫码登录回写**（2026-12-04，同步 PRD v0.10）：桌面端默认以隔离、非持久化的模态 `BrowserWindow` 展示 BOSS 官方登录页；第三方页面不加载应用 preload，也不进入运行时令牌注入范围。Electron 主进程轮询自己的临时 session，将白名单 Cookie 经带运行时令牌的回环 REST 直交 Rust；Rust 在完整登录任务与浏览器锁内验证账号，再以可选 `cookies + headless` 的 sidecar `login` 命令把登录态写入方向 `.chrome_profile` 并复用原有导出 / 绑定链路。新建临时 headless 实例由 Rust 收尾关闭，复用的同方向实例保留；外部 Chrome 和 MCP `request_login` 路径不变。新增 ADR-025，并同步 §4–§5、§7.5、§9.2 / §9.6、§11.5、§14 与附录 B。真实扫码和重启后采集仍需人工验收，不以 fake sidecar 测试替代。
+
 ---
 
 ## 1. 架构目标与约束
@@ -144,6 +146,7 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 | ADR-022 | Rust 启动 / 退出 ChromeDriver 并自动检测版本匹配；页面动作始终 `debuggerAddress` 附加已登记的已登录实例，不另起 Chrome；`LOGIN_REQUIRED` | §4.4、§9.7、§12.5 |
 | ADR-023 | 应用关闭独立为 `POST /api/system/shutdown`（`tasks/current/stop` 只停任务，不关应用）；自动重试仅限读请求（首次 + 最多 3 次，指数退避 + 抖动，风控码不重试）；任务启动时序「占槽 → `try_acquire` → CDP 预检 → 落库 → 事件 → spawn」，`LockGuard` 随任务体、队列不存锁；PyInstaller 延至 M6 | §5.3、§7.1、§7.5、§7.6、§8.2、§9.2、§12.1、§12.5、§14.1、§16、§17 |
 | ADR-024 | M1 实现决策：`similarity_key` 用 sha256（复用 `sha2`，不引入 `md-5`）；`max_jobs` 是整次任务的新增上限、`new_job_target` 是单个「关键词 × 城市」组合的目标；`process_partial` 在 sidecar 工作线程执行并先补登录探针，快照去留由 Rust 决定（整单处理完才删）；CDP 端口先试绑定再探测，命令行归属本应用的遗留 Chrome 自动关闭；停止应答期限 15 s，超时记 `STOP_TIMEOUT` 并重启 sidecar | §4.4、§5.6、§7.6、§8.2、§9.6、§10.2、§16 |
+| ADR-025 | 默认使用隔离、非持久化的应用内 BOSS 扫码窗口；Cookie 仅由 Electron 主进程直传 Rust；临时 headless Chrome 播种方向 profile，外部 Chrome / MCP 登录保留备用 | §4、§5.3、§7.5、§9.2、§9.6、§11.5 |
 
 ---
 
@@ -278,6 +281,7 @@ C4 L2。在 PRD §6.1 的基础上标注端口、令牌与协议。
 ```mermaid
 flowchart TB
   MAIN["Electron 主进程<br/>desktop/main.mjs"]
+  QW["BOSS 扫码 BrowserWindow<br/>隔离临时 session · 无应用 preload"]
   UI["Electron 渲染进程<br/>React · 五个页面"]
   BE["Rust 后端 bossagent-backend.exe<br/>axum · 同源托管 web/dist · /api · /ws/agent · /ws/tasks · /mcp"]
   PI["pi --mode rpc<br/>node dist/bundle/cli.js<br/>PI_CODING_AGENT_DIR = agent/pi"]
@@ -292,6 +296,9 @@ flowchart TB
   LLM["模型提供商"]
 
   MAIN -->|"spawn + env：PORT · RUNTIME_TOKEN · HOME · RESOURCE_DIR"| BE
+  MAIN -->|"创建模态窗口 · 主进程读取白名单 Cookie"| QW
+  QW -->|"HTTPS 官方登录页"| BOSS
+  MAIN -->|"X-BossAgent-Token · 内存 Cookie 提交"| BE
   MAIN -->|"loadURL + webRequest 注入 X-BossAgent-Token（导航 · 静态资源 · REST · WS 升级）"| UI
   UI -->|"同源 http://127.0.0.1:<port>：页面 · REST /api · WS /ws/agent · WS /ws/tasks"| BE
   BE -->|"JSONL stdin/stdout（env 白名单，无运行时令牌）"| PI
@@ -313,7 +320,7 @@ flowchart TB
 
 | 容器 | 技术 | 职责 | 不做 |
 |---|---|---|---|
-| Electron 主进程 | Node | 单实例锁、空闲端口、运行时令牌生成、spawn / 结束 Rust、健康轮询、请求头注入、托盘、打开本地目录（路径校验） | 任何业务逻辑 |
+| Electron 主进程 | Node | 单实例锁、空闲端口、运行时令牌生成、spawn / 结束 Rust、健康轮询、请求头注入、应用内 BOSS 扫码窗口生命周期与白名单 Cookie 直传、托盘、打开本地目录（路径校验） | 其他业务逻辑；把 Cookie / 令牌暴露给渲染进程 |
 | 渲染进程 | React | 对话 / 岗位 / 简历 / 面试 / 设置五页；WS 事件消费；确认卡片；面试横幅；任务进度 | 持有令牌、访问文件系统、访问子进程 |
 | Rust 后端 | axum + tokio | 唯一数据源；打包版同源托管 `web/dist`（`ServeDir` + SPA 回落，令牌层之下）；REST / WS / MCP；串行任务队列；全局浏览器锁；平台通道（MQTT / WebDriver）；粗评分；证据校验；审计；环境检测；模型配置文件写入；ChromeDriver 进程管理 | LLM 调用；页面抓取（交给 sidecar）；SSE |
 | Pi | Node | 对话、工具调用（仅 `mcp__bossagent__*`）、Skills、随包扩展 | 直接读写业务文件（内置工具已禁用）；持有运行时令牌；加载用户 `~/.pi/agent/` 配置 |
@@ -327,6 +334,8 @@ flowchart TB
 | 从 | 到 | 协议 | 地址 / 载体 | 鉴权 | 内容 |
 |---|---|---|---|---|---|
 | 主进程 | Rust | spawn + env | `BOSSAGENT_HOME`、`BOSSAGENT_PORT`、`BOSSAGENT_RUNTIME_TOKEN`、`BOSSAGENT_RESOURCE_DIR` | 环境变量仅子进程可见 | 启动参数 |
+| 主进程 | Rust | REST | `POST /api/tasks/login/in-app` · `POST /api/tasks/login/:id/cookies` · 任务查询 / 停止 | 主进程自行携带 `X-BossAgent-Token`，仅回环地址 | 任务参数；白名单 BOSS Cookie（仅进程内存） |
+| BOSS 扫码窗口 | BOSS | HTTPS | `https://www.zhipin.com/web/user/?ka=header-login`；仅允许 BOSS 域导航 | 用户扫码 / 官方页面会话 | 登录页；无应用 preload / 令牌注入 |
 | 渲染进程 | Rust | REST | `http://127.0.0.1:<port>/api/*` | `X-BossAgent-Token`（主进程注入）+ `Origin` / `Host` 校验 | JSON |
 | 渲染进程 | Rust | WebSocket | `ws://127.0.0.1:<port>/ws/agent` | 同上（升级请求同样经 `webRequest` 注入） | 方向 Agent 事件流 |
 | 渲染进程 | Rust | WebSocket | `ws://127.0.0.1:<port>/ws/tasks` | 同上 | 全局任务事件流（含日志增量；不设 SSE） |
@@ -361,6 +370,7 @@ flowchart TB
 4. **CDP 端口冲突处置**（M1 实现，ADR-024）：Rust 下发登录 / 采集前先做预检 `browser::cdp::preflight`。端口空闲判定先试 `TcpListener::bind`（绑定成功即空闲，冷路径零延迟；Windows 下对无人监听端口的连接探测要等超时），绑定失败再 `GET /json/version`（1 s 超时、8 KB 有界读）。有监听且是 DevTools 端点时：占用者是**登记 pid 仍在监听**的本方向实例 → 直接复用（`Ours`）；是他方向的已登记实例 → 关闭后等端口释放再下发（`ClosedOther`）；未登记但命令行归属本应用（`chrome.exe`、无 `--type=`、`--user-data-dir` 位于 `<HOME>/projects/` 下）的遗留 Chrome → 关闭后下发；其余未登记程序与「有监听但不是 DevTools 端点」的未知程序 → `CDP_PORT_IN_USE`（409），提示在设置中更换端口或关闭占用进程，**不附加到未知实例**。登记只在监听者仍是登记 pid 时有效（端口被别的进程接管即视为未登记）。关闭顺序：① CDP `Browser.close` ≤ 2 s → ② `taskkill /pid`（WM_CLOSE）≤ 3 s → ③ `taskkill /pid /t /f`；关闭失败或关闭后端口仍被占用同样返回 `CDP_PORT_IN_USE` 并保留登记。
 5. **启动对账**：应用启动时在孤儿任务对账之后枚举命令行归属本应用的 `chrome.exe` 主进程并关闭（PowerShell `Get-CimInstance`，约 1 s；仅 `chrome.exe`、无 `--type=`、`--user-data-dir` 在 `<HOME>/projects/` 下），逐条审计 `chrome.cleanup`。
 6. **ChromeDriver 启动归属**（ADR-022）：Rust 以设置项 `chromedriver.path`（自动检测 ChromeForTesting 版本匹配，大版本需与 Chrome 一致；P1 接 Selenium Manager 下载）`spawn chromedriver.exe --port=<p>` 并探测 `/status` 就绪；应用退出时结束。`excludeSwitches` / `useAutomationExtension` 等 ChromeDriver 能力只在**新建会话**时生效，附加模式下不起作用——因此减少自动化特征（`enable-automation` 等）的启动参数必须由 sidecar 启动 Chrome 时施加，这也是"页面动作不另起 Chrome"的原因之一。
+7. **应用内登录的临时实例**（ADR-025）：扫码等待阶段不启动 Chrome。候选 Cookie 核验通过后，sidecar 收到 `login{cookies, headless:true}` 才附着当前方向已登记实例，或以同一 `.chrome_profile` 新起无窗口临时实例，注入 Cookie、探针并重新导出；不打开登录页。Rust 只关闭本次新起且已登记的同方向临时实例，复用实例保留；关闭失败保留登记供健康检查与退出清理。扫码窗口自己的非持久化 Electron session 由主进程 `clearData()`，与 Chrome profile 是两套独立存储。
 
 ---
 
@@ -395,7 +405,7 @@ C4 L3。
 | `storage::repos::tasks` | `tasks` 表：插入、`ACTIVE_STATUSES` 查询、`finish`（终态 + `error_code` / `stats_json`）、`fail_orphans`（启动对账） | `TaskRow`、`TaskRepo` | PRD §3.0 |
 | `tasks::sidecar` | Python 进程管理（`spawn` / `start_for` / `shutdown`，env 白名单）+ JSONL 客户端（`subscribe` / `request` / `send` / `ping`）；命令与事件的协议类型、行长度上限、`STOP_REPLY_DEADLINE`；sidecar 错误码 → 任务错误码映射 | `SidecarClient`、`SidecarCommand`、`SidecarEvent`、`SidecarErrorCode`、`JobItem`、`DoneOutcome`、`task_error_code` | PRD §6.3、§9.6 |
 | `tasks::collection` | 采集任务体：`start_collection`（配置非空 + 登录态门控 + §8.2 时序）→ 持锁下发 `collect` → `ingest`（校验 `boss_job_id` / `encrypt_job_id` → 规范化 → 粗评分 → upsert）→ `done`（含 partial 快照入库）/ `stop`；`start_process_partial`（断点续采）；终态前复核账号并刷新 Cookie 桶 | `IngestStats`、`Rejection`、`Prepared` | F-02-* |
-| `tasks::login` | 登录任务体：`start_login` → 持锁下发 `login` → 等 `login_state{ok}` + `cookies` → `bind_account`（首次绑定 / 一致 / 不一致拒绝）→ 释放；`login_snapshot` / `login_state_view`（登录态视图）、`invalidate_login` | `BindOutcome`、`BrowserView`、`LoginStateView` | F-02-01 |
+| `tasks::login` | 登录任务体：`start_login`（外部 Chrome）/ `start_in_app_login`（默认桌面路径）→ 同一 ADR-023 占槽 / 锁 / CDP 预检时序；应用内模式以按 task_id 注册的内存一次性 channel 等待主进程提交 Cookie，期间续租、可取消、10 分钟总超时；候选 Cookie 经白名单 / 域 / `getUserInfo` 校验后下发 headless 播种。两种模式最终共用 `login` sidecar 事件 → `bind_exported_cookies` → `bind_account`；另含 `login_snapshot` / `login_state_view`、`invalidate_login` | `BindOutcome`、`BrowserView`、`LoginStateView`、`InAppLoginRegistry` | F-02-01、ADR-025 |
 | `tasks::ocr` | P1：PDF 渲染 → OCR → 文本回传 | `OcrJob` | F-03-02 |
 | `browser_lock` | 全局互斥锁：全部 `try_acquire`、忙即 409 `BROWSER_BUSY`；登录租约续期（`renew`）；RAII `LockGuard`，释放时经任务事件总线广播 | `BrowserLock`、`LockKind`、`Owner`、`LockGuard` | PRD §3.0、F-10-06 / 11 |
 | `browser::instance` | 登记由本应用启动的 Chrome（端口、pid、归属方向、profile 目录） | `BrowserInstance`、`BrowserInstances` | §4.4 |
@@ -461,13 +471,14 @@ agent::*  ──▶ bus（只路由事件与转发命令，不依赖业务 servi
 | 组件 | 职责 |
 |---|---|
 | `main.mjs` | 单实例锁 → `randomBytes(32)` 运行时令牌 → `net.listen(0)` 取空闲端口 → spawn Rust（env：`BOSSAGENT_HOME` · `BOSSAGENT_PORT` · `BOSSAGENT_RUNTIME_TOKEN` · `BOSSAGENT_RESOURCE_DIR` · `BOSSAGENT_WEB_DIR`（打包）；dev 另加 `BOSSAGENT_DEV=1` 与 `BOSSAGENT_VITE_PORT`）→ 健康轮询（250 ms × 80 = 20 s，主进程自行带令牌头）→ `session.defaultSession.webRequest.onBeforeSendHeaders` 注入 `X-BossAgent-Token` → 加载渲染进程 → CSP → 托盘 → 退出序列。**打包版渲染进程由 Rust 同源托管**（v0.4，ADR-009）：`loadURL("http://127.0.0.1:<port>/")`，页面导航、`/assets/*`、REST 与 `ws://127.0.0.1:<port>/ws/agent` 升级请求同源，注入过滤 `${backendUrl}/*` + `ws://127.0.0.1:<port>/*` 一个前缀全覆盖（M0 实测导航与静态资源请求均带头，Rust 侧静态资源也在令牌层之下）；dev 加载 Vite `http://localhost:<vitePort>`，注入**只对** `${viteUrl}/api/*` 与 `ws://<vite host>/ws/*` 路径生效（Vite HMR 的 WebSocket 与任何第三方请求不带令牌）。令牌只在主进程内存：主进程自身对后端的 `fetch`（健康轮询、退出序列）不经过 `webRequest`，必须自行带头；渲染进程任何脚本都拿不到令牌——`BOSSAGENT_DEV_VERIFY=1\|flow` 验证钩子在主进程扫描渲染进程全局对象 / 存储 / 页面与同源资源源码确认无令牌字面量，报告写 `<HOME>/logs/dev-verify.json`（dev 与打包版均可运行；`BOSSAGENT_DEV_VERIFY_QUIT=1` 写完即退出） |
+| `boss-login.mjs` | 应用内扫码登录（ADR-025）：主进程先启动 `/api/tasks/login/in-app`，再创建父窗口为 `mainWindow` 的模态 `BrowserWindow`。每次任务使用不带 `persist:` 的独立 session，不加载应用 preload，`nodeIntegration:false` · `contextIsolation:true` · `sandbox:true` · `webSecurity:true`；只允许 HTTPS 的 `zhipin.com` / `*.zhipin.com` 导航，拒绝弹窗与权限，不注册令牌注入。主进程每秒读取该 session 的白名单 Cookie，发现 `wt2` 后直接 POST 给 Rust，失败只退避重试且不记录秘密；Cookie / 任务轮询在 `loadURL` 前启动，导航有 30 s 上限，页面 stalled 也能发现任务终态或退出。启动请求不套用普通 10 s abort（中止 fetch 不会撤销 Rust，且会丢失任务 ID）；应用退出不等待未决启动，整体清理有 15 s 上限。轮询任务终态后关窗，用户关窗或应用退出时停止任务，清理定时器并 `clearData()`。React 仅收到原 `TaskView`，收不到 Cookie 或令牌 |
 | CSP | 经 `onHeadersReceived` 只对 HTML 响应加 `Content-Security-Policy`（不在 `index.html` 写 meta）：打包版 `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`——因此 `web/index.html` 不得含内联脚本，主题在 `main.tsx` 里按 `localStorage['bossagent.theme']` 先于首帧应用；dev 放宽（Vite HMR 需内联脚本与到 dev server 的 WS） |
-| `preload.cjs` | 仅暴露 `window.bossagentDesktop = {platform, getSettings, setSettings, openPath, setTheme}`；`contextIsolation: true`、`sandbox: true`、`nodeIntegration: false`、`webSecurity: true`、`titleBarStyle: 'hidden'` + `titleBarOverlay`；CSP 禁止远程脚本 |
-| IPC | `bossagent:settings:get/set`、`bossagent:theme-changed`、`bossagent:open-path`（主进程校验相对路径位于 `BOSSAGENT_HOME` 内：`openPath('logs')` · `openPath('agent/pi')`） |
+| `preload.cjs` | 仅暴露 `window.bossagentDesktop = {platform, getSettings, setSettings, openPath, setTheme, startBossLogin}`；`startBossLogin` 只接收 `projectId` 并返回 `TaskView`，没有 Cookie / 令牌 / 任意导航桥接；`contextIsolation: true`、`sandbox: true`、`nodeIntegration: false`、`webSecurity: true`、`titleBarStyle: 'hidden'` + `titleBarOverlay`；CSP 禁止远程脚本 |
+| IPC | `bossagent:settings:get/set`、`bossagent:theme-changed`、`bossagent:open-path`（主进程校验相对路径位于 `BOSSAGENT_HOME` 内：`openPath('logs')` · `openPath('agent/pi')`）、`bossagent:boss-login:start`（先以 `trustedUrl(event.senderFrame?.url)` 验证调用者；第三方 BOSS 窗口无此 preload，不能调用） |
 | `scripts/run-desktop-dev.mjs` | 开发启动（不引入 electron-vite）：`cargo build`（debug）→ 取空闲端口 → Vite `createServer({ root: web, server: { proxy: { '/api': {target, changeOrigin}, '/ws': {target, ws: true, changeOrigin} } } })` → `electron .`（env `BOSSAGENT_BACKEND_PORT` / `BOSSAGENT_BACKEND_BIN` / `BOSSAGENT_DEV=1` / `BOSSAGENT_VITE_PORT`）。dev 下 Electron 同样 spawn Rust（与打包版同一条链路，只是渲染进程来源不同）；Ctrl+C 时 `taskkill /t /f` 结束 Electron 进程树，避免 Rust 成为孤儿 |
 | `scripts/build-backend.mjs` | `cargo build --release` → `target/release/bossagent-backend.exe`；`npm run dist:dir` = build:web + build:backend + `electron-builder --win --dir`（extraResources：`web/dist → web`、后端 exe → `backend/`、`resources → resources`、`crawler → crawler`）；`dist:win` 产 NSIS 安装包（M6） |
 
-关闭序列（PRD §6.8、ADR-023）：`POST /api/system/shutdown`（2.5 s 超时，主进程自带令牌头；审计 `app.stop.request` → 触发与 Ctrl+C 共用的关闭信号）→ Rust 优雅关闭（停 Pi ≤ 5 s → 停 sidecar ≤ 3 s → 关闭已登记的 Chrome → 审计 `app.stop` → 刷日志 → 释放 PID 文件）→ 等待 ≤ 8 s 仍存活则 `taskkill /pid <rust> /t /f`。**`POST /api/tasks/current/stop` 只停止当前任务（空闲时幂等 `200 {stopping:false, task:null}`），任何情况下不关闭应用**，不能用于退出——M0 曾把关闭挂在该端点，v0.6 起拆分。M0 实测打包版退出为 Rust 收到关闭请求后自行结束，`taskkill` 仅兜底。
+关闭序列（PRD §6.8、ADR-023）：先 `bossLogin.shutdown()` 关闭扫码窗口并停止对应任务，再 `POST /api/system/shutdown`（2.5 s 超时，主进程自带令牌头；审计 `app.stop.request` → 触发与 Ctrl+C 共用的关闭信号）→ Rust 优雅关闭（停 Pi ≤ 5 s → 停 sidecar ≤ 3 s → 关闭已登记的 Chrome → 审计 `app.stop` → 刷日志 → 释放 PID 文件）→ 等待 ≤ 8 s 仍存活则 `taskkill /pid <rust> /t /f`。**`POST /api/tasks/current/stop` 只停止当前任务（空闲时幂等 `200 {stopping:false, task:null}`），任何情况下不关闭应用**，不能用于退出——M0 曾把关闭挂在该端点，v0.6 起拆分。M0 实测打包版退出为 Rust 收到关闭请求后自行结束，`taskkill` 仅兜底。
 
 ### 5.4 React 渲染进程
 
@@ -481,7 +492,7 @@ agent::*  ──▶ bus（只路由事件与转发命令，不依赖业务 servi
 
 M0 已落地组件：`PageHeader`（`app-drag` 可拖拽标题栏）、`StatusBadge`、`ProjectSwitcher`（侧栏方向下拉：切换 / 行内重命名 / 两步删除 / 行内新建）、`SessionList`、`MessageList` / `MarkdownView` / `ToolCard` / `ConfirmationCard` / `ChatInput`、`ModelForm`（provider 表单 → `PUT /api/agent/providers/:id` → 轮询 `GET /api/agent/state` 直至非 `spawning / switching / stopping` → 刷新模型列表 → `PUT /api/agent/model`）；页面 `Chat`（默认）· `Settings`（模型 · Pi 与环境 · 外观 · 桌面 · 诊断 · 审计）· `Jobs` / `Resume` / `Interviews` 占位。类型约束：`PiAgentEvent` 保持**严格联合**（不加 `{type: string; …}` 兜底成员，否则 TS 无法按 `type` 收窄）；Pi 事件字段一律容错读取。
 
-M1 已落地组件：`TaskPanel`（任务面板：当前任务状态、进度、日志滚动、停止；经 `useTaskStream`）、`LoginDialog`（登录对话框：等待登录态变为可用后自动关闭，可取消）、`CollectionConfigForm`（采集配置：关键词 / 城市 / 筛选 / 上限 / 最低薪资 / 黑名单 → `PUT /api/projects/:id/config`）、`Modal`、`JobDrawer`（岗位详情抽屉：JD、粗评分与理由、门槛）；`Jobs` 页由占位改为岗位库（筛选条 + 列表 + 抽屉）；`Settings` 新增「BOSS」段（登录状态、账号、Cookie 到期时间与是否在内存、浏览器实例、重新登录、`cdp.port`），「Pi 与环境」段新增 Chrome 行。
+M1 已落地组件：`TaskPanel`（任务面板：当前任务状态、进度、日志滚动、停止；经 `useTaskStream`）、`LoginDialog`（桌面端默认经窄桥接启动应用内扫码，保留原 REST 外部 Chrome 备用按钮；浏览器开发环境只显示外部 Chrome 路径）、`CollectionConfigForm`（采集配置：关键词 / 城市 / 筛选 / 上限 / 最低薪资 / 黑名单 → `PUT /api/projects/:id/config`）、`Modal`、`JobDrawer`（岗位详情抽屉：JD、粗评分与理由、门槛）；`Jobs` 页由占位改为岗位库（筛选条 + 列表 + 抽屉）；`Settings` 新增「BOSS」段（登录状态、账号、Cookie 到期时间与是否在内存、浏览器实例、重新登录、`cdp.port`），「Pi 与环境」段新增 Chrome 行。
 
 ### 5.5 Pi 扩展 `bossagent.ts`
 
@@ -501,7 +512,7 @@ M1 已落地组件：`TaskPanel`（任务面板：当前任务状态、进度、
 |---|---|
 | 主循环 | 从 stdin 逐行读 JSON；按 `type` 分发；所有输出为 stdout 单行 JSON；自身日志走 stderr 与 `log` 事件。不是合法 JSON 或缺 `type` → `error(PARSE_ERROR)` |
 | 线程模型（M1） | `login` / `collect` / `process_partial` 都在**单个 daemon 工作线程**执行（`_start_job` → `_run_job`），主线程始终可读命令；同一时间只允许一个浏览器任务，重复下发 → `error(INTERNAL, "busy：…")`。`emit()` 在同一把锁内递增 `seq` 并写出，跨线程 `seq` 严格递增。工作线程先释放名额再发终态，Rust 收到 `done` / `error` 后可立即下发下一任务。真实模式由主线程在进入 stdin 循环前预导入 DrissionPage，避免 Windows 下工作线程首次导入 NumPy/OpenBLAS 等原生依赖时卡死；导入失败只写 stderr，`ping` 与 `--self-test` 不依赖它 |
-| `handle_login` | `boss_crawler.py`：附着 / 拉起 Chrome 后发 `login_state{state:"pending", pid}`，打开登录页，每 3 s 探针一次登录态，直到成功 / 停止 / 10 分钟（`LOGIN_TIMEOUT`）；成功 → `login_state{ok, cookie_expires_at}` → `cookies{items}`（仅 `wt2` / `__zp_stoken__` / `bst`）→ `done`；命中安全验证页 → `error(VERIFY_PAGE)`，浏览器保持打开、不绕过 |
+| `handle_login` | `boss_crawler.py`：无 Cookie 的外部模式附着 / 拉起可见 Chrome，发 `login_state{state:"pending", pid}`，打开官方登录页，每 3 s 探针一次，直到成功 / 停止 / 10 分钟；应用内模式收到可选 `cookies[] + headless:true` 时，严格复核名称 / 域 / 值，附着现有实例或新起临时 headless Chrome，注入后只探针一次并重新导出，不打开登录页、不进入扫码轮询。两种模式成功均为 `login_state{ok, cookie_expires_at}` → `cookies{items}`（仅 `wt2` / `__zp_stoken__` / `bst`，可带 `path` / `secure` / `http_only`）→ `done`；失败仍报 `COOKIE_EXPIRED` / `VERIFY_PAGE`，不绕过验证 |
 | `handle_collect` | `boss_crawler.py`（BossFlow `BossCrawler` 移植）：先探针登录态（失败 → `COOKIE_EXPIRED`）并导出 `cookies`；关键词 × 城市随机顺序；每组合开始发 `log{keyword, city}` + `progress`，每屏结束发 `progress`；详情每 25 条一批，补全后以 ≤ 20 条的 `jobs_batch` 发出（组合结束或达到 `max_jobs` 后补完已发现岗位即结束）；已入库岗位（`existing_job_ids`）不取详情、只回传列表字段；清洗后 JD 不足 100 字的新岗位不发出，记入快照 `pending_details`；任务结束时仍有未发出或待补的岗位 → 写 `crawl_partial.json` 并在 `done` 带 `partial_file`（正常完成与被停止同理，是否停止由 `stats.stopped` 表达）；失败前也先把已补全的岗位发出，Rust 照常入库 |
 | `handle_stop` | 主线程内联处理，永不等工作线程：`id` 省略或等于活动任务 id → 置停止标志 + `backend.request_stop()`，由任务自己的 `done{stopped:true}` 应答；带其他 `id` → 直接回 `done{id, data:{stopped:true}}`。停止检查点：关键词 / 城市组合之间、滚动屏之间、详情批次之间与详情页之间；正在等待的 `page.get` / `listen.wait` 结束后才到下一个检查点（§16） |
 | `handle_process_partial`（M1，P1） | 在工作线程执行（与 `collect` 同一互斥）：读取 Rust 指定的快照（读不出 / 结构不对 → `PARSE_ERROR`），先把其中详情完整的岗位回传（后面的登录态检查失败也不影响它们入库）；没有待补 → `done`（不带 `partial_file`）；有待补但命令未带 `chrome_profile` / `port` → `PARSE_ERROR`；否则复用 / 附着 Chrome、探针登录态（失败 → `COOKIE_EXPIRED` / `VERIFY_PAGE`）后逐条打开详情页补 `pending_details`。全部处理完 → `done` 不带 `partial_file`（Rust 删除快照），被停止或仍有待补 → 重写快照并带 `partial_file`（Rust 保留）。sidecar 从不删除快照 |
@@ -545,7 +556,7 @@ BossAgent/
                         migrations/V1__baseline.sql · V2__jobs_encrypt_job_id.sql
                         tests/（28 个集成测试文件）{rpc_framing, pi_lifecycle, pi_smoke, new_session, agent_rest, ws_agent, rest_api, shutdown, workspace, mcp_tools, mcp_collection, mcp_jobs, projects_config, tasks_rest, tasks_ws, sidecar_contract, skills, browser_lock, cdp_preflight, zhipin_http, task_login, task_collection, process_partial, jobs_repo, jobs_query, jobs_perf, filters_meta, mqtt_spike}.rs
                         tests/common/{mod, mcp, ws, fake_sidecar, boss_mock, jobs}.rs（测试服务器、假 sidecar、BOSS mock、共享岗位数据集）· tests/mock/{pi-mock.mjs, fake_chrome.py}
-  desktop/              Electron（独立 npm 项目）：main.mjs · preload.cjs · package.json（含 electron-builder `build` 配置）· scripts/{run-desktop-dev.mjs, build-backend.mjs, build-sidecar.mjs}
+  desktop/              Electron（独立 npm 项目）：main.mjs · boss-login.mjs · preload.cjs · package.json（含 electron-builder `build` 配置）· scripts/{run-desktop-dev.mjs, build-backend.mjs, build-sidecar.mjs}
   web/                  React + Vite 6 + Tailwind 4（独立 npm 项目）：src/{pages, components, hooks} · src/jobs/{jobsQuery, display}.ts · src/collection/configForm.ts · api.ts · agentGuard.ts · types.ts · desktop.d.ts · theme.ts · util.ts · i18n/ · styles/ · vite.config.ts；Vitest：hooks/useAgentStream.test.ts · hooks/useTaskStream.test.ts · jobs/jobsQuery.test.ts · collection/configForm.test.ts
   crawler/              Python：worker.py（命令分发 + 线程模型 + 自检）· protocol.py（Backend 协议与数据类）· boss_crawler.py（DrissionPage 登录 / 采集 / 断点续采）· golden/（命令与事件样例）· requirements.txt
   resources/            pi-extensions/bossagent.ts · skills/job-search/SKILL.md
@@ -878,6 +889,8 @@ sequenceDiagram
 
 ### 7.5 登录任务
 
+外部 Chrome 是 UI 备用入口，也是 MCP `request_login` 确认后的路径；原有协议与账号绑定不变：
+
 ```mermaid
 sequenceDiagram
   participant UI as "渲染进程"
@@ -927,6 +940,38 @@ sequenceDiagram
   Q->>L: 释放
   B-->>UI: /ws/tasks task.update{status: done | failed(LOGIN_TIMEOUT) | stopped} · 成功时 login_state{state:"ok"} 自动关闭；失败时显示原因
 ```
+
+桌面端默认路径如下（ADR-025）。启动阶段与上图相同，先确保 sidecar，再依次 reserve、`try_acquire`、CDP 预检、落库和 spawn；扫码等待期间锁与任务槽始终保留：
+
+```mermaid
+sequenceDiagram
+  participant UI as "React 渲染进程"
+  participant M as "Electron 主进程"
+  participant W as "隔离 BOSS 扫码窗口"
+  participant B as "Rust 后端"
+  participant S as "Python sidecar"
+  participant CH as "临时 / 复用 Chrome"
+  UI->>M: startBossLogin(projectId)（无 Cookie / 令牌）
+  M->>B: POST /api/tasks/login/in-app（X-BossAgent-Token）
+  B-->>M: TaskView{running, params:{mode:"in_app"}}
+  M->>W: 非持久化隔离 session · 无应用 preload · 加载 BOSS 官方登录页
+  Note over W: 用户扫码 / 官方安全校验
+  loop 主进程轮询（Cookie 与任务各 1s · 提交失败有界退避）
+    M->>M: session.cookies.get → 仅 wt2 / __zp_stoken__ / bst
+    M->>B: POST /api/tasks/login/:id/cookies{project_id, cookies}
+    B->>B: 校验任务 / 方向 / 域 / 值 · getUserInfo 验证候选账号
+  end
+  B->>S: login{id, chrome_profile, port, cookies, headless:true}
+  S->>CH: 附着同方向实例或新起 headless · 注入 Cookie · 探针
+  S-->>B: login_state{pending,pid} → ok → cookies → done
+  B->>B: 复用 bind_exported_cookies → bind_account · 持久化非敏感到期时间
+  B->>B: 仅关闭本次新起的已登记临时实例 · finish 释放锁与槽位
+  B-->>M: 任务终态（轮询 GET /api/tasks/:id）
+  M->>W: destroy + session.clearData()
+  B-->>UI: /ws/tasks task.update · login_state 刷新
+```
+
+Cookie 提交失败（未就绪、失效或网络失败）不会替用户结束扫码任务；主进程可继续等待 / 退避重试。通道取下后重复提交拒绝；最终账号一致性仍由再导出后的统一绑定链路判定，不匹配则任务失败且不换绑。用户关闭扫码窗口会调用现有任务停止端点；等待阶段取消不发送 sidecar 浏览器命令。扫码等待、sidecar 播种与最终 `getUserInfo` 网络复核共用同一绝对截止，网络复核响应停止；取得账号后，本地账号 / 审计 / 到期时间与 CookieJar 提交必须完整结束，不被取消或超时切成半提交。临时 Chrome 清理到点后不再启动，已启动的关闭必须完成后才释放锁，避免后台关闭与下一任务竞争；清理结果只记日志，不把 `done / stopped / failed` 改写成另一种终态。10 分钟网络与任务等待上限到点返回 `LOGIN_TIMEOUT`，所有出口均注销一次性 channel 并经 `service::finish` 释放资源。Cookie 永不进入 `tasks.params_json`、React、日志、审计或 API 响应。
 
 统一账号绑定是 **fail-closed**：读取 `boss.account_id` 的 DB 错误或持久化值不是合法整数都使任务失败并保留原值，不得折叠成“尚未绑定”后覆盖。只有键不存在才允许首次绑定；账号不一致仍走 `BOSS_ACCOUNT_MISMATCH`，禁止静默换绑。
 
@@ -1401,8 +1446,10 @@ stateDiagram-v2
 | 方向 | `PATCH /api/projects/:id` · `PUT /api/projects/:id/config` | 重命名 / 更新采集配置（F-01-03 · F-02-02） | 是 | VALIDATION |
 | 方向 | `DELETE /api/projects/:id` | 删除（规范化路径校验；AC-01-2）。先占全局任务 reservation，再持 `ProjectDelete` 浏览器锁到 DB / Pi / Chrome / 目录删除结束；活动或启动中任务 → 409 `TASK_RUNNING`，页面写等浏览器工作 → 409 `BROWSER_BUSY`，失败不删除任何资源 | 是 | VALIDATION · TASK_RUNNING · BROWSER_BUSY |
 | 登录 | `GET /api/login-state` | `{project_id, status: available\|refresh_recommended\|expired\|missing, account_id, account_bound, cookie_expires_at, cookie_in_memory, can_collect, message, browser: {port, pid, project_id, running}\|null}`；按 `project_id` 取桶，不跨方向回退（F-02-01 · F-09-03） | 否 | NOT_FOUND |
-| 任务 | `POST /api/tasks/login` · `POST /api/tasks/collection` · `POST /api/tasks/collection/process-partial`（P1） | 启动串行任务，请求体 `{}`（可选 `project_id`），返回 `running` 视图（§8.2 时序）；login 为长轮询：3 s 间隔 · 上限 10 min 租约 · stop 可取消；collection 用已保存配置；process-partial 体 `{file?}` = 上次 `stats.partial_file`（缺省方向工作区 `crawl_partial.json`），继续处理快照中未入库岗位 | 是 | 404 NOT_FOUND（process-partial 无快照）· VALIDATION（关键词 / 城市为空；`file` 越界或快照不合法）· TASK_RUNNING · BROWSER_BUSY · CDP_PORT_IN_USE · LOGIN_REQUIRED · 503 SIDECAR_UNAVAILABLE（sidecar 拉不起来，此时不占槽位与锁） |
-| 任务 | `GET /api/tasks/current` · `GET /api/tasks?limit` · `GET /api/tasks/events?since=<全局seq>` · `GET /api/tasks/:id/logs?since` | 当前状态 / 历史 / 全局事件补偿 / 日志增量（F-02-04；实时增量走 `/ws/tasks`，不设 SSE 端点） | 否 | NOT_FOUND |
+| 任务 | `POST /api/tasks/login` · `POST /api/tasks/collection` · `POST /api/tasks/collection/process-partial`（P1） | 启动串行任务，请求体 `{}`（可选 `project_id`），返回 `running` 视图（§8.2 时序）；外部 Chrome login 为长轮询：3 s 间隔 · 上限 10 min 租约 · stop 可取消，MCP `request_login` 也走此路径；collection 用已保存配置；process-partial 体 `{file?}` = 上次 `stats.partial_file`（缺省方向工作区 `crawl_partial.json`），继续处理快照中未入库岗位 | 是 | 404 NOT_FOUND（process-partial 无快照）· VALIDATION（关键词 / 城市为空；`file` 越界或快照不合法）· TASK_RUNNING · BROWSER_BUSY · CDP_PORT_IN_USE · LOGIN_REQUIRED · 503 SIDECAR_UNAVAILABLE（sidecar 拉不起来，此时不占槽位与锁） |
+| 任务 | `POST /api/tasks/login/in-app` | Electron 主进程启动默认扫码登录，体 `{project_id?}`，返回原 `TaskView`；`params` 只含端口、复用标记与 `mode:"in_app"`，不含 Cookie。占槽 / 锁 / CDP 预检 / 10 分钟总超时与外部登录一致 | 是 | TASK_RUNNING · BROWSER_BUSY · CDP_PORT_IN_USE · SIDECAR_UNAVAILABLE |
+| 任务 | `POST /api/tasks/login/:id/cookies` | 仅 Electron 主进程使用：体 `{project_id,cookies[]}`，最多 16 项，只收 BOSS 域的 `wt2` / `__zp_stoken__` / `bst` 及可选 `path` / `secure` / `http_only` / `expires_at`；候选值经 `getUserInfo` 验证后交给对应任务的一次性内存 channel，成功响应只有 `{accepted:true}`。跨方向、重复 / 无等待任务、非法或失效候选均拒绝，值不出现在响应 / 日志 / 审计 | 是 | VALIDATION · NOT_FOUND · COOKIE_EXPIRED · NETWORK / BOSS 读错误 |
+| 任务 | `GET /api/tasks/current` · `GET /api/tasks/:id` · `GET /api/tasks?limit` · `GET /api/tasks/events?since=<全局seq>` · `GET /api/tasks/:id/logs?since` | 当前 / 指定状态、历史、全局事件补偿与日志增量（F-02-04；实时增量走 `/ws/tasks`，不设 SSE 端点；Electron 主进程以指定状态轮询关闭扫码窗口） | 否 | NOT_FOUND |
 | 任务 | `POST /api/tasks/:id/stop` · `POST /api/tasks/current/stop` | 优雅停止指定 / 当前任务：运行中 → `stopping`，空闲或已终结 → 幂等 `200 {stopping:false, task:\|null}`；**只停任务，任何情况下不关闭应用**（PRD F-02-04、AC-02-10；ADR-023） | 是 | NOT_FOUND（指定 id 不存在）· TASK_RUNNING（运行中的是别的任务） |
 | 系统 | `POST /api/system/shutdown` | 应用优雅关闭（§5.3 / §7.1；Electron 主进程调用，审计 `app.stop.request`）→ `{stopping:true}` | 是 | — |
 | 岗位 | `GET /api/jobs` | `keyword · city · salary_min · salary_max（K）· experience · degree（最低）· score_min · is_new=1 · live_status · candidates_only=1 · first_seen_after/before · sort · limit≤200 · cursor · project_id` → `{items: JobCard[], next_cursor, total}`（与 `search_jobs` 共用 `JobFilter`，仅分页上限不同；AC-06-2） | 否 | VALIDATION · NOT_FOUND |
@@ -1571,6 +1618,7 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 ```json
 {"id":"c1","type":"ping"}
 {"id":"c2","type":"login","chrome_profile":"<path>","port":9333}
+{"id":"c7","type":"login","chrome_profile":"<path>","port":9333,"headless":true,"cookies":[{"name":"wt2","value":"fake-wt2","domain":".zhipin.com","path":"/","secure":true,"http_only":true,"expires_at":"2026-12-09T00:00:00+08:00"}]}
 {"id":"c3","type":"collect","chrome_profile":"<path>","port":9333,"keywords":["Rust","后端"],"cities":{"上海":101020100},"filters":{"position":"","jobType":"","salary":"405","experience":"104","degree":"","industry":"","scale":"","stage":""},"limits":{"new_job_target":40,"max_jobs":100,"max_scrolls":30},"existing_job_ids":["a1b2","c3d4"]}
 {"id":"c4","type":"stop"}
 {"id":"c5","type":"process_partial","file":"<path>/crawl_partial.json","chrome_profile":"<path>","port":9333}
@@ -1595,11 +1643,11 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 约定（M1 实现回写，2026-12-04）：
 
 - **线程模型**：真实模式由主线程在进入 stdin 循环前预导入 DrissionPage（导入失败只写 stderr），避免 Windows 原生依赖在工作线程首次导入时卡死；随后主线程逐行读命令，`ping` / `stop` / `ocr` 内联应答，`login` / `collect` / `process_partial` 在**单个 daemon 工作线程**串行执行。工作线程忙时再下发任务命令 → `error(INTERNAL, "busy：…")`；`emit()` 加锁写 stdout，`seq` 在锁内严格递增。`--self-test` 不导入 DrissionPage。
-- **登录探针**：`login` / `collect` / `process_partial`（需要补详情时）都先开新标签页请求 `wapi/zpgeek/…/geekGetJob`（`code in (0,"0")` 即已登录）。`login` 为**长轮询**：Chrome 附着 / 启动后立即发 `login_state{state:"pending", pid}`（Rust 据此登记实例，§7.5），每 3 s 探针一次，直到成功、收到 `stop` 或超过 10 min（`error.code = LOGIN_TIMEOUT`）；没有"8 次后弹窗"的 BossFlow 式预检，也不需要用户手动点"已登录"。`collect` / `process_partial` 只探针**一次**，失败 → `error(COOKIE_EXPIRED)`，不导出 Cookie、不开搜索页。命中安全验证页 → `error(VERIFY_PAGE, detail{url})`，浏览器保持打开、不绕过。
+- **登录探针**：外部 `login` 为**长轮询**：Chrome 附着 / 启动后立即发 `login_state{state:"pending", pid}`（Rust 据此登记实例，§7.5），每 3 s 探针一次，直到成功、收到 `stop` 或超过 10 min（`error.code = LOGIN_TIMEOUT`）；没有"8 次后弹窗"的 BossFlow 式预检，也不需要用户手动点"已登录"。应用内 `login{cookies[], headless:true}` 则只做一次「注入 → 探针 → 导出」，不打开登录页；`cookies` 与 `headless` 是可省略字段，缺省序列化与旧外部命令逐字一致。`collect` / `process_partial` 只探针**一次**，失败 → `error(COOKIE_EXPIRED)`，不导出 Cookie、不开搜索页。命中安全验证页 → `error(VERIFY_PAGE, detail{url})`，不绕过。
 - **CDP 预检**：Rust 在下发 `login` / `collect` / `process_partial` 前先做端口预检（§4.4 规则 4），端口被外部实例占用时不下发。sidecar 信任 Rust 的结论，对已监听端口直接接管（DrissionPage `set_local_port`），不自行探测归属。
 - `jobs_batch.items[]` 只完成 DOM 字段抽取与私有字体解码；**`boss_job_id` 必填**（取自 BossFlow 内部 `encryptJobId`），同时输出 `encrypt_job_id`（列表卡片 `encryptJobId`，缺失时可由 `job_detail/<id>` URL 正则恢复；供招呼卡片导航与 `waitForChatButton(jobId)` 对齐，§7.11）。sidecar 输出不可信，Rust 逐项执行 schema / 长度校验（`desc` ≤ 200 KB、`raw` ≤ 64 KB）、薪资解析、`similarity_key`、upsert 与粗评分；缺失 ID 或校验失败者拒绝该条，不影响同批其他条目（PRD §6.3）。清洗后 JD 不足 100 字的岗位 sidecar 不发出，留在快照 `pending_details` 待补（断点续采）。
 - `limits`：`new_job_target` 是单个「关键词 × 城市」组合的新增目标，`max_jobs` 是**整次任务**的新增上限（不含 `existing_job_ids` 命中的），`max_scrolls` 是每组合滚动上限；连续 5 屏零新增提前换下一组合。
-- `cookies` 事件只在登录探针通过后发出，仅含 `wt2` / `__zp_stoken__` / `bst` 中存在者；Rust 仅保存在内存 `CookieJar`（§11.5），`ExportedCookie` 的 `Debug` 以 `***` 代替值。日志、审计、任务事件里只允许出现 Cookie **名**。
+- `cookies` 事件只在登录探针通过后发出，仅含 `wt2` / `__zp_stoken__` / `bst` 中存在者；条目可带 `path` / `secure` / `http_only` 元数据，用于应用内登录的无损播种与再导出。Rust 仅保存在内存 `CookieJar`（§11.5），`ExportedCookie` 的 `Debug` 以 `***` 代替值。Electron → Rust 提交、Rust → sidecar 播种以及 sidecar → Rust 导出三处都按完整 DNS 标签校验 BOSS 域并过滤未知名称；日志、审计、任务事件里只允许出现 Cookie **名**。
 - `done.stats = {collected, added, detail_fetched, stopped}`；`login` 的 `done.data = {cookie_expires_at}`。`collect` 结束（正常完成或被停止）时仍有未发出或待补详情的岗位 → 带 `partial_file`；`process_partial` 全部处理完 → 不带（Rust 删除快照），被停止或仍有待补 → 重写快照并带上（Rust 保留）。sidecar 自己从不删除快照（§7.6）。
 - `error.code` 枚举：`COOKIE_EXPIRED` · `VERIFY_PAGE` · `LOGIN_TIMEOUT` · `CHROME_LAUNCH_FAILED` · `PARSE_ERROR` · `NETWORK` · `TIMEOUT` · `INTERNAL`；未知值按 `UNKNOWN` 处理，不算协议错误。命令行无法解析时 sidecar 回 `error` 且 `id` 为 `null`。Rust 侧每行输出必须是合法事件 JSON，累计 ≥ 100 行不可解析 → 任务 `failed(SIDECAR_PROTOCOL)` 并重启 sidecar（§8.2）。
 - `collect` / `process_partial` / `login` 期间 Rust 可随时发送 `{"type":"stop"}`（`id` 可省，不等响应）：sidecar 主线程内联处理、绝不等工作线程；`id` 省略或等于活动命令 → 置停止标志，活动命令在最近的检查点以 `done{stats.stopped:true}` 收尾（检查点：组合之间、每屏之间、详情批次与详情页之间）；带其他 `id` → 立即回 `done{id, data:{stopped:true}}`。Rust 等待应答的期限为 15 s（`STOP_REPLY_DEADLINE`，DrissionPage 单次 `page.get` 最坏约 30 s，等不到就按超时处理）。
@@ -2014,7 +2062,7 @@ stateDiagram-v2
 | B2 | Pi ↔ Rust（`/mcp`、RPC stdio） | Pi 是"受约束的执行体"：只能通过 MCP 工具触碰业务数据，且被方向作用域限制 |
 | B3 | sidecar ↔ Rust（stdio） | sidecar 是"可信的采集器"，但其**输出内容**来自公网页面，视为不可信数据 |
 | B4 | Rust ↔ ChromeDriver ↔ Chrome | ChromeDriver 只监听本机；页面脚本在页面上下文执行，只返回结构化数据 |
-| B5 | Rust / Chrome / sidecar ↔ BOSS | 公网；受限频、验证码、风控 |
+| B5 | Rust / Electron 主进程与扫码窗口 / Chrome / sidecar ↔ BOSS | 公网；受限频、验证码、风控；扫码窗口只允许 BOSS HTTPS 域导航 |
 | B6 | Pi ↔ 模型提供商 | 公网；发送范围 = 用户选择的模型所需上下文（档案、JD、对话） |
 | B7 | 外部 MCP 客户端 ↔ Rust（P1） | 持外部 token；只读 |
 
@@ -2044,9 +2092,9 @@ STRIDE 简表：
 | 外部 MCP token（P1） | 用户在设置页生成；后端只存 SHA-256 | 用户 / 外部客户端 | 只读工具 + 显式 `project_id` | 直到轮换 |
 | Pi RPC · sidecar stdio | 无令牌 | 父子进程管道 | 管道即边界 | — |
 | ChromeDriver | 无鉴权 | 仅本机 | 地址校验 + 不暴露 | — |
-| BOSS Cookie（`wt2` · `__zp_stoken__` · `bst`） | BOSS | Rust 内存 `CookieJar`（§11.5） | MQTT / wapi | 会话；重启后需重新导出 |
+| BOSS Cookie（`wt2` · `__zp_stoken__` · `bst`） | BOSS | 扫码等待时的 Electron 主进程、Rust 内存 `CookieJar`、sidecar 播种 / 导出内存（§11.5）；均不进入 React | MQTT / wapi / Chrome profile 播种 | 会话；重启后需从方向 Chrome profile 重新导出 |
 
-ADR-009：Electron 渲染进程无法直接为 `fetch` 之外的 WS 升级请求设置 `Authorization` 头，因此统一由主进程 `session.defaultSession.webRequest.onBeforeSendHeaders` 注入。**M0 已实测（§14.1 #1，dev 与打包版各一次）**：Rust 日志中 `GET /ws/agent` 升级请求带 `token_header=true`，无需 IPC 中继回退。打包版渲染进程由 Rust 同源托管，注入过滤为 `${backendUrl}/*` + `ws://127.0.0.1:<port>/*`；dev 为 `${viteUrl}/api/*` + `ws://<vite host>/ws/*`（路径限定，Vite HMR 与第三方请求不带令牌）。令牌不进 URL：开发模式不用查询参数 ticket，而是 Rust 以 `BOSSAGENT_DEV=1` 启动时把 `http://localhost:<vitePort>` 加入 Origin 白名单（打包版忽略该变量，§5.4）；Rust 侧校验 `Origin` 必须为渲染进程来源、`Host` 必须为 `127.0.0.1:<port>`。主进程自身的 `fetch`（健康轮询、退出序列、验证钩子）不经过 `webRequest`，需自行带头——M0 验证钩子首版漏加头导致源码扫描拿到 401 JSON，已修正。
+ADR-009：Electron 渲染进程无法直接为 `fetch` 之外的 WS 升级请求设置 `Authorization` 头，因此统一由主进程 `session.defaultSession.webRequest.onBeforeSendHeaders` 注入。**M0 已实测（§14.1 #1，dev 与打包版各一次）**：Rust 日志中 `GET /ws/agent` 升级请求带 `token_header=true`，无需 IPC 中继回退。打包版渲染进程由 Rust 同源托管，注入过滤为 `${backendUrl}/*` + `ws://127.0.0.1:<port>/*`；dev 为 `${viteUrl}/api/*` + `ws://<vite host>/ws/*`（路径限定，Vite HMR 与第三方请求不带令牌）。令牌不进 URL：开发模式不用查询参数 ticket，而是 Rust 以 `BOSSAGENT_DEV=1` 启动时把 `http://localhost:<vitePort>` 加入 Origin 白名单（打包版忽略该变量，§5.4）；Rust 侧校验 `Origin` 必须为渲染进程来源、`Host` 必须为 `127.0.0.1:<port>`。主进程自身的 `fetch`（健康轮询、应用内登录任务 / Cookie 提交、退出序列、验证钩子）不经过 `webRequest`，需自行带头——M0 验证钩子首版漏加头导致源码扫描拿到 401 JSON，已修正。
 
 ### 11.3 网络边界
 
@@ -2084,9 +2132,10 @@ ADR-009：Electron 渲染进程无法直接为 `fetch` 之外的 WS 升级请求
 
 | 项 | 规则 |
 |---|---|
+| 应用内扫码会话 | 每次任务使用不带 `persist:` 的独立 Electron session，第三方 BOSS 窗口不加载应用 preload、不挂运行时令牌注入；仅允许 BOSS HTTPS 域导航并拒绝弹窗 / 权限。Cookie 只由 Electron 主进程读取并直传回环 Rust，React 桥接只返回 `TaskView`。窗口销毁后 `clearData()`；Cookie 值不进入 React、Electron 持久化存储、URL、任务参数、日志、审计或响应（ADR-025） |
 | Cookie 导出 | Windows 下 Chrome Cookie 为 DPAPI + AES-GCM 加密，Rust 不解密；由 sidecar 在登录态确认后通过 `cookies` 事件导出 `wt2` / `__zp_stoken__` / `bst` 三项（ADR-011）。M1 实现：`login` 任务成功时、`collect` 探针通过后、`process_partial` 需要补详情并附着 Chrome 时导出，只含三项中存在者；Rust 侧 `ExportedCookie` 的 `Debug` 以 `***` 代替值，sidecar 日志与任务日志只允许出现 Cookie **名** |
 | 统一账号 | 首次成功登录经权威 `getUserInfo` 把稳定平台账号 ID 写入全局 `boss.account_id`（审计 `account.bind`）；后续任一方向登录必须匹配，否则拒绝换绑并停止该次登录，不覆盖原绑定。M1 实现：登录任务在收到 `cookies` 后由 Rust 调 `getUserInfo` → `bind_account`；采集 / 断点续采结束时再复核一次——账号与绑定不一致 → 审计 `account.mismatch`（`rejected`）、作废该方向登录态（内存桶与到期记录一并清除，引导用原账号重新登录）、任务 `failed(BOSS_ACCOUNT_MISMATCH)`，**已入库岗位保留**；一致 → 刷新方向 Cookie 桶并持久化到期时间 |
-| Cookie 存储 | Cookie 值仅存 Rust 进程内存 `CookieJar: HashMap<project_id, CookieBucket>`，进程退出即丢失；桶内同时保存账号与过期元数据。稳定账号 ID 与非敏感过期时间分别按 `boss.account_id`、`login.cookie_expires_at.<project_id>` 持久化；Cookie 值本身不写 DB、文件、日志或审计，任何元数据也不进入日志 / 审计；禁止跨方向回退取 Cookie。M1 的实测口径：单元测试断言 `CookieBucket` 的 `Debug` 输出不含任何 Cookie 值 |
+| Cookie 存储 | Cookie 值仅存在于 Electron 主进程（扫码等待期间）、Rust 进程内存 `CookieJar: HashMap<project_id, CookieBucket>` 和 sidecar 登录命令 / 导出的进程内存中，均不进入渲染进程；Rust 桶内同时保存账号与过期元数据，进程退出即丢失。稳定账号 ID 与非敏感过期时间分别按 `boss.account_id`、`login.cookie_expires_at.<project_id>` 持久化；应用内扫码通过临时 headless Chrome 把会话写入方向 `.chrome_profile`，以保留重启后采集能力，这不是另存一份明文 Cookie。Cookie 值本身不写 DB、文件、日志或审计，任何元数据也不进入日志 / 审计；禁止跨方向回退取 Cookie。单元测试断言 `CookieBucket` 与 sidecar 命令的 `Debug` 输出不含 Cookie 值 |
 | 发送前身份 | 招呼 / 消息 / 换微信预览与 execute 均要求当前方向桶存在，且经权威用户信息核对账号与 `boss.account_id` 一致；历史核验使用同一方向桶，避免以错误身份判断发送结果。**页面动作**另在尝试点前于页面上下文探针 `getUserInfo`（§9.7）——校验对象是将要点击的浏览器会话，而非本地桶；不一致 → `BOSS_ACCOUNT_MISMATCH` 不点击、`released`、熔断主 scope |
 | 重启后 | Chrome profile 虽保留登录态，但内存 Cookie 已丢失；平台写预览返回 409 `COOKIE_NOT_READY`，UI 引导"刷新登录态"（轻量 `login` 任务：附加到已登录实例读取 Cookie）。本地未就绪 / 过期不等于平台 `rejected`，不触发平台写熔断；已登记实例不存在时为 `LOGIN_REQUIRED`，同样不熔断。M1 的采集口径（AC-02-1）：登录态 = `available` 但 `cookie_in_memory=false` 时仍可直接采集——sidecar 用同一 `.chrome_profile` 启动 / 接管 Chrome，探针通过后重新导出 Cookie 进内存桶；profile 会话已死则任务 `failed(COOKIE_EXPIRED)` 并作废登录态，下次启动 409 `LOGIN_REQUIRED` 引导重新登录 |
 | 脱敏 `mask_text` | 连续 ≥ 7 位数字（手机 / 身份证样式）、邮箱、`微信号：…` 样式 → `[redacted]`；应用于 `chat_messages.content` 入库前、WS `conversation.update`、审计。**交换卡片类消息不靠正则**：按消息类型整体替换为占位符 `[交换微信卡片]`，卡片内微信号永不入库、不入 WS |
@@ -2244,16 +2293,17 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | Pi RPC 生命周期 | mock 输出 §附录 A 事件序列 | `prompt` 响应 `disposition`；`agent_settled` → `is_streaming=false`；`abort` 后 `aborted:true` |
 | Pi RPC 真实冒烟 | 本机 Pi 1.6.x：`get_state` → `prompt "/bossagent:health"` → 等 `bossagent.health` 的 `entry_appended` | `disposition:"handled"`；不等待 `agent_settled`；M0–M5 断言当期注册工具子集，M6 全量冒烟的 health 自定义条目工具数 = 31 |
 | Pi 新建会话 | mock `new_session` 只返回成功、不发 entry / session_info | 随后 `get_state` 得到新 sessionFile / sessionId 并重扫；不死等事件 |
-| sidecar JSONL | `worker.py --self-test`（13 段剧本：golden 回放、env 键名回显、`FakeBackend` + `FakePage` 跑真实 login / collect / process_partial 循环，不导入 DrissionPage、不开浏览器）；Rust `tests/sidecar_contract.rs`（8 项，含在 `cargo test` 内执行 `--self-test`） | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒；畸形薪资由 Rust 解析 / 拒绝，sidecar 不作业务权威；`login` 长轮询探针间隔 3 s、`stop` 可取消；`stop` 不等工作线程——慢速采集中 1 s 内只回一次 `done{stopped:true}`，下一命令立即受理；busy 拒绝、其他 id 的 `stop` 不影响在途任务；跨线程 `seq` 连续；复用 / 新启 Chrome 时 `login_state pending(pid) → ok → cookies`；`new_job_target`（单组合）/ `max_jobs`（整次任务，已入库不占名额）/ `max_scrolls` 三种上限；`COOKIE_EXPIRED` 不导出 Cookie、`VERIFY_PAGE` 带 `detail.url` 且不绕过；停止时已补全未发出的岗位写入断点快照；跨组合重复岗位不重复增加 `combo_new`；`WorkerError` 保存 jobs / pending_details / cards 并在 `detail.partial_file` 回传；stdin EOF 通知 backend 停止；Cookie 域按标签边界匹配；`process_partial` 的四种收尾（全部补全 → 不带 `partial_file`；被停止 / 仍待补 → 重写快照并带 `partial_file`；缺快照 / 坏 JSON / 缺端口 → `PARSE_ERROR` 且不改写任何文件）（M1） |
+| sidecar JSONL | `worker.py --self-test`（覆盖剧本：golden 回放、env 键名回显、`FakeBackend` + `FakePage` 跑真实 login / collect / process_partial 循环，不导入 DrissionPage、不开浏览器）；Rust `tests/sidecar_contract.rs`（8 项，含在 `cargo test` 内执行 `--self-test`） | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒；畸形薪资由 Rust 解析 / 拒绝，sidecar 不作业务权威；`login` 长轮询探针间隔 3 s、`stop` 可取消；应用内 `cookies + headless` 命令保持可选字段兼容，FakePage 断言先附着再 `set.cookies`、不打开登录页、元数据映射、坏域 / 缺 `wt2` / 失效探针 / 验证页均失败且停止行为不变；`stop` 不等工作线程——慢速采集中 1 s 内只回一次 `done{stopped:true}`，下一命令立即受理；busy 拒绝、其他 id 的 `stop` 不影响在途任务；跨线程 `seq` 连续；复用 / 新启 Chrome 时 `login_state pending(pid) → ok → cookies`；`new_job_target`（单组合）/ `max_jobs`（整次任务，已入库不占名额）/ `max_scrolls` 三种上限；`COOKIE_EXPIRED` 不导出 Cookie、`VERIFY_PAGE` 带 `detail.url` 且不绕过；停止时已补全未发出的岗位写入断点快照；跨组合重复岗位不重复增加 `combo_new`；`WorkerError` 保存 jobs / pending_details / cards 并在 `detail.partial_file` 回传；stdin EOF 通知 backend 停止；Cookie 域按标签边界匹配；`process_partial` 的四种收尾（全部补全 → 不带 `partial_file`；被停止 / 仍待补 → 重写快照并带 `partial_file`；缺快照 / 坏 JSON / 缺端口 → `PARSE_ERROR` 且不改写任何文件）（M1） |
 | MCP | rmcp 客户端 `list_tools` + 调用（`tests/mcp_tools.rs` · `tests/mcp_collection.rs` · `tests/mcp_jobs.rs`） | 目录 = 当期注册数（M1 为 **11 个**，M6 全量冒烟再断言 31 个）；写工具无 `confirmation_id` → `CONFIRMATION_REQUIRED`；pending 直接重放 / REST execute → `CONFIRMATION_NOT_APPROVED`；REST approve 后重放成功；rejected（含 `superseded`）/ expired / consumed → `CONFIRMATION_GONE`；指纹或方向不符 → 409 `CONFIRMATION_MISMATCH`；外部只读 token 缺 `project_id`、Pi token 显式传 `project_id` 或外部 token 调写工具均拒绝；不带 `Origin` 的原生客户端可连 `/mcp`，带非本地 `Origin` 被拒；M1：`update_project_config` 预览解析参数、批准重放后真的写配置并同步 AGENTS.md（Pi 运行中推迟到下次启动）、`reject` / `supersede` 阻断；`request_login` / `start_collection` 预览与拒绝从不拉起 Chrome，批准重放后任务行真的入队，`get_login_state` / `get_task_status` / `stop_collection` 如实跟随；重放时槽位已占 → 409 `TASK_RUNNING` 且票据已消费；`search_jobs` / `get_job` 与 REST 结果逐条一致、`limit` 上限 50、读工具遵守作用域与方向隔离；rmcp 的参数错误是 `is_error` 文本结果（无 `structuredContent`） |
 | REST | `tower::ServiceExt::oneshot` + snapshot | 错误信封形状；分页 cursor 往返；`BOSSAGENT_DEV=1` 时 `Origin: http://localhost:<vitePort>` 放行、未设置时拒绝；任何情况下查询参数中的 token 不被接受；`POST /api/system/shutdown` 触发关闭信号并审计 `app.stop.request`，`POST /api/tasks/current/stop` 在空闲 / 运行中 / 终态下均不触发关闭（`tests/shutdown.rs`，ADR-023） |
 | `/ws/tasks` | `tokio-tungstenite` 连测试服务器（`tests/tasks_ws.rs`；`tests/browser_lock.rs` 覆盖 `browser_lock.released`） | 升级请求无令牌 401；首帧 `task.snapshot{current, latest_seq, login_state}`；`task.update` / `task.log` 按全局 seq 有序；`GET /api/tasks/events?since=` 补偿与 `events_complete`；`Lagged` → 重发快照（`hint:"resync"`）；`ping` → `pong`；登录持锁结束时订阅者收到 `browser_lock.released{kind, task_id, project_id}`（M1） |
 | Electron 注入 | dev（Vite）与打包版（Rust 同源托管）各跑一次，均以 `BOSSAGENT_DEV_VERIFY=flow BOSSAGENT_DEV_VERIFY_QUIT=1` 启动（主进程钩子，报告 `<HOME>/logs/dev-verify.json`）；Rust 记录收到的请求头 | 导航、`/assets/*`、REST 与 `ws://127.0.0.1:<port>/ws/agent` **升级请求**均携带 `X-BossAgent-Token`；渲染进程全局对象 / localStorage / sessionStorage / cookie 与页面及同源资源源码中无令牌字面量 |
+| Electron 应用内登录 | `node --test desktop/boss-login.test.mjs`（纯函数，不加载真实 BOSS 页面）；Rust `tests/task_login.rs` + fake sidecar / BOSS mock 驱动完整任务 | 只接受 HTTPS BOSS 域，拒绝 `evilzhipin.com` / `zhipin.com.evil` / 凭据伪装 URL；到期秒 → ISO、Cookie 白名单与元数据转换正确；提交前不发送浏览器命令，跨方向 / 非法域 / 缺 `wt2` / 失效候选拒绝且可重试，成功命令 `headless:true`，重复提交拒绝，账号绑定与值脱敏不变；等待期间续租，停止 / 超时释放任务与锁且不重启健康 sidecar |
 | Pi 事件形状 | mock 发出 `tool_execution_end.result = {content:[{type:"text",text:"<信封 JSON>"}], details:{}}` + 顶层 `isError` | 确认卡片按 `result.content[].text` 解析为 BossAgent 信封；`isError:true` 渲染失败卡片；不依赖 `structuredContent` 字段 |
 | WebDriver | 本地 mock ChromeDriver（axum） | `execute/async` 超时、`invalid session id`、脚本返回结构；新建会话的 `goog:chromeOptions` 只含 `debuggerAddress`，不含 `user-data-dir`；`/status` 就绪探测 |
 | 子进程 env | Rust spawn 后由 Pi 扩展 / sidecar / chromedriver 各回显 env 键名 | 不含 `BOSSAGENT_RUNTIME_TOKEN`；Pi 含 `PI_CODING_AGENT_DIR`；白名单外键为空 |
 | BOSS HTTPS 客户端（M1） | 本地 axum mock 冒充 `www.zhipin.com`（`tests/zhipin_http.rs`，9 项） | 固定 UA / Referer 与 `code` 解析；`code≠0` 与风控码 9 / 36 / 37 不重试；5xx / 429 / 超时按 500 ms / 1 s / 2 s 退避重试后成功且次数有界；4xx 不重试；不跟随重定向；超过 1 MiB 截断；非法 JSON 与缺 `code` 拒绝；`CookieBucket` 按方向隔离且 `Debug` 输出不含 Cookie 值 |
-| 任务事件循环（M1） | `tests/common/fake_sidecar.rs`（`tokio::io::simplex` 假 sidecar，脚本化事件）+ BOSS mock + 空闲 `cdp.port`，在 `serve()` 之前注入；从不启动真实 Chrome、从不结束真实进程 | `tests/task_login.rs`（14）· `tests/task_collection.rs`（13）· `tests/process_partial.rs`（4），场景见 §14.3 M1 各行；`drain_events` 的广播 `Lagged` 另由确定性 lib 单测覆盖，未伪造成完整 fake-sidecar 洪水集成测试 |
+| 任务事件循环（M1） | `tests/common/fake_sidecar.rs`（`tokio::io::simplex` 假 sidecar，脚本化事件）+ BOSS mock + 空闲 `cdp.port`，在 `serve()` 之前注入；从不启动真实 Chrome、从不结束真实进程 | `tests/task_login.rs`（18）· `tests/task_collection.rs`（13）· `tests/process_partial.rs`（4），场景见 §14.3 M1 各行；`drain_events` 的广播 `Lagged` 另由确定性 lib 单测覆盖，未伪造成完整 fake-sidecar 洪水集成测试 |
 | CDP 预检（M1） | axum 假 `/json/version` 占住空闲端口；关闭器注入 fake（`tests/cdp_preflight.rs`，15 项） | 空闲端口即时判定、过期登记作废；未登记占用 → `CDP_PORT_IN_USE` 且绝不关闭；他方向已登记实例 → 关闭后端口释放再放行；本方向 → `Ours` 不关闭；登记 pid 与监听者不一致按外部占用；非 DevTools 监听 → 409；关闭失败保留登记并报 409；真实关闭器拒绝非 `chrome.exe` 与 pid 不符；`Browser.close` 只信回环端口；`shutdown_all` / `shutdown_project` 经注入的关闭器；空闲端口上的真实关闭路径只摘登记不杀进程；遗留 Chrome 对账并审计 `chrome.cleanup`；health 的 `chrome` 段带短缓存 |
 | 技能 ↔ 工具目录（M1） | `tests/skills.rs` | 随包 `SKILL.md` 提到的 `mcp__bossagent__*` 工具名全部在当前路由中（M1 恰为 11 个） |
 | MQTT spike（M1） | `tests/mqtt_spike.rs` | 7 项单测随常规 `cargo test` 运行：报文与 BossKit 逐字节一致、变长整数解码、手写 WebSocket 客户端与 tungstenite 服务端互通、变体顺序与敏感值掩码、历史 / 会话列表解析、Cookie 头与消息校验、Cookie 文件必须在仓库外且读后即删；真实登录态的 `#[ignore]` 用例由人工运行（`docs/spikes/MQTT-SPIKE.md` §2） |
@@ -2358,7 +2408,7 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
 | 11 | sidecar 契约与线程模型（§14.1 sidecar 行）；sidecar env 无 `BOSSAGENT_RUNTIME_TOKEN` | — | `tests/sidecar_contract.rs`（8）· `--self-test` 13 段剧本 | ✅ 自动化 |
 | 12 | Chrome 环境检测：缺失时标红并给出安装指引，存在时报版本；`/api/health` 的 `chrome` 段 | F-09-01 · AC-09-1 | `env_detect` 单测（`chrome_report_missing_and_found` 等）· `tests/cdp_preflight.rs` 的 health 例 · `tests/sidecar_contract.rs`（Chrome 拉不起来 → `CHROME_LAUNCH_FAILED`，用被文件占用的 profile 目录模拟，不开真实浏览器） | ✅ 自动化 |
 | 13 | Web：任务流 hook（快照优先、旧水位重连补偿去重、`lagged` → resync、新连接首快照低 seq 重置、连接代际隔离、日志分页）、岗位查询参数构造、采集配置表单校验；Agent 流与确认卡（M0）。Jobs 空方向 / 非法筛选清 loading 已修复，尚无专门组件交互测试 | F-02-04 · F-06-01 | Vitest 47 项：`useTaskStream` · `jobsQuery` · `configForm` · `useAgentStream` | ✅ 自动化（边界见 §14.1） |
-| 14 | **真实 Chrome 全链路**：设置页环境行显示 Chrome → 配置 2 关键词 × 2 城市、上限 60 → 「登录 BOSS」弹出 1440×900 窗口 → 扫码后 3 s 内登录态可用 → 重启应用仍可采集 → 采集 ≤ 60 条且每条含 JD → 中途停止不丢 → 断点续采 → 登录中启动采集 409 `BROWSER_BUSY` → 外部占用 `cdp.port` 时 409 `CDP_PORT_IN_USE` → 关闭 Electron 后 Rust 8 s 内退出 | AC-02-1 · AC-02-2 · AC-02-3 · AC-02-5 · AC-02-12 · AC-09-1 | 人工（PRD 限额内，遇验证页只验证 `VERIFY_PAGE` 路径） | ⏳ 待人工 |
+| 14 | **真实 Chrome 全链路**：设置页环境行显示 Chrome → 默认只打开应用内扫码窗口 → 扫码后无可见临时 Chrome、新起实例被关闭（复用实例保留）→ 尚未采集就重启应用仍可采集 → 配置 2 关键词 × 2 城市、上限 60 → 采集 ≤ 60 条且每条含 JD → 中途停止不丢 → 断点续采 → 登录中启动采集 409 `BROWSER_BUSY` → 外部占用 `cdp.port` 时 409 `CDP_PORT_IN_USE` → 外部 Chrome 备用登录可用 → 关闭 Electron 后 Rust 8 s 内退出 | AC-02-1 · AC-02-2 · AC-02-3 · AC-02-5 · AC-02-11 · AC-02-12 · AC-09-1 | 人工（PRD 限额内，遇验证页只验证 `VERIFY_PAGE` 路径） | ⏳ 待人工 |
 | 15 | **真实模型端到端**（含 v0.4 清单 #5）：对话「帮我采集上海的后端岗位」→ `start_collection` 预览确认卡 → 批准 → Pi 重放 → 任务面板进度 / 日志 → 「推荐几个岗位」→ `search_jobs` / `get_job` 卡片；未启用 `read` / `bash` 时 `job-search` 技能被内联进系统提示 | AC-04-1 · AC-04-2 · F-06-03 | 人工 | ⏳ 待人工 |
 | 16 | **MQTT spike 实跑**：A / B / C 三问与 go / no-go，结论回写 ADR-011 修订与 §16 | — | `docs/spikes/MQTT-SPIKE.md` §2 运行、§5 记录 | ⏳ 待人工 |
 
@@ -2371,6 +2421,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | 锁冲突 | 采集任务运行中调用 `send_greeting(execute)` | 409 `BROWSER_BUSY`；mock ChromeDriver 调用计数 = 0（AC-10-11） |
 | 全部锁入口非阻塞 | 持锁时分别请求登录、采集、页面写预览 / 执行 | 均立即 409；无等待队列；预览无可执行票据；执行无平台 I/O（AC-02-5）。登录 / 采集两个入口 M1 已覆盖：`tests/browser_lock.rs` · `tests/task_login.rs`；页面写两个入口随 M4 |
 | 登录租约与长轮询（M1 已覆盖；时限经 `TaskLimits` 注入缩短） | 假 sidecar 登录运行中持续等待；再分别完成 / 取消 / 超时 | 存活时续租不提前释放；终结后锁同步释放；超时 `failed(LOGIN_TIMEOUT)` 并发 stop（`tests/task_login.rs`）；扫码后自动识别、无需"已登录"按钮（探针间隔 3 s 在 sidecar 内，真实时序待人工）（AC-02-11） |
+| 应用内扫码登录（fake sidecar + BOSS mock） | 启动后尚未提交 Cookie；分别提交跨方向 / 坏域 / 缺 `wt2` / 失效候选，再重试有效 Cookie；成功后重复提交；等待期间停止或超时；最终账号网络复核分别被人为延迟后停止或拖到总截止；持住 SQLite 连接后在本地提交期间取消 | 提交前无 sidecar 浏览器命令；非法 / 失效候选不终结任务且可重试；有效命令含 `headless:true` 与白名单元数据，再导出后复用统一账号绑定；重复提交拒绝；任务参数 / 日志 / 审计 / 响应不含 Cookie 值；取消与超时释放槽位和锁且不重启健康 sidecar；最终网络复核响应停止并共享绝对截止，已开始的本地提交完整落库后报告 `done`（`tests/task_login.rs` 7 项，AC-02-9 / 11；真实扫码、临时实例关闭与复用保留待人工） |
 | CDP 端口冲突 | 外部进程占用 9333 时发起登录 / 采集；另一方向的已登记实例占用时发起 | 外部 → 409 `CDP_PORT_IN_USE` 且不下发；已登记 → 先 `Browser.close` 再下发（AC-02-12）。M1：`tests/cdp_preflight.rs` 15 项用假 `/json/version` 与注入的 fake 关闭器覆盖全部分支、`tests/task_login.rs` 覆盖任务入口；真实 Chrome 下的两分支待人工 |
 | 熔断持久化与分 scope | 触发 send → 重启 → 查 health / WS → reset(send) | send 仍为 open，page_write 不受影响；reason / tripped_at 不串 scope；reset 写审计（AC-10-12） |
 | 熔断矩阵 | 对每种动作 · 通道分别注入验证页、code 7 / 37、`unverified`、`/web/user` | 触发的 scope 与 §11.6 矩阵逐项一致；`unverified` 与 `/web/user` 不熔断 |
@@ -2423,7 +2474,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 |---|---|---|---|
 | AC-01-1 · AC-01-3 | 集成 | `tests/workspace.rs`（创建 / 切换 / 删除）· `tests/pi_lifecycle.rs`（切换重启 Pi 并撤销旧令牌）· `tests/mcp_tools.rs`（目录与作用域规则） | ✅ |
 | AC-01-2 | 集成 + 单测 | `tests/workspace.rs::switch_rename_and_delete`（删除后目录不存在）· `workspace::safe_delete_rejects_paths_outside_projects`（路径越界拒绝） | ✅ |
-| AC-02-1 | 集成 + 人工 | `tests/task_login.rs::login_state_uses_persisted_expiry_after_restart_and_validates_project`；真实 Chrome 重启免登录 | 自动化 ✅ · 真机待人工 |
+| AC-02-1 | 集成 + 人工 | `tests/task_login.rs::login_state_uses_persisted_expiry_after_restart_and_validates_project`；真实 Chrome 重启免登录；应用内扫码后尚未采集就重启再采集 | 自动化 ✅ · 真机待人工 |
 | AC-02-2 · AC-02-3 | 集成（假 sidecar）+ 人工 | `tests/task_collection.rs`（入库 / 停止保留 / 快照）；「≤ 60 条且每条含 JD」 | 同上 |
 | AC-02-4 | 单测 | `scoring::coarse` · `jobs::normalize` | ✅ |
 | AC-02-5 | 集成 | `tests/browser_lock.rs` · `tests/task_login.rs`（登录 / 采集入口立即 409）；页面写两个入口随 M4 | 登录 / 采集 ✅ |
@@ -2432,7 +2483,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | AC-02-8 | 集成 | `tests/task_login.rs`（不一致 → 拒绝、不换绑、丢桶）· `tests/task_collection.rs`（收尾不一致） | ✅ |
 | AC-02-9 | 集成 | `tests/task_login.rs`（续租 / stop / 超时释放锁）· `tests/tasks_rest.rs`（孤儿对账） | ✅ |
 | AC-02-10 | 集成 | `tests/tasks_ws.rs` · `tests/tasks_rest.rs` · `tests/shutdown.rs`（stop 只停任务） | ✅ |
-| AC-02-11 | 集成 + 人工 | `tests/task_login.rs`（超时 / 取消后锁释放）；「扫码后 3 s 内可用」 | 自动化 ✅ · 真机待人工 |
+| AC-02-11 | 集成 + 人工 | `tests/task_login.rs`（应用内提交 / 重试 / 绑定、最终网络复核与超时 / 取消后锁释放）· `desktop/boss-login.test.mjs`（域与 Cookie 转换、启动请求不中途 abort、导航 stalled 时轮询 / 停止 / 有界退出）；真实应用内扫码、无可见临时 Chrome、临时实例关闭 / 复用保留、外部 Chrome 备用入口 | 自动化 ✅ · 真机待人工 |
 | AC-02-12 | 集成 + 人工 | `tests/cdp_preflight.rs`（两分支，fake 关闭器）；真实 Chrome 占用 | 同上 |
 | AC-04-1 · AC-04-2 · AC-04-4 ~ AC-04-6 | 集成（mock Pi）+ 人工 | `tests/pi_lifecycle.rs` · `tests/mcp_tools.rs` · `tests/mcp_collection.rs`（M1 三个写工具的两阶段） | 契约 ✅ · 真实模型待人工 |
 | AC-06-1 | 基准 | `tests/jobs_perf.rs`（实测见 §14.1） | ✅ |
@@ -2689,6 +2740,18 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 - **后果**：PRD v0.9 的 `similarity_key` 行与本文档一致；`tests/cdp_preflight.rs` 固化「从不关闭未登记占用者」与「`Browser.close` 只信回环端口」；`tests/process_partial.rs` 固化快照在四种收尾下的去留；`STOP_TIMEOUT` 路径会重启 sidecar，下一个任务因此多等一次 sidecar 冷启动；遗留 Chrome 的归属判定依赖 PowerShell `Get-CimInstance`（约 1 s，仅在端口被占且未登记时触发）。
 - **PRD**：F-02-02、F-02-03、F-02-05、AC-02-2、AC-02-3、AC-02-6、AC-02-7、AC-02-12、§10.2。
 
+### ADR-025 应用内隔离扫码；主进程直传 Cookie；临时 headless 播种方向 profile
+
+- **背景**：原登录入口必然弹出可见外部 Chrome，打断了桌面工作流。若让 React 直接嵌入 BOSS 页面或读取 Cookie，会把第三方内容、运行时令牌和会话秘密放进同一渲染信任域；若只使用 Electron 非持久化 session，又无法满足扫码后尚未采集就重启仍免登录的 AC-02-1。
+- **候选**：(a) 继续只开外部 Chrome；(b) React `webview` / iframe 加载 BOSS 并自行处理 Cookie；(c) Electron 主进程创建隔离模态 `BrowserWindow`，主进程读取临时 session 并直传 Rust，再由 sidecar 用临时 headless Chrome 播种现有方向 profile。
+- **决定**：(c)。桌面端默认使用每次任务独立、非 `persist:` 的 session 和无应用 preload 的模态窗口，导航只许 BOSS HTTPS 域，第三方窗口不挂令牌注入。React 只能通过受信 IPC 传 `projectId` 并接收 `TaskView`；Electron 主进程把白名单 Cookie 直接 POST 到带运行时令牌的回环 Rust，任务参数只有 `mode:"in_app"` 等非秘密字段。
+  - Rust 复用 ADR-023 启动顺序，扫码等待全程持有任务槽和浏览器锁并续租。按 task_id 注册的一次性内存 channel 只接受同方向、合法 BOSS 域和 `wt2` / `__zp_stoken__` / `bst`，候选值先经 `getUserInfo` 验证。等待、取消、10 分钟超时和 panic 都注销 channel；终态统一走 `service::finish`。
+  - 收到有效 Cookie 后，sidecar 的可选 `login{cookies,headless:true}` 附着当前方向已登记实例或新起无窗口 Chrome，注入、探针并重新导出，不打开登录页。随后仍由唯一 `bind_exported_cookies → bind_account` 链路核验统一账号和更新 CookieJar。Rust 只关闭本次新起的已登记临时实例，复用实例保留；Electron 窗口销毁时清理自己的非持久化 session。
+  - 外部 Chrome 登录继续作为 UI 备用按钮，MCP `request_login` 的 schema、确认和外部浏览器行为不变。
+- **未选原因**：(a) 不满足应用内扫码目标；(b) 第三方页面与应用渲染进程 / 令牌边界耦合，且 iframe 受目标站帧策略约束，Cookie 进入 React 也违反秘密边界。另设一套 Rust 账号绑定或独立 Cookie 数据库会造成双实现和明文持久化，故不采用。
+- **后果**：新增 `boss-login.mjs`、两个主进程专用 REST 端点、Rust 内存提交注册表以及 sidecar 可选命令字段；旧外部 login JSON 形状保持不变。扫码等待期间没有可操控的 Chrome 页面，停止不会向 sidecar 发浏览器命令。真实 BOSS 页面兼容性、扫码后 profile 持久化和临时实例关闭需要人工验收；自动化只用纯函数、fake sidecar 与 BOSS mock，不启动真实 Chrome。
+- **PRD**：F-02-01、AC-02-1、AC-02-8、AC-02-9、AC-02-11。
+
 ---
 
 ## 16. 风险与技术债
@@ -2815,7 +2878,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | `type` | 必填字段 | 可选字段 |
 |---|---|---|
 | `ping` | `id` | — |
-| `login` | `id` `chrome_profile` `port` | `headless=false`（固定 false）；语义为长轮询：sidecar 每 3 s 探针 `wapi geekGetJob code==0`，直到成功 / `stop` / 10 min（§7.5、§9.6） |
+| `login` | `id` `chrome_profile` `port` | `cookies[]`（应用内扫码后的白名单 Cookie，条目含 `name,value,domain,expires_at`，可带 `path,secure,http_only`）· `headless`（应用内播种为 true）。两字段缺省且不序列化，保持旧外部登录形状；无 Cookie 时每 3 s 长轮询，带 Cookie 时注入后只探针一次（§7.5、§9.6、ADR-025） |
 | `collect` | `id` `chrome_profile` `port` `keywords[]` `cities{name→code}` `filters{}` `limits{new_job_target,max_jobs,max_scrolls}` | `existing_job_ids[]`（≤ 5000；命中的岗位不取详情，只回传列表字段，不占 `max_jobs` 名额，ADR-024） |
 | `stop` | — | `id`（省略或等于活动任务 id → 请求停止当前任务；其他 id 只回 `done`、不影响在途任务）。`stop` 在主线程内联处理，永不等工作线程 |
 | `process_partial` | `id` `file` | `chrome_profile` `port`（快照仍有待补详情时必填，缺失 → `PARSE_ERROR`；没有待补则不碰浏览器） |
@@ -2829,7 +2892,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | `progress` | `seq` `keyword` `keyword_index` `keyword_total` `city` `city_index` `city_total` `collected` `added` | `scrolls`（当前组合已滚动屏数；详情批次结束时省略） | `task.update` 事件 |
 | `jobs_batch` | `seq` `items[]`（每批 ≤ 20） | — | Rust 最终校验 / 薪资解析 / similarity_key / upsert（`boss_job_id` 必填）；采集与断点续采都即时入库并发 `jobs.updated` |
 | `login_state` | `seq` `state`（pending / ok / expired / unknown） | `pid`（`pending` 时上报，Rust 据此登记 Chrome 实例）· `cookie_expires_at`（`ok` 时） | `pending` → `BrowserInstances::register` + 续租；`ok` → 等待 `cookies`；到期时间由 Rust 在账号绑定成功后写 `login.cookie_expires_at.<project_id>` |
-| `cookies` | `seq` `items[{name,value,domain,expires_at}]` | — | 当前方向 `CookieBucket`（登录：调 `getUserInfo` 绑定统一账号；采集：刷新桶并校验账号），不跨方向回退 |
+| `cookies` | `seq` `items[{name,value,domain,expires_at}]` | 条目可带 `path` `secure` `http_only` | 当前方向 `CookieBucket`（登录：调 `getUserInfo` 绑定统一账号；采集：刷新桶并校验账号），不跨方向回退 |
 | `done` | `seq` `id` `stats{collected,added,detail_fetched,stopped}` | `partial_file`（采集结束时仍有待补详情，或被停止且有已补全未发出的岗位；断点续采被停止或仍有待补时） | 任务 → done / stopped；`partial_file` 在工作区内才入库并写进 `stats`，续采整单完成才删快照 |
 | `error` | `seq` `id` `code` `message` | `detail`（如 `VERIFY_PAGE` 的 `{url}`；`WorkerError` 收尾成功时可含 `partial_file`，Rust 按 §7.6 校验、入库并保留 failed） | 任务 → failed（`error_code` 保留 sidecar 原码）；`VERIFY_PAGE` 只提示人工处理，不触发平台写 breaker；`LOGIN_TIMEOUT` 为登录长轮询耗尽 |
 | `ocr_result` | `seq` `id` `text` | `pages` | 写 `raw_text_path` |

@@ -77,7 +77,7 @@ fn golden_events_all_parse() {
 #[test]
 fn golden_commands_round_trip() {
     let lines = golden("sidecar_commands.jsonl");
-    assert_eq!(lines.len(), 6);
+    assert_eq!(lines.len(), 7);
     for line in &lines {
         let cmd: SidecarCommand = serde_json::from_value(line.clone()).unwrap_or_else(|e| panic!("{line}: {e}"));
         let text = serde_json::to_string(&cmd).unwrap();
@@ -85,6 +85,13 @@ fn golden_commands_round_trip() {
         assert_eq!(&back, line, "序列化形状须与附录 B 一致");
         // 与 Python 侧相同：按 `type` 分发，id 原样回显
         assert_eq!(cmd.id().map(str::to_owned), line["id"].as_str().map(str::to_owned));
+        if line["id"] == json!("c7") {
+            let SidecarCommand::Login { cookies, headless, .. } = &cmd else { panic!("c7 必须是 login") };
+            assert!(*headless);
+            assert_eq!(cookies.len(), 1);
+            assert_eq!((cookies[0].path.as_deref(), cookies[0].secure, cookies[0].http_only), (Some("/"), Some(true), Some(true)));
+            assert!(!format!("{cmd:?}").contains("fake-wt2"), "Debug 不得泄漏 Cookie 值");
+        }
     }
     // 无 id 的 stop（采集期间随时下发）
     let stop = SidecarCommand::Stop { id: None };
@@ -271,7 +278,7 @@ async fn spawn_real_worker_ping_env_whitelist_and_stop() {
     let blocker_file = blocker.path().join("blocker.txt");
     std::fs::write(&blocker_file, b"").unwrap();
     let bad_profile = blocker_file.join(".chrome_profile");
-    let err = client.request(SidecarCommand::Login { id: "c2".into(), chrome_profile: bad_profile, port: 9333 }, Duration::from_secs(5)).await.expect_err("profile under a file");
+    let err = client.request(SidecarCommand::Login { id: "c2".into(), chrome_profile: bad_profile, port: 9333, cookies: vec![], headless: false }, Duration::from_secs(5)).await.expect_err("profile under a file");
     assert_eq!(err.code, ErrorCode::Internal);
     assert_eq!(err.details["code"], json!("CHROME_LAUNCH_FAILED"));
     assert_eq!(err.details["task_code"], json!("CHROME_LAUNCH_FAILED"));
