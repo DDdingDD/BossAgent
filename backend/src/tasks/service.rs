@@ -1,6 +1,7 @@
 //! 任务服务层（ARCH §8.2、§8.3、§9.2、§12.5）：`tasks` 行 → `TaskView`、入队 / 启动落库、停止请求、启动孤儿对账，
-//! 以及任务体共用设施——sidecar 保证存活（[`ensure_sidecar`]）、事件循环（[`dispatch_sidecar`]）、终态收尾（[`finish`]）。
-//! 登录 / 采集执行器（`login.rs` / `collection.rs`）复用这里的一切，`/ws/tasks`、REST 与 MCP 看到同一份视图。
+//! 以及任务体共用设施——sidecar 保证存活（[`ensure_sidecar`]）、事件循环（[`dispatch_sidecar`]，`jobs_batch` 交给
+//! [`BatchSink`]）、终态收尾（[`finish`]）。登录 / 采集执行器（`login.rs` / `collection.rs`）复用这里的一切，
+//! `/ws/tasks`、REST 与 MCP 看到同一份视图。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,24 +34,34 @@ pub const ERROR_LOGIN_TIMEOUT: &str = "LOGIN_TIMEOUT";
 pub const ERROR_STOP_TIMEOUT: &str = "STOP_TIMEOUT";
 /// `tasks.error_code`：sidecar 进程在任务执行中退出 / 管道关闭。
 pub const ERROR_SIDECAR_EXITED: &str = "SIDECAR_EXITED";
+/// `tasks.error_code`：采集超过硬上限（Rust 兜底）。
+pub const ERROR_COLLECTION_TIMEOUT: &str = "TIMEOUT";
+/// `tasks.error_code`：sidecar 输出累计无法解析达到 [`PROTOCOL_ERROR_LIMIT`]，任务已停止并重启 sidecar。
+pub const ERROR_SIDECAR_PROTOCOL: &str = "SIDECAR_PROTOCOL";
 
 /// 登录锁租约（秒）：获取时 10 min，任务体每 [`TaskLimits::lease_renew`] 续一次（ARCH §8.3）。
 pub const LOGIN_LEASE_SECS: i64 = 600;
+/// 采集任务硬上限（ARCH §9.6：collection 6 h；登录为 10 min，见 [`TaskLimits::login_timeout`]）。
+pub const COLLECTION_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+/// sidecar stdout 不是合法事件行的累计上限：达到即发 `stop` 并判 `SIDECAR_PROTOCOL`（sidecar 输出不可信）。
+pub const PROTOCOL_ERROR_LIMIT: u64 = 100;
 /// 进度事件发布节流下限。
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(500);
 
-/// 任务体时限：登录硬上限 10 min（sidecar 同样以此报 `LOGIN_TIMEOUT`，Rust 兜底）；`stop` 后等 sidecar 回
-/// `done{stopped:true}` 的期限，超时判 `STOP_TIMEOUT` 并重启 sidecar；租约续期间隔。测试可缩短。
+/// 任务体时限：登录硬上限 10 min（sidecar 同样以此报 `LOGIN_TIMEOUT`，Rust 兜底）；采集硬上限 6 h；`stop` 后等
+/// sidecar 回 `done{stopped:true}` 的期限，超时判 `STOP_TIMEOUT` 并重启 sidecar；租约续期间隔（兼作 sidecar 输出质量
+/// 巡检间隔）。测试可缩短。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskLimits {
     pub login_timeout: Duration,
+    pub collection_timeout: Duration,
     pub stop_reply_deadline: Duration,
     pub lease_renew: Duration,
 }
 
 impl Default for TaskLimits {
     fn default() -> Self {
-        Self { login_timeout: Duration::from_secs(600), stop_reply_deadline: STOP_REPLY_DEADLINE, lease_renew: Duration::from_secs(60) }
+        Self { login_timeout: Duration::from_secs(600), collection_timeout: COLLECTION_TIMEOUT, stop_reply_deadline: STOP_REPLY_DEADLINE, lease_renew: Duration::from_secs(60) }
     }
 }
 
@@ -296,8 +307,8 @@ pub enum Outcome {
     Done(DoneOutcome),
     /// sidecar 回 `error`（已映射为 [`AppError`]，`details.task_code` 为任务错误码）或任务体自身失败。
     Error(AppError),
-    /// 用户 stop 后 sidecar 以 `done{stopped:true}` 确认。
-    Cancelled,
+    /// 用户 stop 后 sidecar 以 `done{stopped:true}` 确认（采集停止时带统计与可能的 partial 文件）。
+    Cancelled(DoneOutcome),
     /// sidecar 进程退出 / 管道关闭（`failed(SIDECAR_EXITED)`）。
     SidecarExited,
 }
@@ -322,6 +333,24 @@ impl Finish {
     pub fn failed(error: AppError) -> Self {
         Self { status: TaskStatus::Failed, error: Some(error), stats: None }
     }
+
+    /// 失败但仍带统计（采集：已入库的岗位不因任务失败而回滚）。
+    pub fn failed_with(error: AppError, stats: Option<Value>) -> Self {
+        Self { status: TaskStatus::Failed, error: Some(error), stats }
+    }
+}
+
+/// `jobs_batch` 的处理方（采集执行器 `collection::ingest`）：每批到达即入库；返回 `Err` 表示任务以此失败。
+/// 登录任务不会收到批次，用 `()` 作为空处理方。
+#[allow(async_fn_in_trait)]
+pub trait BatchSink {
+    async fn on_batch(&mut self, ctx: &mut TaskRunCtx, items: Vec<Value>) -> Result<(), AppError>;
+}
+
+impl BatchSink for () {
+    async fn on_batch(&mut self, _ctx: &mut TaskRunCtx, _items: Vec<Value>) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// 失败原因 → `tasks.error_code`：优先 `details.task_code`（任务层显式给出的稳定键），否则 `AppError.code`。
@@ -343,6 +372,16 @@ pub fn login_timeout() -> AppError {
     with_task_code(AppError::new(ErrorCode::LoginRequired, crate::tasks::sidecar::LOGIN_TIMEOUT_MESSAGE), ERROR_LOGIN_TIMEOUT)
 }
 
+/// 采集硬上限到期（Rust 兜底）。
+pub fn collection_timeout() -> AppError {
+    with_task_code(AppError::internal("采集超过 6 小时上限，已请求停止"), ERROR_COLLECTION_TIMEOUT)
+}
+
+/// sidecar 输出累计 `count` 条无法解析（≥ [`PROTOCOL_ERROR_LIMIT`]）。
+pub fn protocol_errors_exceeded(count: u64) -> AppError {
+    with_task_code(AppError::internal(format!("sidecar 输出累计 {count} 条无法解析，已请求停止并重启 sidecar")), ERROR_SIDECAR_PROTOCOL)
+}
+
 /// `stop` 后 sidecar 未在期限内确认。
 pub fn stop_timeout() -> AppError {
     with_task_code(AppError::internal("sidecar 未在期限内确认停止，已重启 sidecar"), ERROR_STOP_TIMEOUT)
@@ -356,16 +395,18 @@ pub fn sidecar_exited() -> AppError {
 /// 向 sidecar 下发命令并处理事件直到终态（登录 / 采集共用）：
 /// - 先订阅再发送；`request()` 以「`hard_timeout` + 停止确认期限」为超时，`done` / `error{id}` 到达即结束；
 /// - `log` → 任务日志；`progress` → 队列进度 + 节流（≥ 500 ms）发 `task.update`；`login_state{pending, pid}` → 登记
-///   Chrome 实例 + 续租；`login_state` / `cookies` → 暂存在 `ctx` 供任务体终态前处理；`jobs_batch` 由采集执行器处理；
+///   Chrome 实例 + 续租；`login_state` / `cookies` → 暂存在 `ctx` 供任务体终态前处理；`jobs_batch` → [`BatchSink`]；
 /// - 取消：行已在 `stop()` 置 `stopping`，这里发 `stop{id:None}`，等 `done{stopped:true}` ≤ `stop_reply_deadline`，
 ///   超时 → `Error(STOP_TIMEOUT)`（调用方据此重启 sidecar）；
-/// - 硬上限 `hard_timeout` 到达 → 发 `stop` 并 `Error(LOGIN_TIMEOUT)`；sidecar 退出 → [`Outcome::SidecarExited`]。
-pub async fn dispatch_sidecar(
+/// - 硬上限 `hard_timeout` 到达 → 发 `stop` 并 `Error(LOGIN_TIMEOUT | TIMEOUT)`；sidecar 退出 → [`Outcome::SidecarExited`]；
+///   输出无法解析累计 ≥ [`PROTOCOL_ERROR_LIMIT`] → 发 `stop` 并 `Error(SIDECAR_PROTOCOL)`（巡检随租约 tick）。
+pub async fn dispatch_sidecar<S: BatchSink>(
     state: &AppState,
     sidecar: SidecarClient,
     cmd: SidecarCommand,
     ctx: &mut TaskRunCtx,
     hard_timeout: Duration,
+    sink: &mut S,
 ) -> Outcome {
     let limits = state.task_limits;
     let mut cancel = ctx.cancel.clone();
@@ -382,12 +423,13 @@ pub async fn dispatch_sidecar(
     loop {
         tokio::select! {
             r = &mut request => {
-                // `cookies` 先于 `done` 入通道，但本分支可能先被唤醒：把已缓冲的事件处理完再定论
-                if let Err(e) = drain_events(state, ctx, &mut events, &mut last_publish).await {
+                // `cookies` / `jobs_batch` 先于 `done` 入通道，但本分支可能先被唤醒：把已缓冲的事件处理完再定论
+                if let Err(e) = drain_events(state, ctx, &mut events, &mut last_publish, sink).await {
                     return Outcome::Error(e);
                 }
                 return match r {
-                    Ok(done) if stopping && done.data["stopped"] == json!(true) => Outcome::Cancelled,
+                    // 采集停止确认是 done{stats.stopped:true}，登录是 done{data.stopped:true}
+                    Ok(done) if stopping && (done.data["stopped"] == json!(true) || done.stats.stopped) => Outcome::Cancelled(done),
                     Ok(done) => Outcome::Done(done),
                     Err(_) if sidecar.is_closed() || !sidecar.running() => Outcome::SidecarExited,
                     Err(e) => Outcome::Error(e),
@@ -395,7 +437,7 @@ pub async fn dispatch_sidecar(
             }
             ev = events.recv() => match ev {
                 Ok(event) => {
-                    if let Err(e) = apply_event(state, ctx, event, &mut last_publish).await {
+                    if let Err(e) = apply_event(state, ctx, event, &mut last_publish, sink).await {
                         return Outcome::Error(e);
                     }
                 }
@@ -405,6 +447,13 @@ pub async fn dispatch_sidecar(
                 Err(broadcast::error::RecvError::Closed) => return Outcome::SidecarExited,
             },
             _ = renew.tick() => {
+                // sidecar 输出不可信：垃圾行不产生事件，只能在这里巡检
+                let bad = sidecar.protocol_errors();
+                if bad >= PROTOCOL_ERROR_LIMIT {
+                    append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "error", &format!("sidecar 输出累计 {bad} 条无法解析，已请求停止"), None, None);
+                    let _ = sidecar.send(SidecarCommand::Stop { id: None }).await;
+                    return Outcome::Error(protocol_errors_exceeded(bad));
+                }
                 if ctx.lock.owner().lease_expires_at.is_some() {
                     ctx.lock.renew(LOGIN_LEASE_SECS);
                 }
@@ -421,7 +470,7 @@ pub async fn dispatch_sidecar(
             }
             _ = &mut hard_deadline, if !stopping => {
                 let _ = sidecar.send(SidecarCommand::Stop { id: None }).await;
-                return Outcome::Error(login_timeout());
+                return Outcome::Error(if ctx.kind == TaskKind::Collection { collection_timeout() } else { login_timeout() });
             }
             _ = async {
                 match stop_deadline_at {
@@ -437,16 +486,17 @@ pub async fn dispatch_sidecar(
     }
 }
 
-/// `request` 唤醒后处理已广播但尚未读取的事件（`cookies` 先于 `done` 入通道，否则可能漏读）。
-async fn drain_events(
+/// `request` 唤醒后处理已广播但尚未读取的事件（`cookies` / `jobs_batch` 先于 `done` 入通道，否则可能漏读）。
+async fn drain_events<S: BatchSink>(
     state: &AppState,
     ctx: &mut TaskRunCtx,
     events: &mut broadcast::Receiver<SidecarEvent>,
     last_publish: &mut Instant,
+    sink: &mut S,
 ) -> Result<(), AppError> {
     loop {
         match events.try_recv() {
-            Ok(event) => apply_event(state, ctx, event, last_publish).await?,
+            Ok(event) => apply_event(state, ctx, event, last_publish, sink).await?,
             Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => return Ok(()),
             Err(broadcast::error::TryRecvError::Lagged(n)) => {
                 append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "warn", &format!("任务事件订阅落后，丢弃 {n} 条 sidecar 事件"), None, None);
@@ -456,11 +506,12 @@ async fn drain_events(
 }
 
 /// 处理一条 sidecar 事件（登录 / 采集通用部分）；返回 `Err` 表示任务应以此失败。
-async fn apply_event(
+async fn apply_event<S: BatchSink>(
     state: &AppState,
     ctx: &mut TaskRunCtx,
     event: SidecarEvent,
     last_publish: &mut Instant,
+    sink: &mut S,
 ) -> Result<(), AppError> {
     let file = ctx.log_file.as_deref();
     match event {
@@ -512,10 +563,8 @@ async fn apply_event(
             append_log(state, ctx.task_id, ctx.project_id, file, "info", &format!("已导出 {} 项 Cookie（{}）", items.len(), names.join("、")), None, None);
             ctx.cookies = Some(items);
         }
-        // 采集执行器在 S6.2 接管批次入库；登录任务不应收到
-        SidecarEvent::JobsBatch { items, .. } => {
-            tracing::debug!(count = items.len(), kind = ctx.kind.as_str(), "jobs_batch not handled by task kind");
-        }
+        // 批次入库由采集执行器负责（登录任务的空处理方直接丢弃）
+        SidecarEvent::JobsBatch { items, .. } => sink.on_batch(ctx, items).await?,
         SidecarEvent::Done { id, .. } | SidecarEvent::OcrResult { id, .. } => {
             tracing::debug!(%id, "sidecar done for another command");
         }

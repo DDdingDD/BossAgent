@@ -4,6 +4,7 @@
 //! 发事件 → launch → spawn 任务体；任一早期失败按逆序释放（锁 → 槽位）。任务体经 [`service::dispatch_sidecar`]
 //! 驱动 sidecar `login`，成功后以 `getUserInfo` 读取稳定账号 ID，绑定 / 复核 `boss.account_id`，再更新方向 Cookie 桶。
 //! Cookie 值只在 [`bind_account`] 内经过内存，不进日志 / 审计 / 任何响应。
+//! 登录态门禁（[`login_snapshot`]）与作废（[`invalidate_login`]）供采集执行器复用。
 
 use std::path::PathBuf;
 
@@ -82,7 +83,7 @@ async fn run_login(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient,
     let hint = if reuse { "附着到已打开的 Chrome，请确认登录状态" } else { "请在弹出的 Chrome 中完成 BOSS 登录（扫码 / 手机号），10 分钟内未完成将超时" };
     service::append_log(&state, task_id, project_id, ctx.log_file.as_deref(), "info", &format!("登录任务开始：CDP 端口 {}；{hint}", ctx.cdp_port), None, None);
     let cmd = SidecarCommand::Login { id: format!("login-{task_id}"), chrome_profile: ctx.profile_dir.clone(), port: ctx.cdp_port };
-    let outcome = service::dispatch_sidecar(&state, sidecar.clone(), cmd, &mut ctx, state.task_limits.login_timeout).await;
+    let outcome = service::dispatch_sidecar(&state, sidecar.clone(), cmd, &mut ctx, state.task_limits.login_timeout, &mut ()).await;
     let finish = match outcome {
         Outcome::Done(_) => match bind_exported_cookies(&state, &mut ctx).await {
             Ok((bound, user, names, expires_at)) => {
@@ -96,16 +97,16 @@ async fn run_login(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient,
             }
             Err(e) => Finish::failed(e),
         },
-        Outcome::Cancelled => Finish::stopped(None),
+        Outcome::Cancelled(_) => Finish::stopped(None),
         Outcome::Error(e) => {
-            if e.details["task_code"] == json!(service::ERROR_STOP_TIMEOUT) {
-                // sidecar 未确认停止：结束它，下次任务由 ensure_sidecar 重新拉起（已登记 Chrome 保留供接管）
-                if let Err(err) = sidecar.shutdown().await {
-                    tracing::warn!(task_id, error = %err, "sidecar shutdown after stop timeout failed");
-                }
+            let code = service::failure_code(&e);
+            // sidecar 未确认停止 / 输出不可信：结束它，下次任务由 ensure_sidecar 重新拉起（已登记 Chrome 保留供接管）
+            let restart = code == service::ERROR_STOP_TIMEOUT || code == service::ERROR_SIDECAR_PROTOCOL;
+            if restart && let Err(err) = sidecar.shutdown().await {
+                tracing::warn!(task_id, code, error = %err, "sidecar shutdown after task failure failed");
             }
-            if e.details["task_code"] == json!("COOKIE_EXPIRED") {
-                state.cookies.remove(project_id);
+            if code == "COOKIE_EXPIRED" {
+                invalidate_login(&state, project_id).await;
             }
             Finish::failed(e)
         }
@@ -164,9 +165,7 @@ pub async fn bind_account(state: &AppState, project_id: i64, user: &UserInfo, mu
                 )
                 .await?;
             // 该方向的 Chrome profile 已换成别的账号：旧桶与到期记录一并作废，引导用原账号重新登录
-            state.cookies.remove(project_id);
-            let key = cookie_expires_key(project_id);
-            state.db.with_conn(move |c| SettingsRepo::delete(c, &key)).await?;
+            invalidate_login(state, project_id).await;
             return Err(AppError::boss_account_mismatch(id, user.user_id));
         }
         None => {
@@ -220,16 +219,29 @@ pub struct LoginStateView {
     pub browser: Option<BrowserView>,
 }
 
+/// 方向的登录快照：内存桶 + 持久化到期时间 → [`derive_status`]（采集启动门禁与状态视图共用）。
+/// 桶只在内存且按方向隔离，没有跨方向回退（AC-02-8）。
+pub async fn login_snapshot(state: &AppState, project_id: i64) -> LoginSnapshot {
+    let key = cookie_expires_key(project_id);
+    let persisted = state.db.with_conn(move |c| SettingsRepo::get(c, &key)).await.ok().flatten();
+    let bucket = state.cookies.get(project_id);
+    derive_status(bucket.as_ref(), persisted.as_deref(), OffsetDateTime::now_utc())
+}
+
+/// 作废方向的登录态（Cookie 失效 / 账号不一致）：丢弃内存桶并删除持久化到期时间 → 状态回到 `missing`，须重新登录。
+pub async fn invalidate_login(state: &AppState, project_id: i64) {
+    state.cookies.remove(project_id);
+    let key = cookie_expires_key(project_id);
+    if let Err(e) = state.db.with_conn(move |c| SettingsRepo::delete(c, &key)).await {
+        tracing::warn!(project_id, error = %e, "delete persisted cookie expiry failed");
+    }
+}
+
 /// 推导方向的登录状态视图；方向不存在 → 404。
 pub async fn login_state_view(state: &AppState, project_id: i64) -> Result<LoginStateView, AppError> {
     state.require_project(project_id).await?;
     let bound = state.db.with_conn(|c| SettingsRepo::get(c, KEY_BOSS_ACCOUNT_ID)).await.ok().flatten().and_then(|v| v.parse::<i64>().ok());
-    let persisted = {
-        let key = cookie_expires_key(project_id);
-        state.db.with_conn(move |c| SettingsRepo::get(c, &key)).await.ok().flatten()
-    };
-    let bucket = state.cookies.get(project_id);
-    let snapshot: LoginSnapshot = derive_status(bucket.as_ref(), persisted.as_deref(), OffsetDateTime::now_utc());
+    let snapshot = login_snapshot(state, project_id).await;
     let browser = match state.browsers.for_project(project_id).into_iter().next() {
         Some(inst) => {
             let probe = state.cdp_probe.get(&state.http, inst.port).await;

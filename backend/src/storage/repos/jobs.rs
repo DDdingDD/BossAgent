@@ -63,6 +63,9 @@ pub struct UpsertStats {
 /// `IN (…)` 列表的分块大小，远低于 SQLite 绑定参数上限。
 const IN_CHUNK: usize = 500;
 
+/// 下发给 sidecar 的 `existing_job_ids` 上限：最近见过的前 5000 条（ARCH §8.3；命中的岗位只刷新列表字段、不抓详情）。
+pub const EXISTING_CAP: usize = 5000;
+
 const COLS: &str = "id, project_id, boss_job_id, encrypt_job_id, similarity_key, COALESCE(title, ''), COALESCE(company, ''), \
      COALESCE(city, ''), COALESCE(district, ''), COALESCE(salary_text, ''), salary_avg, salary_tier, \
      COALESCE(experience, ''), COALESCE(degree, ''), skills_json, welfare_json, brand_json, hr_json, \
@@ -179,6 +182,14 @@ impl JobRepo {
             }
         }
         Ok(out)
+    }
+
+    /// 该方向已入库岗位的 `boss_job_id`（最近见过的前 `cap` 条），作为采集命令的 `existing_job_ids`：
+    /// 命中的岗位 sidecar 只发列表字段（`desc` 为空），由 Rust 用库中 JD 补齐后再判定。
+    pub fn boss_ids(conn: &Connection, project_id: i64, cap: usize) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT boss_job_id FROM jobs WHERE project_id = ?1 ORDER BY last_seen_at DESC, id DESC LIMIT ?2")?;
+        let rows = stmt.query_map(params![project_id, cap as i64], |r| r.get::<_, String>(0))?;
+        rows.collect()
     }
 
     pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<JobRow>> {
@@ -559,6 +570,25 @@ mod tests {
             let ids: Vec<String> = (0..IN_CHUNK + 5).map(|i| format!("j{i}")).chain(["nope".to_owned()]).collect();
             let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             assert_eq!(JobRepo::existing_boss_ids(c, 1, &refs)?.len(), IN_CHUNK + 5);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn boss_ids_returns_most_recently_seen_first_and_honours_cap() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            seed_projects(c)?;
+            JobRepo::upsert_batch(c, 1, &[new_job("a", "Rust", "某公司", 120), new_job("b", "Go", "某公司", 120), new_job("c", "Java", "某公司", 120)], T1)?;
+            // b 在第二轮又出现 → 最近见过，排最前
+            JobRepo::upsert_batch(c, 1, &[new_job("b", "Go", "某公司", 120)], T2)?;
+            assert_eq!(JobRepo::boss_ids(c, 1, 10)?, vec!["b".to_owned(), "c".to_owned(), "a".to_owned()]);
+            assert_eq!(JobRepo::boss_ids(c, 1, 2)?, vec!["b".to_owned(), "c".to_owned()]);
+            assert!(JobRepo::boss_ids(c, 1, 0)?.is_empty());
+            // 方向隔离
+            assert!(JobRepo::boss_ids(c, 2, 10)?.is_empty());
+            assert_eq!(EXISTING_CAP, 5000);
             Ok(())
         })
         .unwrap();

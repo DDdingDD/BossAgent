@@ -19,6 +19,8 @@ pub const KIND_PI_STATE: &str = "pi.state";
 pub const KIND_CONFIRMATION_CREATED: &str = "confirmation.created";
 pub const KIND_CONFIRMATION_RESOLVED: &str = "confirmation.resolved";
 pub const KIND_TASK_EVENT: &str = "task.event";
+/// 方向级：岗位库有新增 / 更新（采集入库、断点续采），供前端刷新列表。
+pub const KIND_JOBS_UPDATED: &str = "jobs.updated";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Envelope {

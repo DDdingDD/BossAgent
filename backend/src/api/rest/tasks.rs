@@ -1,6 +1,6 @@
-//! 任务 REST（ARCH §9.2「任务」）：启动登录 · 登录状态 · 当前 / 历史 / 事件补偿 / 日志增量 / 停止。
+//! 任务 REST（ARCH §9.2「任务」）：启动登录 · 启动采集 · 登录状态 · 当前 / 历史 / 事件补偿 / 日志增量 / 停止。
 //!
-//! 采集任务的启动端点随采集执行器加入。应用关闭不在任务端点（`POST /api/system/shutdown`，ADR-023）：
+//! 应用关闭不在任务端点（`POST /api/system/shutdown`，ADR-023）：
 //! `POST /tasks/current/stop` 只停止当前任务，空闲时幂等返回，绝不关闭应用。
 
 use axum::extract::{Query, State};
@@ -12,6 +12,7 @@ use super::{ok, query_i64, query_project_id, query_u64, Id, JsonBody};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::storage::repos::projects::Project;
+use crate::tasks::collection;
 use crate::tasks::login;
 use crate::tasks::logs::LogLine;
 use crate::tasks::service::{self, StopOutcome, TaskView};
@@ -25,6 +26,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tasks", get(list))
         .route("/tasks/login", post(start_login))
+        .route("/tasks/collection", post(start_collection))
         .route("/tasks/current", get(current))
         .route("/tasks/current/stop", post(stop_current))
         .route("/tasks/events", get(events))
@@ -69,6 +71,13 @@ async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<J
 async fn start_login(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
     let project = body_project(&state, &body).await?;
     Ok(ok(login::start_login(&state, project.id).await?))
+}
+
+/// `POST /tasks/collection` `{}`（可选 `project_id`）：按已保存的采集配置启动采集任务（ARCH §7.6）。
+/// 400 `VALIDATION[{field}]`（关键词 / 城市为空）· 409 `LOGIN_REQUIRED{login_state}` · 其余同登录。
+async fn start_collection(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let project = body_project(&state, &body).await?;
+    Ok(ok(collection::start_collection(&state, project.id).await?))
 }
 
 /// `GET /login-state?project_id=`：方向登录状态（PRD F-09-03）；缺省当前方向，未选择方向 → 404。

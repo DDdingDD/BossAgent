@@ -123,3 +123,28 @@ pub fn pct(s: &str) -> String {
         out
     })
 }
+
+/// sidecar `jobs_batch.items` 的 wire 格式岗位条目（与 `worker.py` 一致：两个 id 都取 `encryptJobId`）；
+/// `desc` 为 `desc_len` 个字，`0` = 已入库岗位只带列表字段（FAST 路径）的条目。
+pub fn item_json(id: &str, title: &str, company: &str, desc_len: usize) -> Value {
+    json!({
+        "boss_job_id": id,
+        "encrypt_job_id": id,
+        "title": title,
+        "company": company,
+        "city": "上海",
+        "district": "浦东新区",
+        "salary": "15-25K·14薪",
+        "exp": "3-5年",
+        "edu": "本科",
+        "desc": "岗".repeat(desc_len),
+        "url": format!("https://www.zhipin.com/job_detail/{id}.html"),
+        "security_id": format!("s-{id}"),
+        "skills": ["Rust"],
+        "welfare": ["五险一金"],
+        "brand": { "industry": "互联网", "scale": "100-499人", "stage": "不需要融资" },
+        "hr": { "name": "王女士", "title": "HR" },
+        "live_status": "open",
+        "raw": { "encryptJobId": id },
+    })
+}
