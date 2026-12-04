@@ -69,6 +69,8 @@ pub struct AppState {
     pub in_app_logins: Arc<crate::tasks::login::InAppLoginRegistry>,
     /// CDP 探测缓存（`GET /api/health` 轮询，2 s）；预检不走缓存。
     pub cdp_probe: Arc<crate::browser::cdp::ProbeCache>,
+    /// 档案变更后的岗位重评调度（每方向去抖 500 ms，ADR-013 方案 b）。
+    pub rescore: Arc<crate::profile::rescore::RescoreScheduler>,
 }
 
 impl AppState {
@@ -107,6 +109,7 @@ impl AppState {
             cookies: Arc::new(CookieJar::new()),
             in_app_logins: Arc::new(crate::tasks::login::InAppLoginRegistry::new()),
             cdp_probe: Arc::new(crate::browser::cdp::ProbeCache::new(Duration::from_secs(2))),
+            rescore: Arc::new(crate::profile::rescore::RescoreScheduler::new()),
         }
     }
 

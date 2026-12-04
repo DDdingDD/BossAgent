@@ -12,7 +12,8 @@
 //!
 //! sidecar 输出一律不可信：每条岗位经 `JobItem::parse` + `normalize` 校验，partial 文件须在方向工作区内且有大小上限。
 //! 已入库岗位（最近 5000 条）以 `existing_job_ids` 下发，sidecar 对命中项只发列表字段（`desc` 为空），这里用库中 JD
-//! 补齐后再评分，粗评分不会因缺 JD 退化。Cookie 值只在 [`refresh_bucket`] 内经过内存，不进日志 / 审计 / 任何响应。
+//! 补齐后再评分，粗评分不会因缺 JD 退化；评分带上已确认档案的画像（`profile::summary`），入库即与档案一致。
+//! Cookie 值只在 [`refresh_bucket`] 内经过内存，不进日志 / 审计 / 任何响应。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use crate::browser_lock::{LockKind, Owner};
 use crate::error::{AppError, ErrorCode};
 use crate::jobs::config::{self, CollectionConfig};
 use crate::jobs::normalize::{normalize, NewJob, RejectReason};
+use crate::scoring::coarse::ProfileSummary;
 use crate::state::AppState;
 use crate::storage::repos::jobs::{JobRepo, EXISTING_CAP};
 use crate::storage::repos::projects::Project;
@@ -143,8 +145,8 @@ fn reject(prepared: &mut Prepared, id: &str, code: &'static str, kind: RejectKin
 
 /// 校验并规范化一批 sidecar 条目（纯函数，单条失败不影响同批其他条目）。
 /// `known` = 已入库岗位的 `boss_job_id → JD`：命中 `existing_job_ids` 的条目 sidecar 只发列表字段（`desc` 为空），
-/// 这里补上库中 JD 再评分（FAST 路径，ARCH §8.3）。
-pub fn prepare(items: &[Value], cfg: &CollectionConfig, known: &HashMap<String, String>) -> Prepared {
+/// 这里补上库中 JD 再评分（FAST 路径，ARCH §8.3）。`profile` = 已确认档案的画像：入库即按画像评分（PRD §3.2）。
+pub fn prepare(items: &[Value], cfg: &CollectionConfig, known: &HashMap<String, String>, profile: Option<&ProfileSummary>) -> Prepared {
     let mut prepared = Prepared::default();
     let mut seen = HashSet::new();
     for raw in items {
@@ -170,7 +172,7 @@ pub fn prepare(items: &[Value], cfg: &CollectionConfig, known: &HashMap<String, 
             item.desc = desc.clone();
             filled = true;
         }
-        match normalize(&item, cfg, None) {
+        match normalize(&item, cfg, profile) {
             Ok(job) => {
                 prepared.stats.refreshed += u32::from(filled);
                 prepared.jobs.push(job);
@@ -206,7 +208,8 @@ pub async fn ingest(state: &AppState, project_id: i64, items: &[Value], cfg: &Co
                     known.insert(id, row.description);
                 }
             }
-            let mut prepared = prepare(&items, &cfg, &known);
+            let profile = crate::profile::summary::confirmed_summary(c, project_id)?;
+            let mut prepared = prepare(&items, &cfg, &known, profile.as_ref());
             let upsert = JobRepo::upsert_batch(c, project_id, &prepared.jobs, &now_iso())?;
             prepared.stats.inserted = upsert.inserted;
             prepared.stats.updated = upsert.updated;
@@ -681,7 +684,7 @@ mod tests {
             // 同批重复：只处理第一条
             item("ok", "Rust 开发二", "某公司", 130),
         ];
-        let prepared = prepare(&items, &cfg, &HashMap::new());
+        let prepared = prepare(&items, &cfg, &HashMap::new(), None);
         assert_eq!(prepared.jobs.len(), 1);
         assert_eq!(prepared.jobs[0].boss_job_id, "ok");
         assert_eq!(prepared.jobs[0].description.chars().count(), 120);
@@ -727,7 +730,7 @@ mod tests {
         let cfg = CollectionConfig { keywords: vec!["Rust".into()], ..Default::default() };
         let known = HashMap::from([("old".to_owned(), "岗".repeat(150)), ("blank".to_owned(), "  ".to_owned())]);
         let items = vec![item("old", "Rust 开发", "某公司", 0), item("blank", "Rust 开发", "某公司", 0), item("unknown", "Rust 开发", "某公司", 0), item("full", "Rust 开发", "某公司", 100)];
-        let prepared = prepare(&items, &cfg, &known);
+        let prepared = prepare(&items, &cfg, &known, None);
         // 库中 JD 补齐 → 正常入库且粗评分拿到 JD；库中 JD 也为空 / 未入库的空 JD 条目仍按详情不足拒绝
         assert_eq!(prepared.jobs.iter().map(|j| j.boss_job_id.as_str()).collect::<Vec<_>>(), vec!["old", "full"]);
         assert_eq!(prepared.jobs[0].description, "岗".repeat(150));

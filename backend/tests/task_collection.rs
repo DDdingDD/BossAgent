@@ -1,7 +1,7 @@
 //! 采集任务执行器（ARCH §7.6、§8.3、§9.6、§11.5；ADR-023 入队时序）对假 sidecar 与 BOSS mock 验证：
 //! 批次即时入库并发 `jobs.updated` · 终态刷新 Cookie 桶与账号复核 · 中途 stop → `stopped` 已入库保留 ·
 //! partial 文件入库 / 越界忽略 · 二次采集只带列表字段并用库中 JD 补齐 · `COOKIE_EXPIRED` / `VERIFY_PAGE` /
-//! `STOP_TIMEOUT` / `SIDECAR_PROTOCOL` / `TIMEOUT` · 启动门禁（配置 / 登录态 / 队列 / 浏览器锁）。
+//! `STOP_TIMEOUT` / `SIDECAR_PROTOCOL` / `TIMEOUT` · 启动门禁（配置 / 登录态 / 队列 / 浏览器锁）· 入库评分带已确认画像。
 //! 不触碰真实 Chrome：`cdp.port` 指向 bind 后释放的端口，预检恒为 `Free`；假 pid 4242 永不进入 `close_instance`。
 //! BOSS mock 与端口 / 设置小工具见 `common::boss_mock`；假 sidecar 与「cookie 值不落盘」断言见 `common::fake_sidecar`。
 
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use bossagent_backend::browser_lock::{LockKind, Owner};
 use bossagent_backend::bus::KIND_JOBS_UPDATED;
+use bossagent_backend::profile::items::{self, NewItem, StatusChange};
+use bossagent_backend::scoring::coarse::FIT_PRIORITY;
 use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::jobs::{JobRepo, JobRow};
 use bossagent_backend::storage::repos::settings::{KEY_BOSS_ACCOUNT_ID, KEY_CDP_PORT};
@@ -711,4 +713,41 @@ async fn user_info_failure_other_than_expiry_keeps_the_run_successful_and_the_bu
     assert_eq!(login_view(st, f.project_id).await["status"], json!("available"));
     assert!(log_text(st, &done).contains("账号复核失败（"), "应有账号复核失败的 warn");
     fake_sidecar::assert_no_secrets_everywhere(st);
+}
+
+#[tokio::test]
+async fn confirmed_profile_is_used_for_scoring_at_ingest() {
+    let f = setup(
+        vec![],
+        vec![
+            pending(),
+            // JD 250 字：满足高置信度的描述长度门槛
+            Step::JobsBatch(vec![item_json("a", "Rust 开发", "某公司", 250)]),
+            Step::CollectDone(json!({ "collected": 1, "added": 1, "detail_fetched": 1, "stopped": false }), None),
+        ],
+    )
+    .await;
+    let st = &f.state;
+    // 已确认档案：Rust 技能 · 本科 · 6 年年限 → 入库评分即带画像（PRD §3.2）
+    for body in [
+        json!({ "kind": "skill", "label": "Rust", "detail": {} }),
+        json!({ "kind": "education", "label": "本科", "detail": { "degree": "本科" } }),
+        json!({ "kind": "basic_info", "label": "年限", "detail": { "years": 6 } }),
+    ] {
+        let item = items::create(st, f.project_id, NewItem::from_json(&body).unwrap()).await.unwrap();
+        items::set_status(st, f.project_id, &[item.id], StatusChange::Confirm).await.unwrap();
+    }
+    configure(st, f.project_id).await;
+    logged_in(st, f.project_id, FUTURE).await;
+
+    let (status, body) = start(st, f.project_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = wait_task_finished(st, body["data"]["id"].as_i64().unwrap()).await;
+    assert_eq!((done["status"].clone(), done["stats"]["ingest"]["inserted"].clone()), (json!("done"), json!(1)));
+
+    let a = job(st, f.project_id, "a").await;
+    assert_eq!((a.coarse_confidence.as_deref(), a.fit_level.as_deref()), (Some("high"), Some(FIT_PRIORITY)), "{a:?}");
+    assert_eq!((a.coarse_reasons["experience"].as_str(), a.coarse_reasons["education"].as_str()), (Some("matched"), Some("matched")));
+    let codes = a.coarse_reasons["reason_codes"].as_array().unwrap();
+    assert!(codes.contains(&json!("profile_keyword_match")) && !codes.contains(&json!("no_profile")), "{a:?}");
 }

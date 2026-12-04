@@ -27,6 +27,8 @@ pub struct RescoreRow {
     pub experience: String,
     pub degree: String,
     pub coarse_score: Option<f64>,
+    /// 当前的理由 JSON（门槛 / 理由码 / 命中词）；与 [`CoarseScore::explain_json`] 的序列化逐字比较。
+    pub coarse_reasons_json: Option<String>,
     pub coarse_confidence: Option<String>,
     pub fit_level: Option<String>,
 }
@@ -43,9 +45,13 @@ impl RescoreRow {
         }
     }
 
-    /// 评分三列是否与另一次结果一致（重评的 `changed` 计数）。
+    /// 评分四列（分数 / 理由 / 置信度 / 等级）是否与另一次结果一致（重评的 `changed` 计数）：门槛与理由码
+    /// 也要跟上当前画像，所以理由变了同样算变化。
     pub fn same_scores(&self, score: &CoarseScore) -> bool {
-        self.coarse_score == Some(score.score) && self.coarse_confidence.as_deref() == Some(score.confidence) && self.fit_level.as_deref() == Some(score.fit_level)
+        self.coarse_score == Some(score.score)
+            && self.coarse_reasons_json.as_deref() == Some(json_text(&score.explain_json()).as_str())
+            && self.coarse_confidence.as_deref() == Some(score.confidence)
+            && self.fit_level.as_deref() == Some(score.fit_level)
     }
 }
 
@@ -303,7 +309,7 @@ impl JobRepo {
     pub fn list_for_rescore(conn: &Connection, project_id: i64, after_id: i64, limit: usize) -> rusqlite::Result<Vec<RescoreRow>> {
         let mut stmt = conn.prepare(
             "SELECT id, COALESCE(title, ''), COALESCE(description, ''), skills_json, salary_avg, COALESCE(experience, ''), \
-             COALESCE(degree, ''), coarse_score, coarse_confidence, fit_level \
+             COALESCE(degree, ''), coarse_score, coarse_reasons_json, coarse_confidence, fit_level \
              FROM jobs WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![project_id, after_id, limit as i64], |r| {
@@ -317,8 +323,9 @@ impl JobRepo {
                 experience: r.get(5)?,
                 degree: r.get(6)?,
                 coarse_score: r.get(7)?,
-                coarse_confidence: r.get(8)?,
-                fit_level: r.get(9)?,
+                coarse_reasons_json: r.get(8)?,
+                coarse_confidence: r.get(9)?,
+                fit_level: r.get(10)?,
             })
         })?;
         rows.collect()
@@ -726,7 +733,7 @@ mod tests {
             assert!(JobRepo::list_for_rescore(c, 2, 0, 10)?.is_empty());
             assert_eq!(JobRepo::list_for_rescore(c, 1, 0, 1)?.len(), 1);
 
-            // 用带关键词的配置重评：changed 按「三列是否变化」计
+            // 用带关键词的配置重评：changed 按「评分四列（分数 / 理由 / 置信度 / 等级）是否变化」计
             let cfg = rust_cfg();
             let scorer = CoarseScorer::new(&cfg.keywords, cfg.min_salary, None);
             let rescored: Vec<(i64, CoarseScore)> = page.iter().map(|r| (r.id, scorer.score(&r.coarse_input()))).collect();

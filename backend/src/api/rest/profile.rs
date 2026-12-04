@@ -1,5 +1,5 @@
-//! 档案项 REST（ARCH §9.2、§7.8；PRD 3.4 / F-03-06）：列表 / 手动新增 / 编辑 / 批量确认与拒绝 / 合并 / 拆分。
-//! 方向取自 `?project_id=`（缺省当前方向）。简历来源的项只能由 MCP `upsert_profile_items` 写入（服务端定位原文）；
+//! 档案项 REST（ARCH §9.2、§7.8；PRD 3.4 / F-03-06、F-03-07）：列表 / 手动新增 / 编辑 / 批量确认与拒绝 / 合并 / 拆分 /
+//! 画像摘要。方向取自 `?project_id=`（缺省当前方向）。简历来源的项只能由 MCP `upsert_profile_items` 写入（服务端定位原文）；
 //! 领域逻辑见 [`crate::profile::items`]。
 
 use axum::extract::{Query, State};
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::{Id, JsonBody, ok, scope_project};
 use crate::error::AppError;
 use crate::profile::items::{self, NewItem, ProfilePatch, SplitPart, StatusChange};
+use crate::profile::summary;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -21,6 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/profile/items/merge", post(merge))
         .route("/profile/items/{id}", get(get_one).patch(edit))
         .route("/profile/items/{id}/split", post(split))
+        .route("/profile/summary", get(summary))
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, AppError> {
@@ -43,6 +45,13 @@ async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<J
     let project_id = scope_project(&state, &q).await?.id;
     let filter = items::parse_filter(&q, items::REST_LIMITS)?;
     Ok(ok(items::list(&state, project_id, &filter).await?))
+}
+
+/// `GET /profile/summary?project_id=` → 画像摘要（技能 / 年限 / 学历，只含已确认项）；没有已确认项 → `null`。
+async fn summary(State(state): State<AppState>, Query(q): Query<Value>) -> Result<Json<Value>, AppError> {
+    let project_id = scope_project(&state, &q).await?.id;
+    let view = state.db.with_conn(move |c| summary::summary_view(c, project_id)).await?;
+    Ok(ok(view))
 }
 
 /// `POST /profile/items?project_id=`：手动 / 对话来源的新项（`{ kind, label, detail, proficiency?, source, source_quote?, source_ref? }`）

@@ -330,7 +330,8 @@ impl Via {
     }
 }
 
-/// 写操作收尾：审计一条 `profile.item.<via>`，再发布 `profile.updated{reason, counts}` 让档案页刷新。
+/// 写操作收尾：审计一条 `profile.item.<via>`，发布 `profile.updated{reason, counts}` 让档案页刷新，
+/// 再安排一次去抖的岗位重评（ADR-013 方案 b：任何变更都可能改变已确认画像，进而改变全库粗评分）。
 async fn mutate_hook(
     state: &AppState,
     project_id: i64,
@@ -344,6 +345,7 @@ async fn mutate_hook(
         .record(&via.action(), target.map(|id| id.to_string()).as_deref(), Some(project_id), None, "ok", detail)
         .await?;
     state.bus.publish(KIND_PROFILE_UPDATED, Some(project_id), json!({ "reason": via, "counts": counts }));
+    state.rescore.schedule(state, project_id);
     Ok(())
 }
 
