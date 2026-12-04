@@ -39,7 +39,8 @@ impl BossAgentMcp {
                 + Self::collection_router()
                 + Self::jobs_router()
                 + Self::resumes_router()
-                + Self::profile_router(),
+                + Self::profile_router()
+                + Self::candidates_router(),
         }
     }
 

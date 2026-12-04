@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::api::rest::query_u64;
 use crate::error::AppError;
+use crate::jobs::assessment::AgentAssessment;
 use crate::jobs::normalize::edu_level;
 use crate::state::AppState;
 use crate::storage::repos::jobs::{JobRepo, JobRow};
@@ -362,10 +363,10 @@ impl From<JobRow> for JobCard {
     }
 }
 
-/// 关联信息（ARCH §9.2「详情 / 关联」）：M1 只有候选人表可读；简历 / 面试 / 沟通记录在 M2+ 接入前恒空。
+/// 关联信息（ARCH §9.2「详情 / 关联」）：M2 只有候选表可读；定制简历 / 面试 / 沟通记录在接入前恒空。
 #[derive(Debug, Clone, Serialize)]
 pub struct Related {
-    /// 本方向 `candidates` 表的记录 `{status, note, created_at, updated_at}`；尚未加入候选人为 `null`。
+    /// 本方向 `candidates` 表的记录 `{status, note, created_at, updated_at}`；尚未加入候选为 `null`。
     pub candidate: Option<Value>,
     pub resumes: Vec<Value>,
     pub interviews: Vec<Value>,
@@ -378,7 +379,7 @@ impl Related {
     }
 }
 
-/// 详情 = 列表项 + JD + 福利 + 关联。
+/// 详情 = 列表项 + JD + 福利 + 关联 + Agent 评估。
 #[derive(Debug, Clone, Serialize)]
 pub struct JobDetail {
     #[serde(flatten)]
@@ -386,14 +387,17 @@ pub struct JobDetail {
     pub description: String,
     pub welfare: Vec<String>,
     pub related: Related,
+    /// Agent 匹配分析（PRD F-05-04）；未评估、或库内 JSON 与当前形态不符 → `null`。
+    pub agent_assessment: Option<AgentAssessment>,
 }
 
 impl JobDetail {
     fn new(mut row: JobRow, candidate: Option<Value>) -> Self {
-        // JD 与福利只在详情里给：先把两列搬出来，其余字段原样转成卡片
+        // JD、福利与评估只在详情里给：先把这几列搬出来，其余字段原样转成卡片
         let description = std::mem::take(&mut row.description);
         let welfare = std::mem::take(&mut row.welfare);
-        Self { card: row.into(), description, welfare, related: Related::new(candidate) }
+        let agent_assessment = std::mem::take(&mut row.agent_assessment).and_then(|v| serde_json::from_value(v).ok());
+        Self { card: row.into(), description, welfare, related: Related::new(candidate), agent_assessment }
     }
 }
 

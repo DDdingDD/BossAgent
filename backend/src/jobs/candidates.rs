@@ -1,8 +1,9 @@
 //! 候选状态（ARCH §10.7；PRD F-05-03）：岗位进入求职流程后的状态与备注。REST（界面抽屉）与 MCP `set_candidate_status`
 //! 共用 [`put`] / [`remove`]，每次改动审计 `candidate.set / remove` 并发布 `jobs.updated{reason:"candidate"}` 让界面刷新。
 //! 状态机 `new → triaging；triaging → shortlisted | skipped；shortlisted → applied | closed；applied → interviewing；
-//! interviewing → closed；closed / skipped 为终态`。
+//! interviewing → closed；closed / skipped 为终态`。[`plan_put`] 是写入前的核对（MCP 预览用），口径与 [`put`] 一致。
 
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -33,8 +34,23 @@ pub fn reachable(current: &str) -> &[&str] {
     CANDIDATE_TRANSITIONS.iter().find(|(from, _)| *from == current).map(|(_, to)| *to).unwrap_or(&[])
 }
 
-fn is_terminal(status: &str) -> bool {
+/// 终态：不能再迁出。
+pub fn is_terminal(status: &str) -> bool {
     reachable(status).is_empty()
+}
+
+/// 状态的中文名称（确认卡片文案用）。
+pub fn status_label(status: &str) -> &'static str {
+    match status {
+        "new" => "新加入",
+        "triaging" => "待处理",
+        "shortlisted" => "已入围",
+        "applied" => "已投递",
+        "interviewing" => "面试中",
+        "closed" => "已结束",
+        "skipped" => "已跳过",
+        _ => "未知状态",
+    }
 }
 
 /// 迁移校验：目标必须是合法状态；已有记录只能迁到可达状态（原状态不变视为无操作，用于只改备注）；
@@ -166,10 +182,11 @@ struct Written {
     note_changed: bool,
 }
 
-/// 备注：`None` 保持不变；空白视为清空；超过 [`NOTE_MAX_CHARS`] → 400。
-type Note = Option<Option<String>>;
+/// 备注写法：外层 `None` 保持不变；`Some(None)` 清空；`Some(Some(text))` 改为 text。
+pub type Note = Option<Option<String>>;
 
-fn parse_note(note: Option<&str>) -> Result<Note, AppError> {
+/// 备注参数：`None` 保持不变；空白视为清空；超过 [`NOTE_MAX_CHARS`] 或含控制字符 → 400。
+pub fn parse_note(note: Option<&str>) -> Result<Note, AppError> {
     let Some(note) = note else {
         return Ok(None);
     };
@@ -186,6 +203,76 @@ fn parse_note(note: Option<&str>) -> Result<Note, AppError> {
     Ok(Some(Some(trimmed.to_owned())))
 }
 
+/// 事务内的校验（写入与预览共用）：岗位须属于本方向（否则 404），迁移须合法（[`transition`]）。
+fn locate(
+    conn: &Connection,
+    job_id: i64,
+    project_id: i64,
+    status: &str,
+) -> rusqlite::Result<Result<(JobRow, Option<CandidateRow>), AppError>> {
+    let Some(job) = JobRepo::get(conn, job_id)?.filter(|j| j.project_id == project_id) else {
+        return Ok(Err(AppError::not_found("岗位不存在")));
+    };
+    let current = CandidateRepo::get(conn, project_id, job_id)?;
+    if let Err(e) = transition(current.as_ref().map(|r| r.status.as_str()), status) {
+        return Ok(Err(e));
+    }
+    Ok(Ok((job, current)))
+}
+
+/// [`plan_put`] 的核对结果：将发生的变化（不写入）。
+#[derive(Debug, Clone)]
+pub struct PlannedPut {
+    pub job: JobCard,
+    /// 当前候选状态；尚未加入候选为 `None`。
+    pub current: Option<String>,
+    pub current_note: Option<String>,
+    pub target: String,
+    /// 备注写法：保持不变 / 清空 / 改为。
+    pub note: Note,
+}
+
+impl PlannedPut {
+    /// 状态是否会变化（尚未加入候选视为变化）。
+    pub fn status_changes(&self) -> bool {
+        self.current.as_deref() != Some(self.target.as_str())
+    }
+
+    /// 备注是否会变化（省略备注、或与当前备注相同 → 不变）。
+    pub fn note_changes(&self) -> bool {
+        match &self.note {
+            None => false,
+            Some(next) => next.as_deref() != self.current_note.as_deref(),
+        }
+    }
+}
+
+/// 预览用：按当前库核对岗位归属、迁移合法性与备注写法（MCP `set_candidate_status` 首次调用）；不动任何数据。
+pub async fn plan_put(
+    state: &AppState,
+    job_id: i64,
+    project_id: i64,
+    status: &str,
+    note: Option<&str>,
+) -> Result<PlannedPut, AppError> {
+    let status = status.trim().to_owned();
+    let note = parse_note(note)?;
+    state
+        .db
+        .with_conn(move |c| -> rusqlite::Result<Result<PlannedPut, AppError>> {
+            let (job, current) = match locate(c, job_id, project_id, &status)? {
+                Ok(found) => found,
+                Err(e) => return Ok(Err(e)),
+            };
+            let (current_note, current) = match current {
+                Some(row) => (row.note, Some(row.status)),
+                None => (None, None),
+            };
+            Ok(Ok(PlannedPut { job: job.into(), current, current_note, target: status, note }))
+        })
+        .await?
+}
+
 /// 加入候选 / 更新状态与备注。岗位须属于本方向（否则 404）；状态迁移由 [`transition`] 把关。
 pub async fn put(
     state: &AppState,
@@ -200,13 +287,10 @@ pub async fn put(
     let written = state
         .db
         .with_conn(move |c| -> rusqlite::Result<Result<Written, AppError>> {
-            let Some(job) = JobRepo::get(c, job_id)?.filter(|j| j.project_id == project_id) else {
-                return Ok(Err(AppError::not_found("岗位不存在")));
+            let (job, current) = match locate(c, job_id, project_id, &status)? {
+                Ok(found) => found,
+                Err(e) => return Ok(Err(e)),
             };
-            let current = CandidateRepo::get(c, project_id, job_id)?;
-            if let Err(e) = transition(current.as_ref().map(|r| r.status.as_str()), &status) {
-                return Ok(Err(e));
-            }
             CandidateRepo::upsert_status(c, project_id, job_id, &status, &ts)?;
             let note_changed = match &note {
                 Some(n) => CandidateRepo::set_note(c, project_id, job_id, n.as_deref(), &ts)? > 0,
@@ -331,6 +415,12 @@ mod tests {
             "status 必须是 new / triaging / shortlisted / applied / interviewing / closed / skipped 之一"
         );
         assert_eq!(transition(Some("hired"), "new").unwrap_err().details["reachable"], json!([]));
+        assert!(CANDIDATE_STATUSES.iter().all(|s| is_terminal(s) == ["closed", "skipped"].contains(s)));
+
+        assert_eq!(
+            CANDIDATE_STATUSES.iter().map(|s| status_label(s)).collect::<Vec<_>>(),
+            ["新加入", "待处理", "已入围", "已投递", "面试中", "已结束", "已跳过"]
+        );
     }
 
     #[test]
