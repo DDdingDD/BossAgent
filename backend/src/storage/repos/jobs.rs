@@ -1,7 +1,8 @@
 //! `jobs` 表（ARCH §10.2、PRD F-02-06 / AC-02-6）：按 `(project_id, boss_job_id)` upsert——刷新可变字段，
 //! 保留 `first_seen_at` 与 `is_new`；描述 / 技能 / 福利取更长者；`unknown` 不覆盖已知的 `live_status`。
 //! 同公司 + 同标题 + 同城市的不同 `boss_job_id` 各占一行，`similarity_key` 只作分组提示。
-//! 评分列（`coarse_*` / `fit_level`）随 [`NewJob::coarse`] 每次刷新取最新；`agent_assessment_json` 属于 M2+，这里从不触碰。
+//! 评分列（`coarse_*` / `fit_level`）随 [`NewJob::coarse`] 每次刷新取最新，档案确认后由 [`JobRepo::update_scores`] 全库重评；
+//! `agent_assessment_json` 由 [`JobRepo::update_assessments`] 单独写入，刷新与重评都不触碰。
 //! 列表查询 [`JobRepo::list`] 把 [`JobFilter`] 翻成单表 `WHERE` + 游标条件（排序键 · id），REST 与 MCP 共用。
 
 use std::collections::HashSet;
@@ -13,6 +14,40 @@ use serde_json::Value;
 
 use crate::jobs::normalize::NewJob;
 use crate::jobs::query::{degree_fragments, CursorKey, JobFilter};
+use crate::scoring::coarse::{CoarseInput, CoarseScore};
+
+/// 重评（`profile::rescore`）用的精简行：只有粗评分的输入列与当前评分结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RescoreRow {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub skills: Vec<String>,
+    pub salary_avg: Option<f64>,
+    pub experience: String,
+    pub degree: String,
+    pub coarse_score: Option<f64>,
+    pub coarse_confidence: Option<String>,
+    pub fit_level: Option<String>,
+}
+
+impl RescoreRow {
+    pub fn coarse_input(&self) -> CoarseInput<'_> {
+        CoarseInput {
+            title: &self.title,
+            description: &self.description,
+            skills: &self.skills,
+            salary_avg_k: self.salary_avg,
+            experience: &self.experience,
+            degree: &self.degree,
+        }
+    }
+
+    /// 评分三列是否与另一次结果一致（重评的 `changed` 计数）。
+    pub fn same_scores(&self, score: &CoarseScore) -> bool {
+        self.coarse_score == Some(score.score) && self.coarse_confidence.as_deref() == Some(score.confidence) && self.fit_level.as_deref() == Some(score.fit_level)
+    }
+}
 
 /// 一行岗位（列表与详情共用）。可空文本列读出时已折成空串，JSON 列解析失败按空处理。
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -247,6 +282,78 @@ impl JobRepo {
         )
         .optional()
     }
+
+    /// 一批 id 对应的完整行（候选列表配对用；分块 `IN` 查询，顺序由调用方按 id 重排）；不属于该方向的 id 直接缺席。
+    pub fn list_by_ids(conn: &Connection, project_id: i64, ids: &[i64]) -> rusqlite::Result<Vec<JobRow>> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT {COLS} FROM jobs WHERE project_id = ? AND id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<&dyn rusqlite::ToSql> = vec![&project_id];
+            values.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
+            for row in stmt.query_map(values.as_slice(), row_to_job)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 重评分的分块读取：`after_id` 之后按 `id` 升序的一页精简行（ADR-013 方案 b：档案确认后的全库重评；调用方以上一页最后的 id 续读）。
+    pub fn list_for_rescore(conn: &Connection, project_id: i64, after_id: i64, limit: usize) -> rusqlite::Result<Vec<RescoreRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(title, ''), COALESCE(description, ''), skills_json, salary_avg, COALESCE(experience, ''), \
+             COALESCE(degree, ''), coarse_score, coarse_confidence, fit_level \
+             FROM jobs WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, after_id, limit as i64], |r| {
+            let skills_json: Option<String> = r.get(3)?;
+            Ok(RescoreRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                description: r.get(2)?,
+                skills: parse_json(&skills_json, Vec::new()),
+                salary_avg: r.get(4)?,
+                experience: r.get(5)?,
+                degree: r.get(6)?,
+                coarse_score: r.get(7)?,
+                coarse_confidence: r.get(8)?,
+                fit_level: r.get(9)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// 写回一批重评结果（单事务；只动评分列，不动 `agent_assessment_json`）；返回影响行数。
+    pub fn update_scores(conn: &Connection, project_id: i64, scores: &[(i64, CoarseScore)]) -> rusqlite::Result<usize> {
+        let tx = conn.unchecked_transaction()?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE jobs SET coarse_score = ?2, coarse_reasons_json = ?3, coarse_confidence = ?4, fit_level = ?5 \
+                 WHERE project_id = ?1 AND id = ?6",
+            )?;
+            for (id, score) in scores {
+                changed += stmt.execute(params![project_id, score.score, json_text(&score.explain_json()), score.confidence, score.fit_level, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// 写入一批 Agent 评估（单事务；只动 `agent_assessment_json`）；返回影响行数。
+    pub fn update_assessments(conn: &Connection, project_id: i64, assessments: &[(i64, Value)]) -> rusqlite::Result<usize> {
+        let tx = conn.unchecked_transaction()?;
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare("UPDATE jobs SET agent_assessment_json = ?2 WHERE project_id = ?1 AND id = ?3")?;
+            for (id, assessment) in assessments {
+                changed += stmt.execute(params![project_id, json_text(assessment), id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
 }
 
 /// 把筛选条件拼成 `WHERE` 子句与绑定值（`?N` 显式编号）。所有文本值都是参数，SQL 文本里只有列名与静态片段。
@@ -402,6 +509,7 @@ mod tests {
     use super::*;
     use crate::jobs::config::CollectionConfig;
     use crate::jobs::normalize::normalize;
+    use crate::scoring::coarse::CoarseScorer;
     use crate::storage::Db;
     use crate::storage::repos::projects::ProjectRepo;
     use crate::tasks::sidecar::{Brand, Hr, JobItem, LiveStatus};
@@ -589,6 +697,74 @@ mod tests {
             // 方向隔离
             assert!(JobRepo::boss_ids(c, 2, 10)?.is_empty());
             assert_eq!(EXISTING_CAP, 5000);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rescore_round_trip_and_assessments_leave_each_other_alone() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            seed_projects(c)?;
+            JobRepo::upsert_batch(c, 1, &[new_job("a", "Rust 开发", "某公司", 120), new_job("b", "Go 开发", "某公司", 120)], T1)?;
+            let (a, b) = (JobRepo::get_by_boss_id(c, 1, "a")?.unwrap().id, JobRepo::get_by_boss_id(c, 1, "b")?.unwrap().id);
+
+            // 分块读取：精简行 + 粗评分输入
+            let page = JobRepo::list_for_rescore(c, 1, 0, 10)?;
+            assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [a, b]);
+            let first = &page[0];
+            assert_eq!((first.title.as_str(), first.salary_avg, first.experience.as_str(), first.degree.as_str()), ("Rust 开发", Some(23.3), "3-5年", "本科"));
+            assert_eq!(
+                (first.skills.clone(), first.coarse_score, first.coarse_confidence.as_deref(), first.fit_level.as_deref()),
+                (vec!["Rust".to_owned(), "Tokio".to_owned()], Some(1.0), Some("low"), Some("低相关"))
+            );
+            let input = first.coarse_input();
+            assert_eq!((input.title, input.salary_avg_k, input.skills.len(), input.description.chars().count()), ("Rust 开发", Some(23.3), 2, 120));
+            assert_eq!(JobRepo::list_for_rescore(c, 1, a, 10)?.iter().map(|r| r.id).collect::<Vec<_>>(), [b]);
+            assert!(JobRepo::list_for_rescore(c, 1, b, 10)?.is_empty());
+            assert!(JobRepo::list_for_rescore(c, 2, 0, 10)?.is_empty());
+            assert_eq!(JobRepo::list_for_rescore(c, 1, 0, 1)?.len(), 1);
+
+            // 用带关键词的配置重评：changed 按「三列是否变化」计
+            let cfg = rust_cfg();
+            let scorer = CoarseScorer::new(&cfg.keywords, cfg.min_salary, None);
+            let rescored: Vec<(i64, CoarseScore)> = page.iter().map(|r| (r.id, scorer.score(&r.coarse_input()))).collect();
+            let before: Vec<bool> = page.iter().zip(&rescored).map(|(r, (_, s))| r.same_scores(s)).collect();
+            assert_eq!(before, [false, false]);
+            assert_eq!(JobRepo::update_scores(c, 2, &rescored)?, 0);
+            assert_eq!(JobRepo::update_scores(c, 1, &rescored)?, 2);
+            let a_row = JobRepo::get(c, a)?.unwrap();
+            assert_eq!((a_row.coarse_score, a_row.fit_level.as_deref()), (Some(5.0), Some("优先查看")));
+            assert_eq!(a_row.coarse_reasons["matched_terms"], json!(["Rust"]));
+            let page = JobRepo::list_for_rescore(c, 1, 0, 10)?;
+            assert!(page.iter().zip(&rescored).all(|(r, (_, s))| r.same_scores(s)));
+            assert_eq!(JobRepo::update_scores(c, 1, &[])?, 0);
+
+            // 评估单独写入；只影响本方向存在的岗位
+            assert_eq!(JobRepo::update_assessments(c, 1, &[(a, json!({ "verdict": "recommend" })), (999, json!({}))])?, 1);
+            assert_eq!(JobRepo::get(c, a)?.unwrap().agent_assessment, Some(json!({ "verdict": "recommend" })));
+            assert!(JobRepo::get(c, b)?.unwrap().agent_assessment.is_none());
+            assert_eq!(JobRepo::update_assessments(c, 2, &[(a, json!({}))])?, 0);
+
+            // 再刷新 / 再重评都不碰评估
+            JobRepo::upsert_batch(c, 1, &[new_job("a", "Rust 开发", "某公司", 130)], T2)?;
+            assert_eq!(JobRepo::get(c, a)?.unwrap().agent_assessment, Some(json!({ "verdict": "recommend" })));
+            let page = JobRepo::list_for_rescore(c, 1, 0, 10)?;
+            let again: Vec<(i64, CoarseScore)> = page.iter().map(|r| (r.id, scorer.score(&r.coarse_input()))).collect();
+            assert_eq!(JobRepo::update_scores(c, 1, &again)?, 2);
+            assert_eq!(JobRepo::get(c, a)?.unwrap().agent_assessment, Some(json!({ "verdict": "recommend" })));
+
+            // list_by_ids：缺席的 id 不补位；方向隔离；跨分块也能取全
+            let rows = JobRepo::list_by_ids(c, 1, &[b, 999, a])?;
+            assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [a, b]);
+            assert!(JobRepo::list_by_ids(c, 2, &[a])?.is_empty());
+            assert!(JobRepo::list_by_ids(c, 1, &[])?.is_empty());
+            let many: Vec<NewJob> = (0..IN_CHUNK + 5).map(|i| new_job(&format!("j{i}"), "Rust", "某公司", 120)).collect();
+            JobRepo::upsert_batch(c, 1, &many, T2)?;
+            let ids: Vec<i64> = JobRepo::list_for_rescore(c, 1, 0, 10_000)?.iter().map(|r| r.id).collect();
+            assert!(ids.len() > IN_CHUNK);
+            assert_eq!(JobRepo::list_by_ids(c, 1, &ids)?.len(), ids.len());
             Ok(())
         })
         .unwrap();
