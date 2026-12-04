@@ -1,19 +1,20 @@
 // 岗位库页面（PRD F-06-01）：筛选栏 + 列表（游标翻页）+ 详情抽屉（JobDrawer）。
-// 数据：GET /api/jobs（筛选 / 排序 / cursor）；`/ws/agent` 的 jobs.updated 在采集每批入库后到达——
-// 节流刷新首页并校准已加载列表（mergeFresh），顶栏显示最近入库统计（ARCH §5「UI 以 jobs.updated 提示评分已更新」）。
+// 数据：GET /api/jobs（筛选 / 排序 / cursor）；`/ws/agent` 的 jobs.updated 在采集每批入库 / 档案重评 / 候选与评估写入后到达——
+// 节流刷新首页并校准已加载列表（mergeFresh），顶栏按原因显示最近一次更新（ARCH §5「UI 以 jobs.updated 提示评分已更新」）。
 // 顶栏入口（F-02-01/03/05）：登录态徽章 → LoginDialog；「采集配置」→ CollectionConfigForm；「启动采集」；
-// 最近一次采集留下断点快照时出现「继续处理未入库岗位」。「分析新增」预填消息属于 M2。
+// 最近一次采集留下断点快照时出现「继续处理未入库岗位」。「分析新增」（F-05-03）把提示预填到对话输入框，由用户发送。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ListRestart, LoaderCircle, Play, RefreshCw, RotateCcw, Search, SlidersHorizontal, UserRoundCheck, X } from 'lucide-react';
+import { ListRestart, LoaderCircle, Play, RefreshCw, RotateCcw, Search, SlidersHorizontal, Sparkles, UserRoundCheck, X } from 'lucide-react';
 import { ApiError, api, errorMessage } from '../api';
+import type { TranslateFn } from '../agent/ready';
 import { CollectionConfigForm } from '../components/CollectionConfigForm';
 import { JobDrawer } from '../components/JobDrawer';
 import { LoginDialog } from '../components/LoginDialog';
 import { PageHeader } from '../components/PageHeader';
 import { LoginStatusBadge } from '../components/StatusBadge';
-import type { useAgentStream } from '../hooks/useAgentStream';
+import type { JobsUpdated, useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
 import { isTerminal, type TaskStream } from '../hooks/useTaskStream';
 import { brandText, formatScore, locationText, scoreTone } from '../jobs/display';
@@ -42,6 +43,10 @@ interface JobsProps {
   tasks: TaskStream;
   onNotice: (message: string) => void;
   onOpenSettings: () => void;
+  /** 「分析新增」：切到对话页并预填消息（只预填，不自动发送）。 */
+  onOpenChat: (text: string) => void;
+  /** 抽屉里点击评估的 `[P-n]` 引用：切到档案页定位。 */
+  onProfileRef: (id: number) => void;
 }
 
 /** 筛选变化后防抖，避免关键词每敲一键发一次请求。 */
@@ -49,13 +54,29 @@ const FILTER_DEBOUNCE_MS = 300;
 /** 采集时每批入库都发 jobs.updated：首页刷新按此节流（尾沿触发，最后一批不会丢）。 */
 const REFRESH_THROTTLE_MS = 3000;
 
+/** 顶栏常驻提示：按 jobs.updated 的原因给出文案（采集入库 / 档案重评 / 候选 / 评估）。 */
+function updatedChipText(event: JobsUpdated, t: TranslateFn): string {
+  switch (event.reason) {
+    case 'collection':
+      return t('jobs.ingested', { inserted: event.inserted, updated: event.updated });
+    case 'rescore':
+      return t('jobs.rescored', { n: event.updated });
+    case 'candidate':
+      return t('jobs.candidate.updated');
+    case 'assessment':
+      return t('jobs.updatedAssessment', { n: event.updated });
+    default:
+      return t('jobs.updatedGeneric');
+  }
+}
+
 const INPUT = 'rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink';
 const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1.5 text-ink';
 const CHIP = 'rounded-full border border-border bg-canvas px-1.5 py-0 text-xs text-ink-3';
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
 const PRIMARY = 'inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-50';
 
-export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: JobsProps) {
+export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpenChat, onProfileRef }: JobsProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
   const current = projects.current;
@@ -288,10 +309,11 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: Jobs
     <div className="flex h-full flex-col">
       <PageHeader title={t('jobs.title')}>
         {jobsUpdated ? (
-          <span className="rounded-full bg-ok-soft px-2 py-0.5 text-xs text-ok">
-            {jobsUpdated.reason === 'collection'
-              ? t('jobs.ingested', { inserted: jobsUpdated.inserted, updated: jobsUpdated.updated })
-              : t('jobs.updatedGeneric')}
+          <span
+            className={`rounded-full px-2 py-0.5 text-xs ${jobsUpdated.reason === 'collection' ? 'bg-ok-soft text-ok' : 'bg-accent-soft text-accent'}`}
+            title={t('jobs.updatedHint')}
+          >
+            {updatedChipText(jobsUpdated, (key, options) => t(key, options))}
           </span>
         ) : null}
         <span className="text-xs text-ink-3">{loading ? t('common.loading') : t('jobs.total', { total })}</span>
@@ -334,6 +356,10 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: Jobs
           {starting === 'collect' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
           {t('collection.start')}
         </button>
+        <button type="button" onClick={() => onOpenChat(t('jobs.analyzeNewPrompt'))} className={BUTTON} title={t('jobs.analyzeNewHint')}>
+          <Sparkles className="h-3.5 w-3.5" />
+          {t('jobs.analyzeNew')}
+        </button>
       </PageHeader>
       {actionError ? (
         <div className="mx-4 mt-2 flex items-start gap-2 rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">
@@ -367,7 +393,9 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: Jobs
             onLoadMore={() => void loadMore()}
           />
         </div>
-        {selectedId !== null ? <JobDrawer jobId={selectedId} projectId={projectId} onClose={() => setSelectedId(null)} onViewed={markViewed} onNotice={onNotice} /> : null}
+        {selectedId !== null ? (
+          <JobDrawer jobId={selectedId} projectId={projectId} onClose={() => setSelectedId(null)} onViewed={markViewed} onNotice={onNotice} onProfileRef={onProfileRef} />
+        ) : null}
       </div>
       {loginOpen ? (
         <LoginDialog

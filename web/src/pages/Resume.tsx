@@ -2,11 +2,13 @@
 // 列表数据走 useProfile（状态 Tab + 类型筛选 + 游标翻页，`profile.updated` 到达时重拉）；写操作全部走 REST，结果经全局提示反馈。
 // 解析触发（F-03-02）：上传成功 → 登记到 App 级待解析，Pi 就绪后 App 自动发送 /skill:resume-match；
 // 未自动发出时这里显示「开始解析」；「生成求职画像」发送同一技能的流程 B。
+// 定位（对话里点击 `[P-n]`）：读取该项 → 切到它的状态 Tab、清空类型筛选，并把它固定在列表顶部（不受翻页影响）；
+// 项已被合并 / 拆分删除时只提示，不阻断（ARCH §13）。
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FileText, LoaderCircle, Plus, RefreshCw, Sparkles } from 'lucide-react';
-import { api, errorMessage } from '../api';
+import { ApiError, api, errorMessage } from '../api';
 import { Modal } from '../components/Modal';
 import { PageHeader } from '../components/PageHeader';
 import { ProfileItemList, type CardActions } from '../components/profile/ProfileItemList';
@@ -33,13 +35,16 @@ interface ResumeProps {
   onParseRequested: (resume: ResumeView) => void;
   /** 「开始解析」：立即向 Agent 发送解析命令。 */
   onParseNow: () => void;
+  /** 要定位的档案项 id（对话里点击 `[P-n]`）；读取完成后经 onFocusHandled 清除。 */
+  focusItemId: number | null;
+  onFocusHandled: () => void;
 }
 
 function yearsText(years: number): string {
   return Number.isInteger(years) ? String(years) : years.toFixed(1);
 }
 
-export function Resume({ projects, stream, onNotice, pendingParse, parseSending, onParseRequested, onParseNow }: ResumeProps) {
+export function Resume({ projects, stream, onNotice, pendingParse, parseSending, onParseRequested, onParseNow, focusItemId, onFocusHandled }: ResumeProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
   const agentStatus = stream.snapshot?.status ?? 'idle';
@@ -60,6 +65,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
   const [summary, setSummary] = useState<ProfileSummaryView | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryNonce, setSummaryNonce] = useState(0);
+  const [focusedItem, setFocusedItem] = useState<ProfileItem | null>(null);
   const updatedSeq = stream.profileUpdated?.seq ?? null;
   const list = useProfile(projectId, { status: tab, kind }, updatedSeq);
 
@@ -114,15 +120,58 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
     };
   }, [projectId, updatedSeq, summaryNonce]);
 
-  // 换方向：勾选 / 编辑器 / 抽屉 / 二次确认都只对旧方向有意义
+  // 换方向：勾选 / 编辑器 / 抽屉 / 二次确认 / 定位都只对旧方向有意义
   useEffect(() => {
     setSelected([]);
     setEditor(null);
     setViewer(null);
     setConfirmAllOpen(false);
+    setFocusedItem(null);
   }, [projectId]);
 
+  /** 对话里点击 `[P-n]`：读取该项，切到它的状态 Tab 并清空类型筛选，固定在列表顶部。 */
+  useEffect(() => {
+    if (focusItemId === null || projectId === null) return undefined;
+    let cancelled = false;
+    api.profile
+      .get(focusItemId, projectId)
+      .then((item) => {
+        if (cancelled) return;
+        setTab(item.status);
+        setKind('');
+        setSelected([]);
+        setFocusedItem(item);
+        onFocusHandled();
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setFocusedItem(null);
+        onNotice(
+          e instanceof ApiError && e.code === 'NOT_FOUND'
+            ? t('resume.focus.missing', { ref: `[P-${focusItemId}]` })
+            : t('resume.actions.failed', { message: errorMessage(e) }),
+        );
+        onFocusHandled();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [focusItemId, projectId, onFocusHandled, onNotice, t]);
+
   const reloadResumes = useCallback(() => setResumesNonce((n) => n + 1), []);
+
+  /** 定位卡片在本页被操作（确认 / 编辑 / 合并 / 拆分）后重读；项已被删除则撤下卡片。 */
+  const refreshFocused = useCallback(
+    async (id: number) => {
+      if (projectId === null) return;
+      try {
+        setFocusedItem(await api.profile.get(id, projectId));
+      } catch {
+        setFocusedItem(null);
+      }
+    },
+    [projectId],
+  );
 
   if (projectId === null) {
     return (
@@ -148,6 +197,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
       onNotice(done);
       setSelected((prev) => prev.filter((id) => !ids.includes(id)));
       list.reload();
+      if (focusedItem && ids.includes(focusedItem.id)) await refreshFocused(focusedItem.id);
     } catch (e) {
       onNotice(t('resume.actions.failed', { message: errorMessage(e) }));
     } finally {
@@ -234,6 +284,8 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
     setSelected([]);
     onNotice(message);
     list.reload();
+    // 编辑 / 合并 / 拆分可能改到或删掉定位卡片对应的那一项
+    if (focusedItem) void refreshFocused(focusedItem.id);
   };
 
   const card: CardActions = {
@@ -366,6 +418,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
             onConfirmAll={() => setConfirmAllOpen(true)}
             busyIds={busyIds}
             card={card}
+            pinned={focusedItem ? { item: focusedItem, onDismiss: () => setFocusedItem(null) } : null}
           />
         </div>
 

@@ -19,9 +19,14 @@ interface ChatProps {
   projects: ReturnType<typeof useProjects>;
   onOpenSettings: () => void;
   onNotice: (message: string) => void;
+  /** 其他页面预填到输入框的消息（只预填，不自动发送）。 */
+  draft: string | null;
+  onDraftConsumed: () => void;
+  /** 点击助手消息里的 `[P-n]` 引用：切到档案页定位。 */
+  onProfileRef: (id: number) => void;
 }
 
-export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) {
+export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraftConsumed, onProfileRef }: ChatProps) {
   const { t } = useTranslation();
   const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
   const status = snapshot?.status ?? 'idle';
@@ -224,7 +229,7 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
       ) : null}
 
       <div className="min-h-0 flex-1">
-        <MessageList messages={messages} pendingMessage={pendingMessage} toolRuns={toolRuns} emptyText={t('chat.empty')} />
+        <MessageList messages={messages} pendingMessage={pendingMessage} toolRuns={toolRuns} emptyText={t('chat.empty')} onProfileRef={onProfileRef} />
       </div>
 
       {pendingTickets.length > 0 ? (
@@ -249,6 +254,8 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
           placeholder={placeholder}
           streaming={status === 'streaming'}
           commands={commands}
+          draft={draft}
+          onDraftConsumed={onDraftConsumed}
           onSend={(text) => void send(text)}
           onStop={() => api.agent.abort().catch((e) => setError(errorMessage(e)))}
         />

@@ -1,12 +1,13 @@
 // 岗位详情抽屉（PRD F-06-02）：岗位页内右侧面板，读取 GET /api/jobs/:id（读取即清零 is_new）。
-// 展示 JD / 公司 / HR / 粗评分与理由 / 福利 + 「在 BOSS 直聘查看」外链；M2 加入 Agent 评估区与候选区
-// （加入候选 / 可达状态下拉 / 备注 / 移出候选，写操作走 REST，成功后就地重拉详情）；
+// 展示 JD / 公司 / HR / 粗评分与理由 / 福利 + 「在 BOSS 直聘查看」外链；M2 加入 Agent 评估区（已覆盖的 `[P-n]` 可点击定位）
+// 与候选区（加入候选 / 可达状态下拉 / 备注 / 移出候选，写操作走 REST，成功后就地重拉详情）；
 // 简历、面试、沟通等入口在后续里程碑接入——不放空按钮。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, LoaderCircle, UserPlus, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
+import { parseProfileRef } from '../agent/profileRefs';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
 import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
 import type { AgentAssessment, CoarseReasons, JobDetail } from '../types';
@@ -20,6 +21,8 @@ interface JobDrawerProps {
   onViewed: (id: number) => void;
   /** 候选写入结果的全局提示。 */
   onNotice: (message: string) => void;
+  /** 点击评估里的 `[P-n]` 引用：切到档案页定位。 */
+  onProfileRef?: (id: number) => void;
 }
 
 const GATE_TONE = {
@@ -49,7 +52,7 @@ const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border b
 const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text-ink disabled:opacity-50';
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
 
-export function JobDrawer({ jobId, projectId, onClose, onViewed, onNotice }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, onClose, onViewed, onNotice, onProfileRef }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -123,7 +126,7 @@ export function JobDrawer({ jobId, projectId, onClose, onViewed, onNotice }: Job
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">{t('jobs.drawer.loadFailed', { message: error })}</div> : null}
-        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} /> : null}
+        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} /> : null}
       </div>
     </aside>
   );
@@ -135,9 +138,10 @@ interface DrawerBodyProps {
   /** 候选写入后重拉详情。 */
   onChanged: () => Promise<void>;
   onNotice: (message: string) => void;
+  onProfileRef?: (id: number) => void;
 }
 
-function DrawerBody({ job, projectId, onChanged, onNotice }: DrawerBodyProps) {
+function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef }: DrawerBodyProps) {
   const { t } = useTranslation();
   const reasons = job.coarse_reasons;
   const brand = brandText(job.brand);
@@ -182,7 +186,7 @@ function DrawerBody({ job, projectId, onChanged, onNotice }: DrawerBodyProps) {
       <section>
         <h3 className={SECTION}>{t('jobs.drawer.assessment')}</h3>
         {job.agent_assessment ? (
-          <AssessmentCard assessment={job.agent_assessment} />
+          <AssessmentCard assessment={job.agent_assessment} onProfileRef={onProfileRef} />
         ) : (
           <p className="mt-2 text-sm text-ink-3">{t('jobs.assessment.empty')}</p>
         )}
@@ -233,8 +237,8 @@ function DrawerBody({ job, projectId, onChanged, onNotice }: DrawerBodyProps) {
   );
 }
 
-/** Agent 评估（PRD F-05-01 / F-05-04）：结论徽标 · 模型 · 时间；理由 / 已覆盖档案项 / 待确认 / 缺口 / 风险。 */
-function AssessmentCard({ assessment }: { assessment: AgentAssessment }) {
+/** Agent 评估（PRD F-05-01 / F-05-04）：结论徽标 · 模型 · 时间；理由 / 已覆盖档案项（可点击定位）/ 待确认 / 缺口 / 风险。 */
+function AssessmentCard({ assessment, onProfileRef }: { assessment: AgentAssessment; onProfileRef?: (id: number) => void }) {
   const { t } = useTranslation();
   const verdict = assessment.verdict;
   return (
@@ -251,11 +255,25 @@ function AssessmentCard({ assessment }: { assessment: AgentAssessment }) {
         <div className="mt-2">
           <div className="text-xs text-ink-3">{t('jobs.assessment.covered')}</div>
           <div className="mt-1 flex flex-wrap gap-1">
-            {assessment.covered.map((ref) => (
-              <span key={ref} className="font-mono text-xs text-accent">
-                {ref}
-              </span>
-            ))}
+            {assessment.covered.map((ref, index) => {
+              // 引用是字符串：只有严格的 `[P-n]` 才可点击（项已被合并 / 删除时由档案页提示）
+              const id = parseProfileRef(ref);
+              return onProfileRef && id !== null ? (
+                <button
+                  key={`${ref}-${index}`}
+                  type="button"
+                  onClick={() => onProfileRef(id)}
+                  title={t('resume.focus.locate')}
+                  className="rounded font-mono text-xs text-accent hover:bg-accent-soft hover:text-accent-hover"
+                >
+                  {ref}
+                </button>
+              ) : (
+                <span key={`${ref}-${index}`} className="font-mono text-xs text-accent">
+                  {ref}
+                </span>
+              );
+            })}
           </div>
         </div>
       ) : null}

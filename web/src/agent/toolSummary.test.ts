@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import type { TranslateFn } from './ready';
+import { displayToolName, toolBaseName, toolSummary } from './toolSummary';
+
+/** 测试用翻译：返回键 + 插值，便于断言选了哪条文案；defaultValue 只是兜底，不参与输出（与 i18next 一致）。 */
+const t: TranslateFn = (key, options) => {
+  if (!options) return key;
+  const { defaultValue: _default, ...rest } = options;
+  return Object.keys(rest).length === 0 ? key : `${key} ${JSON.stringify(rest)}`;
+};
+
+const preview = (title: string) => ({
+  ok: false,
+  code: 'CONFIRMATION_REQUIRED',
+  details: { requiresConfirmation: true, confirmationId: 'c1', preview: { action: 'x', title, target: {}, params: {}, impact: '', warnings: [] } },
+});
+
+describe('tool names', () => {
+  it('strips the MCP prefix', () => {
+    expect(toolBaseName('mcp__bossagent__get_profile')).toBe('get_profile');
+    expect(toolBaseName('get_profile')).toBe('get_profile');
+    expect(displayToolName('mcp__bossagent__get_profile')).toBe('bossagent · get_profile');
+    expect(displayToolName('read')).toBe('read');
+  });
+});
+
+describe('toolSummary', () => {
+  it('uses the server preview title while confirmation is pending', () => {
+    const envelope = preview('解析简历档案 → 新增 12 项');
+    expect(toolSummary({ toolName: 'mcp__bossagent__upsert_profile_items', status: 'done', envelope }, t)).toBe('解析简历档案 → 新增 12 项');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_job_assessments', status: 'done', envelope: preview('保存岗位评估 × 3') }, t)).toBe('保存岗位评估 × 3');
+  });
+
+  it('summarises upsert results by created + updated', () => {
+    const envelope = { ok: true, data: { created: [{ id: 1 }, { id: 2 }], updated: [{ id: 3 }], skipped: [4], rejected: [], counts: {} } };
+    expect(toolSummary({ toolName: 'mcp__bossagent__upsert_profile_items', status: 'done', envelope }, t)).toBe('tool.summary.upsertDone {"n":3}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__upsert_profile_items', status: 'running', args: { items: [{}, {}] } }, t)).toBeNull();
+  });
+
+  it('counts confirmed items and assessments after execution', () => {
+    expect(toolSummary({ toolName: 'mcp__bossagent__confirm_profile_items', status: 'done', envelope: { ok: true, data: { confirmed: 2, counts: {} } } }, t)).toBe('tool.summary.confirmDone {"n":2}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_job_assessments', status: 'running', args: { assessments: [{}, {}, {}] } }, t)).toBe('tool.summary.saveAssessments {"n":3}');
+    // 被拒的项不计入写入条数
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_job_assessments', status: 'done', envelope: { ok: true, data: { saved: [1], rejected: [{ index: 1 }] } } }, t)).toBe('tool.summary.saveAssessments {"n":1}');
+  });
+
+  it('describes read tools by version / count', () => {
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume', status: 'running', args: { version: 2 } }, t)).toBe('tool.summary.getResumeVersion {"version":2}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume', status: 'done', envelope: { ok: true, data: { resume: { version: 3 }, text: '…' } } }, t)).toBe('tool.summary.getResumeVersion {"version":3}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume', status: 'done', envelope: { ok: true, data: { id: 1, version: 1 } } }, t)).toBe('tool.summary.getResumeVersion {"version":1}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume', status: 'running' }, t)).toBe('tool.summary.getResume');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_profile', status: 'done', envelope: { ok: true, data: { items: [{}, {}], next_cursor: null, counts: {} } } }, t)).toBe('tool.summary.getProfileCount {"n":2}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_profile', status: 'running' }, t)).toBe('tool.summary.getProfile');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_candidates', status: 'done', envelope: { ok: true, data: { items: [{}], next_cursor: null, total: 1 } } }, t)).toBe('tool.summary.listCandidatesCount {"n":1}');
+  });
+
+  it('names the candidate status with the localized label', () => {
+    expect(toolSummary({ toolName: 'mcp__bossagent__set_candidate_status', status: 'running', args: { job_id: 5, status: 'shortlisted' } }, t)).toBe('tool.summary.setCandidate {"status":"jobs.candidate.status.shortlisted"}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__set_candidate_status', status: 'done', envelope: { ok: true, data: { id: 5, status: 'applied' } } }, t)).toBe('tool.summary.setCandidate {"status":"jobs.candidate.status.applied"}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__set_candidate_status', status: 'done' }, t)).toBeNull();
+  });
+
+  it('returns nothing for other tools and for failures', () => {
+    expect(toolSummary({ toolName: 'mcp__bossagent__search_jobs', status: 'done', envelope: { ok: true, data: { items: [] } } }, t)).toBeNull();
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_profile', status: 'error', envelope: { ok: false, message: 'x' } }, t)).toBeNull();
+    expect(toolSummary({ toolName: 'read', status: 'running' }, t)).toBeNull();
+  });
+});

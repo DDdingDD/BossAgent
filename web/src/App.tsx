@@ -1,6 +1,8 @@
 // 应用外壳：侧栏（品牌 / 导航 / 方向切换 / 会话列表 / 日志入口）+ 页面区域 + 任务面板 + 全局提示。
 // 数据钩子在此提升：方向决定 Agent WS 绑定（?project_id=），设置决定主题与语言；
 // 任务流 `/ws/tasks` 是全局通道，切方向不重连（AC-02-10）。
+// 页面间交接状态也在此提升（每次只挂载当前页面）：岗位页「分析新增」→ 对话输入框草稿；
+// 对话 / 岗位抽屉点击 `[P-n]` → 档案页定位项；档案重评结果的全局提示。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -11,6 +13,7 @@ import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SessionList } from './components/SessionList';
 import { TaskPanel } from './components/TaskPanel';
 import { useAgentStream } from './hooks/useAgentStream';
+import type { JobsUpdated } from './hooks/useAgentStream';
 import { useProjects } from './hooks/useProjects';
 import { useSettings } from './hooks/useSettings';
 import { useTaskStream } from './hooks/useTaskStream';
@@ -90,6 +93,31 @@ export function App() {
     [projects.projectId],
   );
 
+  // 岗位页「分析新增」预填到对话输入框的消息：ChatInput 挂载后取走即清空
+  const [draft, setDraft] = useState<string | null>(null);
+  const openChatWith = useCallback((text: string) => {
+    setPage('chat');
+    setDraft(text);
+  }, []);
+  const onDraftConsumed = useCallback(() => setDraft(null), []);
+
+  // 对话消息 / 岗位抽屉里点击 `[P-n]`：切到档案页定位该项（档案页取到后即清空）
+  const [focusItemId, setFocusItemId] = useState<number | null>(null);
+  const focusProfileItemId = useCallback((id: number) => {
+    setFocusItemId(id);
+    setPage('resume');
+  }, []);
+  const onFocusHandled = useCallback(() => setFocusItemId(null), []);
+
+  // 档案确认 / 拒绝后的全库重评（ADR-013）：结果与当前页面无关，全局提示一次（岗位页另有顶栏常驻提示）
+  const jobsUpdated = stream.jobsUpdated;
+  const noticedRescoreRef = useRef<JobsUpdated | null>(null);
+  useEffect(() => {
+    if (!jobsUpdated || jobsUpdated.reason !== 'rescore' || jobsUpdated === noticedRescoreRef.current) return;
+    noticedRescoreRef.current = jobsUpdated;
+    onNotice(t('jobs.rescored', { n: jobsUpdated.updated }));
+  }, [jobsUpdated, onNotice, t]);
+
   // 全局提示 4 秒后自动消失
   useEffect(() => {
     if (!notice) return undefined;
@@ -154,9 +182,21 @@ export function App() {
           </div>
         ) : null}
         <div className="min-h-0 flex-1">
-          {page === 'chat' ? <Chat stream={stream} projects={projects} onOpenSettings={() => setPage('settings')} onNotice={onNotice} /> : null}
+          {page === 'chat' ? (
+            <Chat
+              stream={stream}
+              projects={projects}
+              onOpenSettings={() => setPage('settings')}
+              onNotice={onNotice}
+              draft={draft}
+              onDraftConsumed={onDraftConsumed}
+              onProfileRef={focusProfileItemId}
+            />
+          ) : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
-          {page === 'jobs' ? <Jobs projects={projects} stream={stream} tasks={tasks} onNotice={onNotice} onOpenSettings={() => setPage('settings')} /> : null}
+          {page === 'jobs' ? (
+            <Jobs projects={projects} stream={stream} tasks={tasks} onNotice={onNotice} onOpenSettings={() => setPage('settings')} onOpenChat={openChatWith} onProfileRef={focusProfileItemId} />
+          ) : null}
           {page === 'resume' ? (
             <Resume
               projects={projects}
@@ -166,6 +206,8 @@ export function App() {
               parseSending={parseSending}
               onParseRequested={requestParse}
               onParseNow={() => void sendParse()}
+              focusItemId={focusItemId}
+              onFocusHandled={onFocusHandled}
             />
           ) : null}
           {page === 'interviews' ? <Interviews /> : null}

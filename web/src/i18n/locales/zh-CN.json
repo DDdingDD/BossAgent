@@ -108,6 +108,12 @@
     "noMore": "已全部加载",
     "ingested": "入库 +{{inserted}} · 更新 {{updated}}",
     "updatedGeneric": "岗位库已更新",
+    "updatedHint": "岗位库最近一次更新：采集入库、档案重评或候选 / 评估写入后列表自动刷新",
+    "analyzeNew": "分析新增",
+    "analyzeNewHint": "让 Agent 分析尚未评估的新岗位（预填到对话，发送前可修改）",
+    "analyzeNewPrompt": "分析新增岗位：按 resume-match 流程 C 处理岗位库里 is_new 为 true 的岗位，每批 ≤ 20 条，逐条给出结论 / 理由 / 缺口（引用档案只用 [P-n]），最后保存评估。",
+    "rescored": "档案已更新，{{n}} 条岗位已重新评分",
+    "updatedAssessment": "已保存 {{n}} 条岗位评估",
     "new": "新岗位",
     "unscored": "未评分",
     "scoreAtLeast": "≥ {{n}} 分",
@@ -377,7 +383,9 @@
       "confirm": "确认",
       "reject": "拒绝",
       "restore": "恢复为待确认",
-      "split": "拆分"
+      "split": "拆分",
+      "focused": "定位到的档案项",
+      "dismissFocus": "取消定位"
     },
     "editor": {
       "createTitle": "手动新增档案项",
@@ -415,6 +423,10 @@
       "rejectDone": "已拒绝 {{n}} 项",
       "restoreDone": "已恢复为待确认",
       "failed": "操作失败：{{message}}"
+    },
+    "focus": {
+      "missing": "{{ref}} 已被合并或删除，无法定位",
+      "locate": "点击在档案页定位"
     },
     "textDrawer": {
       "title": "简历原文 v{{version}}",
@@ -470,7 +482,19 @@
     "result": "结果",
     "duration": "{{ms}} ms",
     "needsConfirmation": "需要你确认后才会执行",
-    "truncated": "内容超过 20 KB，已截断显示。"
+    "truncated": "内容超过 20 KB，已截断显示。",
+    "summary": {
+      "upsertDone": "解析简历档案 → 写入 {{n}} 项待确认档案",
+      "confirmDone": "确认档案项 × {{n}}",
+      "getResume": "读取简历",
+      "getResumeVersion": "读取简历 v{{version}}",
+      "getProfile": "读取已确认档案",
+      "getProfileCount": "读取已确认档案 · {{n}} 项",
+      "listCandidates": "读取候选列表",
+      "listCandidatesCount": "读取候选列表 · {{n}} 条",
+      "setCandidate": "候选状态 → {{status}}",
+      "saveAssessments": "保存岗位评估 × {{n}}"
+    }
   },
   "message": {
     "thinking": "思考过程",

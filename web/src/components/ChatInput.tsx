@@ -1,4 +1,5 @@
 // 聊天输入框：Enter 发送 / Shift+Enter 换行；流式中变为"停止"；输入 `/` 时弹出斜杠命令（F-04-06）。
+// 外部草稿（岗位页「分析新增」等入口）只预填到输入框并聚焦，由用户确认后再发送。
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
@@ -15,15 +16,26 @@ interface ChatInputProps {
   placeholder: string;
   streaming: boolean;
   commands: SlashCommand[];
+  /** 其他页面预填的消息；填入后经 onDraftConsumed 清除。 */
+  draft: string | null;
+  onDraftConsumed: () => void;
   onSend: (text: string) => void;
   onStop: () => void;
 }
 
-export function ChatInput({ disabled, placeholder, streaming, commands, onSend, onStop }: ChatInputProps) {
+export function ChatInput({ disabled, placeholder, streaming, commands, draft, onDraftConsumed, onSend, onStop }: ChatInputProps) {
   const { t } = useTranslation();
   const [value, setValue] = useState('');
   const [cursor, setCursor] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // 外部草稿只消费一次：填入并聚焦，不覆盖用户已经开始输入的内容之外的状态
+  useEffect(() => {
+    if (draft === null) return;
+    setValue(draft);
+    onDraftConsumed();
+    textareaRef.current?.focus();
+  }, [draft, onDraftConsumed]);
 
   // 输入 `/xxx`（尚未输入空格）时匹配命令
   const matches = useMemo(() => {

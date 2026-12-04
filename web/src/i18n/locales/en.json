@@ -108,6 +108,12 @@
     "noMore": "All jobs loaded",
     "ingested": "+{{inserted}} new · {{updated}} updated",
     "updatedGeneric": "Job library updated",
+    "updatedHint": "Latest job library update: the list refreshes after collection, profile rescoring, or candidate / assessment writes",
+    "analyzeNew": "Analyze new",
+    "analyzeNewHint": "Ask the Agent to analyse new jobs that have no assessment yet (pre-filled; edit before sending)",
+    "analyzeNewPrompt": "Analyze the new jobs: follow resume-match flow C for jobs with is_new = true (≤ 20 per batch), give verdict / reasons / gaps for each (cite profile items as [P-n] only), then save the assessments.",
+    "rescored": "Profile updated · {{n}} jobs rescored",
+    "updatedAssessment": "{{n}} job assessments saved",
     "new": "New",
     "unscored": "Not scored",
     "scoreAtLeast": "≥ {{n}}",
@@ -377,7 +383,9 @@
       "confirm": "Confirm",
       "reject": "Reject",
       "restore": "Restore to pending",
-      "split": "Split"
+      "split": "Split",
+      "focused": "Located profile item",
+      "dismissFocus": "Dismiss"
     },
     "editor": {
       "createTitle": "Add profile item",
@@ -415,6 +423,10 @@
       "rejectDone": "Rejected {{n}} item(s)",
       "restoreDone": "Restored to pending",
       "failed": "Action failed: {{message}}"
+    },
+    "focus": {
+      "missing": "{{ref}} was merged or deleted; it cannot be located",
+      "locate": "Click to locate it in the profile"
     },
     "textDrawer": {
       "title": "Resume text v{{version}}",
@@ -470,7 +482,19 @@
     "result": "Result",
     "duration": "{{ms}} ms",
     "needsConfirmation": "Runs only after you confirm",
-    "truncated": "Content exceeds 20 KB and has been truncated."
+    "truncated": "Content exceeds 20 KB and has been truncated.",
+    "summary": {
+      "upsertDone": "Parse resume → {{n}} profile items filed for review",
+      "confirmDone": "Confirm profile items × {{n}}",
+      "getResume": "Read resume",
+      "getResumeVersion": "Read resume v{{version}}",
+      "getProfile": "Read confirmed profile",
+      "getProfileCount": "Read confirmed profile · {{n}} items",
+      "listCandidates": "Read candidate list",
+      "listCandidatesCount": "Read candidate list · {{n}} items",
+      "setCandidate": "Candidate status → {{status}}",
+      "saveAssessments": "Save job assessments × {{n}}"
+    }
   },
   "message": {
     "thinking": "Thinking",

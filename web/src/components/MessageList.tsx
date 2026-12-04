@@ -1,8 +1,11 @@
 // 消息列表：用户气泡 / 助手 Markdown（thinking 折叠、工具卡片）；流式中的助手消息带光标。
+// 助手正文里的档案项引用 `[P-n]` 由 MarkdownView 改写成应用内链接，这里在容器上委托点击 → onProfileRef（切到档案页定位）。
 
 import { useEffect, useRef } from 'react';
+import type { MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { User, Bot } from 'lucide-react';
+import { profileRefFromHref } from '../agent/profileRefs';
 import type { ContentBlock, PiMessage } from '../types';
 import type { ToolRun } from '../hooks/useAgentStream';
 import { MarkdownView } from './MarkdownView';
@@ -14,6 +17,8 @@ interface MessageListProps {
   pendingMessage: PiMessage | null;
   toolRuns: Record<string, ToolRun>;
   emptyText: string;
+  /** 点击助手消息里的 `[P-n]` 引用（档案项 id）。 */
+  onProfileRef?: (id: number) => void;
 }
 
 function isSystemMessage(message: PiMessage): boolean {
@@ -66,10 +71,19 @@ function AssistantContent({ message, toolRuns, streaming }: { message: PiMessage
   );
 }
 
-export function MessageList({ messages, pendingMessage, toolRuns, emptyText }: MessageListProps) {
+export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onProfileRef }: MessageListProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+
+  /** 委托处理应用内档案链接（MarkdownView 已阻止默认跳转；这里只负责通知）。 */
+  const onContainerClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!onProfileRef) return;
+    const anchor = (event.target as Element).closest('a');
+    if (!anchor) return;
+    const id = profileRefFromHref(anchor.getAttribute('href') ?? '');
+    if (id !== null) onProfileRef(id);
+  };
 
   // 用户位于底部时自动跟随；向上翻阅时不打扰
   useEffect(() => {
@@ -90,7 +104,7 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText }: M
   const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
 
   return (
-    <div ref={containerRef} className="h-full overflow-y-auto px-6 py-4">
+    <div ref={containerRef} className="h-full overflow-y-auto px-6 py-4" onClick={onContainerClick}>
       <div className="mx-auto flex max-w-3xl flex-col gap-4">
         {visible.length === 0 && !pendingMessage ? <div className="py-16 text-center text-sm text-ink-3">{emptyText}</div> : null}
         {visible.map((message, index) =>
