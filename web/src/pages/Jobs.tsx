@@ -367,7 +367,7 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: Jobs
             onLoadMore={() => void loadMore()}
           />
         </div>
-        {selectedId !== null ? <JobDrawer jobId={selectedId} projectId={projectId} onClose={() => setSelectedId(null)} onViewed={markViewed} /> : null}
+        {selectedId !== null ? <JobDrawer jobId={selectedId} projectId={projectId} onClose={() => setSelectedId(null)} onViewed={markViewed} onNotice={onNotice} /> : null}
       </div>
       {loginOpen ? (
         <LoginDialog

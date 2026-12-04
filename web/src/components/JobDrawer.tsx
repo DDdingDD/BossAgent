@@ -1,13 +1,15 @@
 // 岗位详情抽屉（PRD F-06-02）：岗位页内右侧面板，读取 GET /api/jobs/:id（读取即清零 is_new）。
-// M1 展示 JD / 公司 / HR / 粗评分与理由 / 福利 + 「在 BOSS 直聘查看」外链；
-// Agent 评估、加入候选、简历、面试、沟通等入口在 M2+ 接入——不放空按钮。
+// 展示 JD / 公司 / HR / 粗评分与理由 / 福利 + 「在 BOSS 直聘查看」外链；M2 加入 Agent 评估区与候选区
+// （加入候选 / 可达状态下拉 / 备注 / 移出候选，写操作走 REST，成功后就地重拉详情）；
+// 简历、面试、沟通等入口在后续里程碑接入——不放空按钮。
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, X } from 'lucide-react';
+import { ExternalLink, LoaderCircle, UserPlus, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
-import type { CoarseReasons, JobDetail } from '../types';
+import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
+import type { AgentAssessment, CoarseReasons, JobDetail } from '../types';
 import { formatTime } from '../util';
 
 interface JobDrawerProps {
@@ -16,6 +18,8 @@ interface JobDrawerProps {
   onClose: () => void;
   /** 详情读取成功后通知列表清零 is_new（服务端已清零）。 */
   onViewed: (id: number) => void;
+  /** 候选写入结果的全局提示。 */
+  onNotice: (message: string) => void;
 }
 
 const GATE_TONE = {
@@ -25,15 +29,42 @@ const GATE_TONE = {
   unknown: 'bg-canvas text-ink-3 border border-border',
 } as const;
 
-const CHIP = 'rounded-full border border-border bg-canvas px-2 py-0.5 text-xs text-ink-2';
+const CANDIDATE_TONE: Record<string, string> = {
+  new: 'bg-accent-soft text-accent',
+  triaging: 'bg-accent-soft text-accent',
+  shortlisted: 'bg-ok-soft text-ok',
+  applied: 'bg-ok-soft text-ok',
+  interviewing: 'bg-ok-soft text-ok',
+};
 
-export function JobDrawer({ jobId, projectId, onClose, onViewed }: JobDrawerProps) {
+const VERDICT_TONE: Record<string, string> = {
+  recommend: 'bg-ok-soft text-ok',
+  review: 'bg-warn-soft text-warn',
+  skip: 'bg-bad-soft text-bad',
+};
+
+const CHIP = 'rounded-full border border-border bg-canvas px-2 py-0.5 text-xs text-ink-2';
+const SECTION = 'text-sm font-semibold text-ink';
+const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
+const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text-ink disabled:opacity-50';
+const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
+
+export function JobDrawer({ jobId, projectId, onClose, onViewed, onNotice }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const callbacks = useRef({ onClose, onViewed });
   callbacks.current = { onClose, onViewed };
+
+  /** 候选写入后就地重拉详情（不闪空）；失败保持旧详情。 */
+  const refresh = useCallback(async () => {
+    try {
+      setJob(await api.jobs.get(jobId, projectId ?? undefined));
+    } catch {
+      // 下次打开抽屉会重拉
+    }
+  }, [jobId, projectId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,17 +123,27 @@ export function JobDrawer({ jobId, projectId, onClose, onViewed }: JobDrawerProp
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">{t('jobs.drawer.loadFailed', { message: error })}</div> : null}
-        {job ? <DrawerBody job={job} /> : null}
+        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} /> : null}
       </div>
     </aside>
   );
 }
 
-function DrawerBody({ job }: { job: JobDetail }) {
+interface DrawerBodyProps {
+  job: JobDetail;
+  projectId: number | null;
+  /** 候选写入后重拉详情。 */
+  onChanged: () => Promise<void>;
+  onNotice: (message: string) => void;
+}
+
+function DrawerBody({ job, projectId, onChanged, onNotice }: DrawerBodyProps) {
   const { t } = useTranslation();
   const reasons = job.coarse_reasons;
   const brand = brandText(job.brand);
   const external = job.url.startsWith('https://') ? job.url : null;
+  // 换岗位时候选 / 评估区的本地状态（忙碌、备注草稿）随之重置
+  const bodyKey = job.id;
 
   return (
     <>
@@ -139,7 +180,18 @@ function DrawerBody({ job }: { job: JobDetail }) {
       </section>
 
       <section>
-        <h3 className="text-sm font-semibold text-ink">{t('jobs.drawer.company')}</h3>
+        <h3 className={SECTION}>{t('jobs.drawer.assessment')}</h3>
+        {job.agent_assessment ? (
+          <AssessmentCard assessment={job.agent_assessment} />
+        ) : (
+          <p className="mt-2 text-sm text-ink-3">{t('jobs.assessment.empty')}</p>
+        )}
+      </section>
+
+      <CandidateSection key={bodyKey} job={job} projectId={projectId} onChanged={onChanged} onNotice={onNotice} />
+
+      <section>
+        <h3 className={SECTION}>{t('jobs.drawer.company')}</h3>
         <p className="mt-2 text-sm text-ink-2">{brand || '—'}</p>
         {job.hr?.name || job.hr?.title ? (
           <p className="mt-1 text-sm text-ink-2">
@@ -178,6 +230,173 @@ function DrawerBody({ job }: { job: JobDetail }) {
         </a>
       ) : null}
     </>
+  );
+}
+
+/** Agent 评估（PRD F-05-01 / F-05-04）：结论徽标 · 模型 · 时间；理由 / 已覆盖档案项 / 待确认 / 缺口 / 风险。 */
+function AssessmentCard({ assessment }: { assessment: AgentAssessment }) {
+  const { t } = useTranslation();
+  const verdict = assessment.verdict;
+  return (
+    <div className="mt-2 rounded-lg border border-border bg-canvas p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${VERDICT_TONE[verdict] ?? 'bg-canvas text-ink-3 border border-border'}`}>
+          {t(`jobs.assessment.verdict.${verdict}`, { defaultValue: verdict })}
+        </span>
+        {assessment.model ? <span className="truncate text-xs text-ink-3">· {assessment.model}</span> : null}
+        <span className="ml-auto text-xs text-ink-3">{formatTime(assessment.assessed_at)}</span>
+      </div>
+      <AssessmentList label={t('jobs.assessment.reasons')} items={assessment.reasons} />
+      {assessment.covered.length ? (
+        <div className="mt-2">
+          <div className="text-xs text-ink-3">{t('jobs.assessment.covered')}</div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {assessment.covered.map((ref) => (
+              <span key={ref} className="font-mono text-xs text-accent">
+                {ref}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      <AssessmentList label={t('jobs.assessment.toConfirm')} items={assessment.to_confirm} />
+      <AssessmentList label={t('jobs.assessment.gaps')} items={assessment.gaps} tone="text-warn" />
+      <AssessmentList label={t('jobs.assessment.risks')} items={assessment.risks} tone="text-bad" />
+    </div>
+  );
+}
+
+function AssessmentList({ label, items, tone = 'text-ink-2' }: { label: string; items: string[]; tone?: string }) {
+  if (!items.length) return null;
+  return (
+    <div className="mt-2">
+      <div className="text-xs text-ink-3">{label}</div>
+      <ul className={`mt-0.5 list-disc space-y-0.5 pl-5 text-sm ${tone}`}>
+        {items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** 候选区（PRD F-05-03）：未加入 → 「加入候选」；已加入 → 可达状态下拉 + 备注 + 「移出候选」；终态只能移出。 */
+function CandidateSection({ job, projectId, onChanged, onNotice }: DrawerBodyProps) {
+  const { t } = useTranslation();
+  const candidate = job.related.candidate;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // null = 未编辑；候选记录变化（写入成功 / 他处更新）时丢弃草稿
+  const [noteDraft, setNoteDraft] = useState<string | null>(null);
+  const candidateSignature = candidate ? `${candidate.status}|${candidate.note ?? ''}|${candidate.updated_at}` : '';
+  useEffect(() => {
+    setNoteDraft(null);
+  }, [candidateSignature]);
+
+  const write = async (done: string, action: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      onNotice(done);
+      await onChanged();
+    } catch (e) {
+      setError(t('jobs.candidate.failed', { message: errorMessage(e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = () => void write(t('jobs.candidate.added'), () => api.jobs.setCandidate(job.id, { status: 'new' }, projectId ?? undefined));
+  const changeStatus = (status: string) => {
+    if (!candidate || status === candidate.status) return;
+    void write(t('jobs.candidate.updated'), () => api.jobs.setCandidate(job.id, { status }, projectId ?? undefined));
+  };
+  const saveNote = () => {
+    if (!candidate || noteDraft === null) return;
+    const normalized = normalizeNote(noteDraft);
+    if ('invalid' in normalized) {
+      setError(t(`jobs.candidate.noteInvalid.${normalized.invalid}`));
+      return;
+    }
+    // 空串 = 清空（服务端省略 note 才是「保持不变」）
+    void write(t('jobs.candidate.updated'), () => api.jobs.setCandidate(job.id, { status: candidate.status, note: normalized.note ?? '' }, projectId ?? undefined));
+  };
+  const remove = () => void write(t('jobs.candidate.removed'), () => api.jobs.removeCandidate(job.id, projectId ?? undefined));
+
+  const noteValue = noteDraft ?? candidate?.note ?? '';
+  const draft = noteDraft === null ? null : normalizeNote(noteDraft);
+  const draftInvalid = draft !== null && 'invalid' in draft ? draft.invalid : null;
+  const noteDirty = draft !== null && !('invalid' in draft) && draft.note !== (candidate?.note ?? null);
+
+  return (
+    <section>
+      <h3 className={SECTION}>{t('jobs.drawer.candidate')}</h3>
+      {error ? <div className="mt-2 rounded-md border border-bad/40 bg-bad-soft px-3 py-2 text-xs text-bad">{error}</div> : null}
+      {!candidate ? (
+        <button type="button" disabled={busy} onClick={add} className={`${BUTTON} mt-2`}>
+          {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
+          {t('jobs.candidate.add')}
+        </button>
+      ) : (
+        <div className="mt-2 space-y-3 rounded-lg border border-border bg-canvas p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-ink-3">{t('jobs.candidate.statusLabel')}</span>
+            <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${CANDIDATE_TONE[candidate.status] ?? 'bg-canvas text-ink-3 border border-border'}`}>
+              {t(statusLabelKey(candidate.status), { defaultValue: candidate.status })}
+            </span>
+            <select
+              value={candidate.status}
+              disabled={busy || isTerminal(candidate.status)}
+              onChange={(event) => changeStatus(event.target.value)}
+              className={`${SELECT} ml-auto`}
+              aria-label={t('jobs.candidate.statusLabel')}
+            >
+              <option value={candidate.status}>{t(statusLabelKey(candidate.status), { defaultValue: candidate.status })}</option>
+              {reachable(candidate.status).map((status) => (
+                <option key={status} value={status}>
+                  {t(statusLabelKey(status))}
+                </option>
+              ))}
+            </select>
+          </div>
+          {isTerminal(candidate.status) ? <div className="text-xs text-ink-3">{t('jobs.candidate.terminal')}</div> : null}
+          <div>
+            <div className="text-xs text-ink-3">{t('jobs.candidate.note')}</div>
+            <input
+              value={noteValue}
+              maxLength={NOTE_MAX_CHARS}
+              onChange={(event) => setNoteDraft(event.target.value)}
+              placeholder={t('jobs.candidate.notePlaceholder')}
+              className={`${INPUT} mt-1`}
+            />
+            {draftInvalid ? <div className="mt-1 text-xs text-bad">{t(`jobs.candidate.noteInvalid.${draftInvalid}`)}</div> : null}
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <button type="button" disabled={busy || !noteDirty} onClick={saveNote} className={BUTTON}>
+                {t('jobs.candidate.saveNote')}
+              </button>
+              {noteDraft !== null ? (
+                <button type="button" disabled={busy} onClick={() => setNoteDraft(null)} className={BUTTON}>
+                  {t('common.cancel')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-ink-3">{t('jobs.candidate.updatedAt', { time: formatTime(candidate.updated_at) })}</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={remove}
+              className={`${BUTTON} border-bad/40 text-bad hover:bg-bad-soft hover:text-bad`}
+            >
+              {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+              {t('jobs.candidate.remove')}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 

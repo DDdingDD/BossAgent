@@ -180,7 +180,42 @@
       "hr": "HR",
       "jd": "职位描述",
       "welfare": "福利",
-      "viewOnBoss": "在 BOSS 直聘查看"
+      "viewOnBoss": "在 BOSS 直聘查看",
+      "assessment": "Agent 评估",
+      "candidate": "候选"
+    },
+    "candidate": {
+      "add": "加入候选",
+      "remove": "移出候选",
+      "statusLabel": "状态",
+      "note": "备注",
+      "notePlaceholder": "备注（可选，最多 500 字，不含换行）",
+      "noteInvalid": { "too_long": "备注最多 500 字", "control": "备注不能包含换行或控制字符" },
+      "saveNote": "保存备注",
+      "terminal": "该状态为终态，不能再变更；如需重新推进，请移出候选后再加入。",
+      "updatedAt": "更新于 {{time}}",
+      "added": "已加入候选",
+      "updated": "候选状态已更新",
+      "removed": "已移出候选",
+      "failed": "候选操作失败：{{message}}",
+      "status": {
+        "new": "新加入",
+        "triaging": "待处理",
+        "shortlisted": "已入围",
+        "applied": "已投递",
+        "interviewing": "面试中",
+        "closed": "已结束",
+        "skipped": "已跳过"
+      }
+    },
+    "assessment": {
+      "empty": "尚无 Agent 评估；在对话中让 Agent 分析岗位后会显示在这里。",
+      "verdict": { "recommend": "推荐", "review": "可看", "skip": "不建议" },
+      "reasons": "理由",
+      "covered": "已覆盖的档案项",
+      "toConfirm": "待确认",
+      "gaps": "缺口",
+      "risks": "风险"
     }
   },
   "collection": {

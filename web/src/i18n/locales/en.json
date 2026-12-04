@@ -180,7 +180,42 @@
       "hr": "HR",
       "jd": "Description",
       "welfare": "Benefits",
-      "viewOnBoss": "View on BOSS Zhipin"
+      "viewOnBoss": "View on BOSS Zhipin",
+      "assessment": "Agent assessment",
+      "candidate": "Candidate"
+    },
+    "candidate": {
+      "add": "Add to candidates",
+      "remove": "Remove from candidates",
+      "statusLabel": "Status",
+      "note": "Note",
+      "notePlaceholder": "Note (optional, up to 500 characters, single line)",
+      "noteInvalid": { "too_long": "The note is limited to 500 characters", "control": "The note cannot contain line breaks or control characters" },
+      "saveNote": "Save note",
+      "terminal": "This status is terminal. Remove the job from candidates and add it again to restart the pipeline.",
+      "updatedAt": "Updated {{time}}",
+      "added": "Added to candidates",
+      "updated": "Candidate status updated",
+      "removed": "Removed from candidates",
+      "failed": "Candidate action failed: {{message}}",
+      "status": {
+        "new": "New",
+        "triaging": "Triaging",
+        "shortlisted": "Shortlisted",
+        "applied": "Applied",
+        "interviewing": "Interviewing",
+        "closed": "Closed",
+        "skipped": "Skipped"
+      }
+    },
+    "assessment": {
+      "empty": "No Agent assessment yet; it appears here after the Agent analyses the job in the chat.",
+      "verdict": { "recommend": "Recommend", "review": "Worth a look", "skip": "Skip" },
+      "reasons": "Reasons",
+      "covered": "Covered profile items",
+      "toConfirm": "To confirm",
+      "gaps": "Gaps",
+      "risks": "Risks"
     }
   },
   "collection": {
