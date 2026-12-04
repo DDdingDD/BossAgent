@@ -101,7 +101,7 @@ async fn run_login(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient,
         Outcome::Error(e) => {
             let code = service::failure_code(&e);
             // sidecar 未确认停止 / 输出不可信：结束它，下次任务由 ensure_sidecar 重新拉起（已登记 Chrome 保留供接管）
-            let restart = code == service::ERROR_STOP_TIMEOUT || code == service::ERROR_SIDECAR_PROTOCOL;
+            let restart = matches!(code, service::ERROR_STOP_TIMEOUT | service::ERROR_SIDECAR_PROTOCOL | service::ERROR_SIDECAR_EVENT_LOST);
             if restart && let Err(err) = sidecar.shutdown().await {
                 tracing::warn!(task_id, code, error = %err, "sidecar shutdown after task failure failed");
             }
@@ -149,7 +149,14 @@ pub enum BindOutcome {
 /// 不一致 → 审计 `account.mismatch`（rejected）、丢弃该方向桶与持久化到期时间、409 `BOSS_ACCOUNT_MISMATCH`，拒绝换绑。
 /// 成功后：桶（带账号）进 CookieJar，到期时间持久化到 `login.cookie_expires_at.<pid>`（未知则删除该键）。
 pub async fn bind_account(state: &AppState, project_id: i64, user: &UserInfo, mut bucket: CookieBucket) -> Result<BindOutcome, AppError> {
-    let bound = state.db.with_conn(|c| SettingsRepo::get(c, KEY_BOSS_ACCOUNT_ID)).await.ok().flatten().and_then(|v| v.parse::<i64>().ok());
+    // 读取失败或持久化值损坏都不能当成“尚未绑定”，否则会覆盖统一账号并静默换绑。
+    let stored = state.db.with_conn(|c| SettingsRepo::get(c, KEY_BOSS_ACCOUNT_ID)).await?;
+    let bound = stored
+        .map(|v| {
+            v.parse::<i64>()
+                .map_err(|_| AppError::internal("统一账号绑定设置已损坏，已拒绝重新绑定，请检查本地数据"))
+        })
+        .transpose()?;
     let outcome = match bound {
         Some(id) if id == user.user_id => BindOutcome::Verified,
         Some(id) => {

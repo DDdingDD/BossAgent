@@ -24,6 +24,8 @@ pub enum LockKind {
     Collection,
     PageWrite,
     PageWritePreview,
+    /// 删除方向期间持有，防止任务/页面写在检查后又进入工作区。
+    ProjectDelete,
 }
 
 impl LockKind {
@@ -33,6 +35,7 @@ impl LockKind {
             Self::Collection => "collection",
             Self::PageWrite => "page_write",
             Self::PageWritePreview => "page_write_preview",
+            Self::ProjectDelete => "project_delete",
         }
     }
 
@@ -43,6 +46,7 @@ impl LockKind {
             Self::Collection => "采集岗位",
             Self::PageWrite => "页面操作",
             Self::PageWritePreview => "页面操作预览",
+            Self::ProjectDelete => "删除求职方向",
         }
     }
 }
@@ -194,7 +198,7 @@ mod tests {
         assert_eq!(lock.holder().as_ref().map(|h| h.task_id), Some(Some(7)));
 
         // 采集 / 另一个登录 / 页面写预览一律 409，details.holder 为持有者
-        for kind in [LockKind::Collection, LockKind::Login, LockKind::PageWrite, LockKind::PageWritePreview] {
+        for kind in [LockKind::Collection, LockKind::Login, LockKind::PageWrite, LockKind::PageWritePreview, LockKind::ProjectDelete] {
             let err = lock.try_acquire(Owner::new(kind, 4, Some(9), None), &bus).unwrap_err();
             assert_eq!(err.code, ErrorCode::BrowserBusy);
             assert_eq!(err.details["holder"]["kind"], json!("login"));

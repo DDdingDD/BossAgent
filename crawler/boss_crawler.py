@@ -139,7 +139,9 @@ def export_cookies(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
         name = cookie.get("name")
         domain = cookie.get("domain") or ""
         value = cookie.get("value") or ""
-        if name not in COOKIE_NAMES or not domain.endswith(COOKIE_DOMAIN_SUFFIX) or not value:
+        normalized_domain = domain.lstrip(".")
+        domain_matches = normalized_domain == COOKIE_DOMAIN_SUFFIX or normalized_domain.endswith("." + COOKIE_DOMAIN_SUFFIX)
+        if name not in COOKIE_NAMES or not domain_matches or not value:
             continue
         items.append({"name": name, "value": value, "domain": domain, "expires_at": iso_expiry(cookie.get("expires"))})
     return items
@@ -522,16 +524,24 @@ class DrissionBackend(Backend):
 
         try:
             self._crawl(page, stop, emit, run, filters)
-        except WorkerError:
-            # 失败前把已补全的岗位发出，Rust 仍可入库；浏览器不在此处关闭
-            self._flush(emit, run)
+        except WorkerError as exc:
+            # 与正常 / 停止共用收尾：已补全的先发出；待补详情写入快照，并把绝对路径附到错误 detail。
+            result = self._finish_collect(profile, stop, emit, run)
+            if result.partial_file is not None:
+                detail = dict(exc.detail) if isinstance(exc.detail, dict) else {}
+                detail["partial_file"] = result.partial_file
+                exc.detail = detail
             raise
+        return self._finish_collect(profile, stop, emit, run)
+
+    def _finish_collect(self, profile: Path, stop: StopToken, emit: Any, run: _RunState) -> JobResult:
+        """采集统一收尾：正常 / 失败时 flush；停止时保留未发出项；有未发出或待补项就写快照。"""
         stopped = stop.stopped or self._stop_requested
         if not stopped:
             self._flush(emit, run)
         partial_file = None
         if run.unsent or run.pending:
-            partial = partial_path_for(profile)
+            partial = partial_path_for(profile).resolve()
             cards = {k: run.cards[k] for k in run.pending if k in run.cards}
             if write_partial(partial, run.unsent, run.pending, stopped=stopped, cards=cards):
                 partial_file = str(partial)
@@ -886,7 +896,7 @@ class DrissionBackend(Backend):
                 break
             combo_seen.add(eid)
             observed += 1
-            if fresh:
+            if fresh and eid not in run.cards:
                 combo_new += 1
             if eid not in run.cards:
                 run.cards[eid] = item

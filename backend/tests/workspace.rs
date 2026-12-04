@@ -2,6 +2,7 @@
 //! 创建 / 重名 409 / 切换 / 重命名重渲染 AGENTS.md / 删除路径校验 / 设置键校验 / 非法 JSON 信封。
 
 use axum::http::{Method, StatusCode};
+use bossagent_backend::browser_lock::{LockKind, Owner};
 use bossagent_backend::state::AppState;
 use bossagent_backend::test_support::*;
 use serde_json::{json, Value};
@@ -189,6 +190,32 @@ async fn switch_rename_and_delete() {
     for action in ["project.switch", "project.rename", "project.config.update", "project.delete"] {
         assert!(rows.iter().any(|r| r.action == action), "missing audit {action}");
     }
+}
+
+#[tokio::test]
+async fn delete_rejects_active_task_and_browser_work_without_removing_project() {
+    let (dir, st) = state();
+    create(&st, "后端").await;
+
+    let slot = st.tasks.reserve().unwrap();
+    let resp = oneshot(app(st.clone()), request(Method::DELETE, "/api/projects/1", h())).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["code"], json!("TASK_RUNNING"));
+    assert!(dir.path().join("projects/p_1").is_dir());
+    assert!(st.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM projects WHERE id=1", [], |r| r.get::<_, i64>(0))).await.unwrap() == 1);
+    drop(slot);
+
+    let browser = st.browser_lock.try_acquire(Owner::new(LockKind::PageWrite, 1, None, None), &st.task_events).unwrap();
+    let resp = oneshot(app(st.clone()), request(Method::DELETE, "/api/projects/1", h())).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["code"], json!("BROWSER_BUSY"));
+    assert!(dir.path().join("projects/p_1").is_dir());
+    drop(browser);
+
+    let resp = oneshot(app(st.clone()), request(Method::DELETE, "/api/projects/1", h())).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    assert!(!dir.path().join("projects/p_1").exists());
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
 }
 
 #[tokio::test]

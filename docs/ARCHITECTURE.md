@@ -1,6 +1,6 @@
 # BossAgent 软件架构文档
 
-> **版本** v0.7（M1 实现回写） · **日期** 2026-12-04 · **状态** M0 已落地；M1「采集与岗位库」已实现——自动化测试通过，真实 Chrome / 真实模型端到端与 MQTT spike 实跑待人工验收 · **作者** dxy
+> **版本** v0.8（M1 缺陷复核回写） · **日期** 2026-12-04 · **状态** M0 已落地；M1「采集与岗位库」已复核并修复自动化可复现缺陷，真实 Chrome / 真实模型端到端与 MQTT spike 实跑仍待人工验收 · **作者** dxy
 > **依据** 《BossAgent 需求文档（PRD）》v0.9 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
 
 ---
@@ -71,6 +71,8 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 **v0.6 M1 开发中回写（一）**（2026-12-03）：M1 开工评审固定四项实现决策（ADR-023）：(1) 应用关闭独立为 `POST /api/system/shutdown`，`POST /api/tasks/current/stop` 回归 PRD 语义「只停当前任务」，任何情况下不关应用；(2) 自动重试按 PRD §3.2 收窄为「仅读请求、首次 + 最多 3 次、指数退避 + 抖动」，登录 / 采集任务不自动重试；(3) 任务启动时序明确为「占槽 → 非阻塞加锁 → CDP 预检 → 落库 → 发事件 → spawn」，锁守卫随任务体生存、队列结构不存锁，早期失败按逆序释放；(4) sidecar 的 PyInstaller 打包顺延至 M6，M0 真实模型端到端验收并入 M1 人工验收。据此修订 §2.3 / §5.3 / §7.1 / §7.5 / §7.6 / §8.2 / §9.2 / §12.1 / §12.5 / §14.1 / §16 / §17。本段只记录设计决策，不代表 M1 已验证；M1 验证结论待里程碑收尾时回写 §14.2。
 
 **v0.7 M1 实现回写（二）**（2026-12-04，同步 PRD v0.9）：M1「采集与岗位库」的 S1–S9 已全部落地于 `main`（M0 之后的 28 个功能 / 测试 / spike 提交，`f2e3eb2` … `0298cd5`；本文档的回写是随后的第 29 个提交），§14.2 记录当次自动化验证结果。据此修订：§2.1 / §2.2（实际依赖——无 `md-5` / `cookies` / `url`，`tokio-tungstenite` 仅 `connect`，测试专用 `tokio-rustls` + `webpki-roots`）、§4.3 / §4.4（端口先绑定后探测、遗留 Chrome 自动关闭、退出与删方向时关闭已登记实例）、§5.1 / §5.4 / §5.5 / §5.6 / §5.7 / §5.8（实际模块与仓库结构、worker 线程模型、`before_agent_start` 内联随包技能）、§7.1 / §7.5 / §7.6（退出序列、登录 `pending`、断点续采）、§8.2 / §9.2 / §9.3 / §9.4 / §9.6 / §9.8（已实现端点、11 个工具、`process_partial` 可选字段、`max_jobs` 语义）、§10.2 / §10.5（`similarity_key` 改为 sha256、新增路径）、§11.5 / §12.1 / §12.2 / §12.5 / §13 / §16 / §17、§14.1–§14.4（v0.7 验证记录、M1 验收表、测试矩阵与 AC 映射）、附录 B / C / E / F，新增 ADR-024 并修订 ADR-011（spike 交付物）。与 PRD 的唯一偏差（`similarity_key` 的哈希算法）已同步进 PRD。真实 Chrome、真实模型端到端与 MQTT spike 实跑属于待人工验证项，不以自动化测试数字替代。
+
+**v0.8 M1 缺陷复核回写**（2026-12-04）：统一账号设置读取改为 fail-closed，损坏或读取失败不得当作首次绑定；sidecar 广播 `Lagged` 以 `SIDECAR_EVENT_LOST` 失败并重启，不再静默继续；删除方向由任务 reservation 与 `ProjectDelete` 浏览器锁双重保护；退出先停止并等待活动任务收尾，超时后才进入既有有界强杀；`WorkerError` 快照由 sidecar 落盘、Rust 校验入库，失败任务保留 `partial_file / pending_details` 续采入口；修正跨组合 `combo_new`、stdin EOF 停止与 Cookie 域名边界。Web 任务流以连接代际隔离旧请求，仅新连接首快照允许低 seq 重置，日志按游标分页补齐；Jobs 空方向 / 非法筛选不再遗留 loading。详见 §7–§9、§14.1–§14.3、ADR-016 / ADR-023 / ADR-024 与附录 C。
 
 ---
 
@@ -778,10 +780,13 @@ sequenceDiagram
   Note over M,B: 关闭
   U->>M: 退出
   M->>B: POST /api/system/shutdown（2.5s 超时 · ADR-023；tasks/current/stop 只停任务）
+  B->>B: 停止活动任务并等待队列空闲（含 reservation；超时后有界继续）
   B->>P: 关闭 stdin → 等待 ≤5s → kill
   B->>B: 结束 sidecar（≤3s）· 关闭已登记的 Chrome · chromedriver（M4）· 审计 app.stop · flush 日志
   M->>B: 等待 ≤8s 仍存活 → taskkill /pid rust /t /f（兜底）
 ```
+
+**关闭前置（v0.8）**：HTTP 停止接收后先调用任务收尾 helper：`stop(None)` 通知活动任务，并等待任务队列（含启动中的 reservation）变为空闲；等待上限覆盖 `STOP_REPLY_DEADLINE` 与 sidecar 停止宽限。这样已入库岗位、flush 后的 partial 和任务终态先落盘。超时只记录错误并进入既有有界强杀，不无限阻塞退出；Electron 的 8 s 强杀兜底不变，因此不能理解为桌面端一定等待完整 Rust 停止期限。
 
 ### 7.2 对话往返与服务端批准确认
 
@@ -923,6 +928,8 @@ sequenceDiagram
   B-->>UI: /ws/tasks task.update{status: done | failed(LOGIN_TIMEOUT) | stopped} · 成功时 login_state{state:"ok"} 自动关闭；失败时显示原因
 ```
 
+统一账号绑定是 **fail-closed**：读取 `boss.account_id` 的 DB 错误或持久化值不是合法整数都使任务失败并保留原值，不得折叠成“尚未绑定”后覆盖。只有键不存在才允许首次绑定；账号不一致仍走 `BOSS_ACCOUNT_MISMATCH`，禁止静默换绑。
+
 ### 7.6 采集任务
 
 ```mermaid
@@ -955,14 +962,14 @@ sequenceDiagram
   else 完成
     S-->>B: done{stats, partial_file?}
   else 失败
-    S-->>B: error{code:"COOKIE_EXPIRED" | "VERIFY_PAGE" | …}
+    S-->>B: error{code:"COOKIE_EXPIRED" | "VERIFY_PAGE" | …, detail.partial_file?}
   end
   B->>B: 入库快照中未发出的岗位 · getUserInfo 复核账号并刷新 Cookie 桶
   Q->>L: 释放
   B-->>UI: /ws/tasks task.update{status: done | stopped | failed}
 ```
 
-`existing_job_ids` 是该方向已入库的 `boss_job_id`（上限 5000）：命中的岗位不再取详情，只回传列表字段，由 Rust 刷新 `last_seen_at` 等可变字段；`max_jobs` 是整次任务的新增上限，`new_job_target` 是单个「关键词 × 城市」组合的目标（ADR-024）。`done.partial_file` 指向方向工作区内的 `crawl_partial.json`（不在工作区内或超过 64 MB 则忽略并记日志）：Rust 先入库其中未发出的岗位，再复核账号（不一致 → `BOSS_ACCOUNT_MISMATCH`，已入库结果保留）。被停止时 sidecar 以 `done{stopped:true}` 应答；超过 `STOP_REPLY_DEADLINE`（15 s）仍未应答 → `failed(STOP_TIMEOUT)` 并结束 sidecar，下次任务重新拉起（已登记的 Chrome 保留供接管）。
+`existing_job_ids` 是该方向已入库的 `boss_job_id`（上限 5000）：命中的岗位不再取详情，只回传列表字段，由 Rust 刷新 `last_seen_at` 等可变字段；`max_jobs` 是整次任务的新增上限，`new_job_target` 是单个「关键词 × 城市」组合的目标；`combo_new` 只计本次运行尚未由其他组合发现的新岗位（ADR-024）。`done.partial_file` 与 `WorkerError` 的 `error.detail.partial_file` 都指向方向工作区内的 `crawl_partial.json`：sidecar 在正常、停止和异常收尾时统一 flush，并保存未发出岗位、待补详情与 cards；Rust 始终通过 `load_partial` 校验工作区边界、普通文件、64 MB 上限与 JSON 结构后入库。校验或入库失败只追加日志，不覆盖原始失败原因；已验证的快照路径保留供续采。失败任务即使部分岗位已入库仍为 `failed`，`stats` 可含 `ingest / partial_file / pending_details`，不得改成 `done`。被停止时 sidecar 以 `done{stopped:true}` 应答；超过 `STOP_REPLY_DEADLINE`（15 s）仍未应答 → `failed(STOP_TIMEOUT)` 并结束 sidecar，下次任务重新拉起（已登记的 Chrome 保留供接管）。
 
 **断点续采（M1，P1）**：`POST /api/tasks/collection/process-partial {file?, project_id?}`（PRD F-02-05）。Rust 解析 `file`（用户输入不可信）：缺省即方向工作区的 `crawl_partial.json`；给了则须是相对 HOME 的路径且落在方向工作区内——绝对路径 / 越界 / 结构或大小不合法 → 400 `VALIDATION`，文件不存在 → 404。随后沿用采集的登录态门控（补详情要打开详情页）与 §8.2 时序，下发 `{"type":"process_partial","id":"process-partial-<task_id>","file","chrome_profile","port"}`（不要求配置里有关键词 / 城市，入库仍按配置的黑名单与评分口径）。sidecar 先回传快照里详情完整的岗位（Rust 即时入库），再补 `pending_details`；整单处理完 → `done` 不带 `partial_file` → Rust 删除快照；被停止或仍有待补 → sidecar 重写快照并带 `partial_file` → Rust 保留，可再次续采。任务 `kind` 仍为 `collection`，`params.mode = "process_partial"`，审计 `collection.process_partial`。
 
@@ -1291,7 +1298,7 @@ stateDiagram-v2
 
 | 项 | 规则 |
 |---|---|
-| 单槽 | `TaskQueue` 持有 `Option<RunningTask>`；`start_collection` / `start_process_partial` / `start_login` / `ocr` 先 `reserve()` 预占槽位（预占令牌 `TaskSlot`，任务终结时释放），已占用 → `409 TASK_RUNNING`（PRD F-02-03、AC-02-5） |
+| 单槽 | `TaskQueue` 持有 `Option<RunningTask>`；`start_collection` / `start_process_partial` / `start_login` / `ocr` 先 `reserve()` 预占槽位（预占令牌 `TaskSlot`，任务终结时释放），已占用 → `409 TASK_RUNNING`（PRD F-02-03、AC-02-5）。空闲 watch 覆盖 reservation 到 `TaskSlot::drop` 的完整生命周期；`wait_idle` 先订阅再检查，供退出等待，不作为排队机制 |
 | 启动时序 | ADR-023：`reserve 槽位 → lock.try_acquire → CDP 预检（§4.4 规则 4）→ 插入 tasks 行(queued) → 发 task.update → spawn 任务体`；同步路径上任一步失败按逆序释放已占资源并立即返回 409 / 503，不留下空 `queued` 行、不发事件 |
 | 持久化 | `tasks` 表一行；`status` 实时更新；`stats_json` 在终态写入（采集失败时也带已入库累计 `ingest`；`error_code` 取值见附录 C） |
 | 启动对账 | 上次进程遗留的 `queued / running / stopping` 一律改为 `failed(TASK_ORPHANED)` 并写完成时间与审计；不自动续跑、不复用旧 sidecar 句柄 |
@@ -1299,7 +1306,7 @@ stateDiagram-v2
 | 超时 | 登录 10 分钟（sidecar 自报 `LOGIN_TIMEOUT`，Rust 以同上限兜底）；采集 / 断点续采 6 小时硬上限 → `failed(TIMEOUT)`；sidecar 已退出 → `failed(SIDECAR_EXITED)`；sidecar 输出累计 ≥ 100 行不可解析 → 发 stop 并以 `failed(SIDECAR_PROTOCOL)` 结束并重启 sidecar |
 | 停止 | `POST /api/tasks/:id/stop` 或 `POST /api/tasks/current/stop` → `stopping` → sidecar `{"type":"stop"}` → `done{stopped:true}`；已入库岗位不丢失（AC-02-3）；空闲或任务已终结时幂等 `200 {stopping:false, task:\|null}`；应用退出另走 `POST /api/system/shutdown`（ADR-023）。停止应答期限 `STOP_REPLY_DEADLINE` = 15 s：超时 → `failed(STOP_TIMEOUT)` 并结束 sidecar，下次任务由 `ensure_sidecar` 重新拉起（已登记的 Chrome 保留供接管）；登录 / 采集不自动重试 |
 | 归属 | 任务携带 `project_id`；切换方向后任务继续在后台，UI 显示"任务属于：A"（PRD §3.1） |
-| 事件 | `/ws/tasks` 广播 `{seq, task_id, project_id, status, payload}`；使用全局任务 seq，切方向不影响投递 |
+| 事件 | `/ws/tasks` 广播 `{seq, task_id, project_id, status, payload}`；使用全局任务 seq，切方向不影响投递。Rust 的 sidecar 事件订阅容量 256；主接收与终态 drain 遇 `Lagged(n)` 均立即 `failed(SIDECAR_EVENT_LOST)` 并重启 sidecar，不得仅告警后继续——可能缺失的 `jobs_batch` / `cookies` / 终态不能被当作成功 |
 | 锁 | 锁在启动请求路径上同步 `try_acquire`（调用方立即得到 409 `BROWSER_BUSY`，ADR-007），得到的 `LockGuard` **移入任务体**随其生存、由任务守卫在终结时释放（§8.3）；队列结构本身不存锁（ADR-023） |
 
 ### 8.3 全局浏览器互斥锁
@@ -1392,7 +1399,7 @@ stateDiagram-v2
 | 方向 | `POST /api/projects` | 创建（生成工作区、`.pi/mcp.json`、`AGENTS.md`；F-01-01） | 是 | VALIDATION · REV_CONFLICT |
 | 方向 | `POST /api/projects/:id/switch` | 切换（重启 Pi，§7.3） | 是 | PI_UNAVAILABLE |
 | 方向 | `PATCH /api/projects/:id` · `PUT /api/projects/:id/config` | 重命名 / 更新采集配置（F-01-03 · F-02-02） | 是 | VALIDATION |
-| 方向 | `DELETE /api/projects/:id` | 删除（规范化路径校验；AC-01-2） | 是 | VALIDATION |
+| 方向 | `DELETE /api/projects/:id` | 删除（规范化路径校验；AC-01-2）。先占全局任务 reservation，再持 `ProjectDelete` 浏览器锁到 DB / Pi / Chrome / 目录删除结束；活动或启动中任务 → 409 `TASK_RUNNING`，页面写等浏览器工作 → 409 `BROWSER_BUSY`，失败不删除任何资源 | 是 | VALIDATION · TASK_RUNNING · BROWSER_BUSY |
 | 登录 | `GET /api/login-state` | `{project_id, status: available\|refresh_recommended\|expired\|missing, account_id, account_bound, cookie_expires_at, cookie_in_memory, can_collect, message, browser: {port, pid, project_id, running}\|null}`；按 `project_id` 取桶，不跨方向回退（F-02-01 · F-09-03） | 否 | NOT_FOUND |
 | 任务 | `POST /api/tasks/login` · `POST /api/tasks/collection` · `POST /api/tasks/collection/process-partial`（P1） | 启动串行任务，请求体 `{}`（可选 `project_id`），返回 `running` 视图（§8.2 时序）；login 为长轮询：3 s 间隔 · 上限 10 min 租约 · stop 可取消；collection 用已保存配置；process-partial 体 `{file?}` = 上次 `stats.partial_file`（缺省方向工作区 `crawl_partial.json`），继续处理快照中未入库岗位 | 是 | 404 NOT_FOUND（process-partial 无快照）· VALIDATION（关键词 / 城市为空；`file` 越界或快照不合法）· TASK_RUNNING · BROWSER_BUSY · CDP_PORT_IN_USE · LOGIN_REQUIRED · 503 SIDECAR_UNAVAILABLE（sidecar 拉不起来，此时不占槽位与锁） |
 | 任务 | `GET /api/tasks/current` · `GET /api/tasks?limit` · `GET /api/tasks/events?since=<全局seq>` · `GET /api/tasks/:id/logs?since` | 当前状态 / 历史 / 全局事件补偿 / 日志增量（F-02-04；实时增量走 `/ws/tasks`，不设 SSE 端点） | 否 | NOT_FOUND |
@@ -1486,7 +1493,7 @@ stateDiagram-v2
 | tasks · `attempt.update` | `{attempt_id, action, job_id, project_id, status, result?}` | attempt 状态变化（含进入 `needs_manual_review`，驱动「待核对」列表） |
 | agent · `profile.updated` / `jobs.updated` | 批量变更摘要 | 档案确认 / 重评分 / 采集 |
 
-Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/state?since=<seq>` 返回快照 + 环形缓冲中 `> seq` 的事件。首次连接、每次重连及 `events_complete=false` 时还调用 `GET /api/confirmations?project_id=` 恢复 open 票据；按 id 幂等合并，resolved / tombstone 优先于旧快照和迟到 Created，重叠 GET 只接受最新响应，切方向使旧 Promise 失效。任务补偿：连接建立先发送 `{current, latest_seq}` 快照，客户端记录全局 `last_seq`；重连调 `GET /api/tasks/events?since=<seq>`，再取 current / history 校准。任一通道超出环形缓冲则返回对应快照并要求刷新相关页面数据，不假装事件完整。
+Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/state?since=<seq>` 返回快照 + 环形缓冲中 `> seq` 的事件。首次连接、每次重连及 `events_complete=false` 时还调用 `GET /api/confirmations?project_id=` 恢复 open 票据；按 id 幂等合并，resolved / tombstone 优先于旧快照和迟到 Created，重叠 GET 只接受最新响应，切方向使旧 Promise 失效。任务补偿（v0.8）：每次新 WebSocket 分配连接代际，旧 socket、旧 REST 补偿与旧日志响应均不得写入新连接；lagged 必须从应用快照**之前**的旧水位补事件，不能先推进水位再读。仅新连接的首个服务端快照可在 `latest_seq` 低于旧水位时判定后端重启并清空旧任务 / 日志、重新从 0 校准；普通快照与 REST 仍保持 seq 单调。随后按 `GET /api/tasks/events?since=` 与 current / history 校准，日志按 `next_since / eof` 连续拉取（游标必须前进，上限 100 页），避免单次响应留下中段缺口。任一通道超出环形缓冲则返回对应快照并要求刷新相关页面数据，不假装事件完整。
 
 ### 9.4 MCP 服务
 
@@ -2237,7 +2244,7 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | Pi RPC 生命周期 | mock 输出 §附录 A 事件序列 | `prompt` 响应 `disposition`；`agent_settled` → `is_streaming=false`；`abort` 后 `aborted:true` |
 | Pi RPC 真实冒烟 | 本机 Pi 1.6.x：`get_state` → `prompt "/bossagent:health"` → 等 `bossagent.health` 的 `entry_appended` | `disposition:"handled"`；不等待 `agent_settled`；M0–M5 断言当期注册工具子集，M6 全量冒烟的 health 自定义条目工具数 = 31 |
 | Pi 新建会话 | mock `new_session` 只返回成功、不发 entry / session_info | 随后 `get_state` 得到新 sessionFile / sessionId 并重扫；不死等事件 |
-| sidecar JSONL | `worker.py --self-test`（13 段剧本：golden 回放、env 键名回显、`FakeBackend` + `FakePage` 跑真实 login / collect / process_partial 循环，不导入 DrissionPage、不开浏览器）；Rust `tests/sidecar_contract.rs`（8 项，含在 `cargo test` 内执行 `--self-test`） | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒；畸形薪资由 Rust 解析 / 拒绝，sidecar 不作业务权威；`login` 长轮询探针间隔 3 s、`stop` 可取消；`stop` 不等工作线程——慢速采集中 1 s 内只回一次 `done{stopped:true}`，下一命令立即受理；busy 拒绝、其他 id 的 `stop` 不影响在途任务；跨线程 `seq` 连续；复用 / 新启 Chrome 时 `login_state pending(pid) → ok → cookies`；`new_job_target`（单组合）/ `max_jobs`（整次任务，已入库不占名额）/ `max_scrolls` 三种上限；`COOKIE_EXPIRED` 不导出 Cookie、`VERIFY_PAGE` 带 `detail.url` 且不绕过；停止时已补全未发出的岗位写入断点快照；`process_partial` 的四种收尾（全部补全 → 不带 `partial_file`；被停止 / 仍待补 → 重写快照并带 `partial_file`；缺快照 / 坏 JSON / 缺端口 → `PARSE_ERROR` 且不改写任何文件）（M1） |
+| sidecar JSONL | `worker.py --self-test`（13 段剧本：golden 回放、env 键名回显、`FakeBackend` + `FakePage` 跑真实 login / collect / process_partial 循环，不导入 DrissionPage、不开浏览器）；Rust `tests/sidecar_contract.rs`（8 项，含在 `cargo test` 内执行 `--self-test`） | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒；畸形薪资由 Rust 解析 / 拒绝，sidecar 不作业务权威；`login` 长轮询探针间隔 3 s、`stop` 可取消；`stop` 不等工作线程——慢速采集中 1 s 内只回一次 `done{stopped:true}`，下一命令立即受理；busy 拒绝、其他 id 的 `stop` 不影响在途任务；跨线程 `seq` 连续；复用 / 新启 Chrome 时 `login_state pending(pid) → ok → cookies`；`new_job_target`（单组合）/ `max_jobs`（整次任务，已入库不占名额）/ `max_scrolls` 三种上限；`COOKIE_EXPIRED` 不导出 Cookie、`VERIFY_PAGE` 带 `detail.url` 且不绕过；停止时已补全未发出的岗位写入断点快照；跨组合重复岗位不重复增加 `combo_new`；`WorkerError` 保存 jobs / pending_details / cards 并在 `detail.partial_file` 回传；stdin EOF 通知 backend 停止；Cookie 域按标签边界匹配；`process_partial` 的四种收尾（全部补全 → 不带 `partial_file`；被停止 / 仍待补 → 重写快照并带 `partial_file`；缺快照 / 坏 JSON / 缺端口 → `PARSE_ERROR` 且不改写任何文件）（M1） |
 | MCP | rmcp 客户端 `list_tools` + 调用（`tests/mcp_tools.rs` · `tests/mcp_collection.rs` · `tests/mcp_jobs.rs`） | 目录 = 当期注册数（M1 为 **11 个**，M6 全量冒烟再断言 31 个）；写工具无 `confirmation_id` → `CONFIRMATION_REQUIRED`；pending 直接重放 / REST execute → `CONFIRMATION_NOT_APPROVED`；REST approve 后重放成功；rejected（含 `superseded`）/ expired / consumed → `CONFIRMATION_GONE`；指纹或方向不符 → 409 `CONFIRMATION_MISMATCH`；外部只读 token 缺 `project_id`、Pi token 显式传 `project_id` 或外部 token 调写工具均拒绝；不带 `Origin` 的原生客户端可连 `/mcp`，带非本地 `Origin` 被拒；M1：`update_project_config` 预览解析参数、批准重放后真的写配置并同步 AGENTS.md（Pi 运行中推迟到下次启动）、`reject` / `supersede` 阻断；`request_login` / `start_collection` 预览与拒绝从不拉起 Chrome，批准重放后任务行真的入队，`get_login_state` / `get_task_status` / `stop_collection` 如实跟随；重放时槽位已占 → 409 `TASK_RUNNING` 且票据已消费；`search_jobs` / `get_job` 与 REST 结果逐条一致、`limit` 上限 50、读工具遵守作用域与方向隔离；rmcp 的参数错误是 `is_error` 文本结果（无 `structuredContent`） |
 | REST | `tower::ServiceExt::oneshot` + snapshot | 错误信封形状；分页 cursor 往返；`BOSSAGENT_DEV=1` 时 `Origin: http://localhost:<vitePort>` 放行、未设置时拒绝；任何情况下查询参数中的 token 不被接受；`POST /api/system/shutdown` 触发关闭信号并审计 `app.stop.request`，`POST /api/tasks/current/stop` 在空闲 / 运行中 / 终态下均不触发关闭（`tests/shutdown.rs`，ADR-023） |
 | `/ws/tasks` | `tokio-tungstenite` 连测试服务器（`tests/tasks_ws.rs`；`tests/browser_lock.rs` 覆盖 `browser_lock.released`） | 升级请求无令牌 401；首帧 `task.snapshot{current, latest_seq, login_state}`；`task.update` / `task.log` 按全局 seq 有序；`GET /api/tasks/events?since=` 补偿与 `events_complete`；`Lagged` → 重发快照（`hint:"resync"`）；`ping` → `pong`；登录持锁结束时订阅者收到 `browser_lock.released{kind, task_id, project_id}`（M1） |
@@ -2246,7 +2253,7 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | WebDriver | 本地 mock ChromeDriver（axum） | `execute/async` 超时、`invalid session id`、脚本返回结构；新建会话的 `goog:chromeOptions` 只含 `debuggerAddress`，不含 `user-data-dir`；`/status` 就绪探测 |
 | 子进程 env | Rust spawn 后由 Pi 扩展 / sidecar / chromedriver 各回显 env 键名 | 不含 `BOSSAGENT_RUNTIME_TOKEN`；Pi 含 `PI_CODING_AGENT_DIR`；白名单外键为空 |
 | BOSS HTTPS 客户端（M1） | 本地 axum mock 冒充 `www.zhipin.com`（`tests/zhipin_http.rs`，9 项） | 固定 UA / Referer 与 `code` 解析；`code≠0` 与风控码 9 / 36 / 37 不重试；5xx / 429 / 超时按 500 ms / 1 s / 2 s 退避重试后成功且次数有界；4xx 不重试；不跟随重定向；超过 1 MiB 截断；非法 JSON 与缺 `code` 拒绝；`CookieBucket` 按方向隔离且 `Debug` 输出不含 Cookie 值 |
-| 任务事件循环（M1） | `tests/common/fake_sidecar.rs`（`tokio::io::simplex` 假 sidecar，脚本化事件）+ BOSS mock + 空闲 `cdp.port`，在 `serve()` 之前注入；从不启动真实 Chrome、从不结束真实进程 | `tests/task_login.rs`（12）· `tests/task_collection.rs`（12）· `tests/process_partial.rs`（4），场景见 §14.3 M1 各行 |
+| 任务事件循环（M1） | `tests/common/fake_sidecar.rs`（`tokio::io::simplex` 假 sidecar，脚本化事件）+ BOSS mock + 空闲 `cdp.port`，在 `serve()` 之前注入；从不启动真实 Chrome、从不结束真实进程 | `tests/task_login.rs`（14）· `tests/task_collection.rs`（13）· `tests/process_partial.rs`（4），场景见 §14.3 M1 各行；`drain_events` 的广播 `Lagged` 另由确定性 lib 单测覆盖，未伪造成完整 fake-sidecar 洪水集成测试 |
 | CDP 预检（M1） | axum 假 `/json/version` 占住空闲端口；关闭器注入 fake（`tests/cdp_preflight.rs`，15 项） | 空闲端口即时判定、过期登记作废；未登记占用 → `CDP_PORT_IN_USE` 且绝不关闭；他方向已登记实例 → 关闭后端口释放再放行；本方向 → `Ours` 不关闭；登记 pid 与监听者不一致按外部占用；非 DevTools 监听 → 409；关闭失败保留登记并报 409；真实关闭器拒绝非 `chrome.exe` 与 pid 不符；`Browser.close` 只信回环端口；`shutdown_all` / `shutdown_project` 经注入的关闭器；空闲端口上的真实关闭路径只摘登记不杀进程；遗留 Chrome 对账并审计 `chrome.cleanup`；health 的 `chrome` 段带短缓存 |
 | 技能 ↔ 工具目录（M1） | `tests/skills.rs` | 随包 `SKILL.md` 提到的 `mcp__bossagent__*` 工具名全部在当前路由中（M1 恰为 11 个） |
 | MQTT spike（M1） | `tests/mqtt_spike.rs` | 7 项单测随常规 `cargo test` 运行：报文与 BossKit 逐字节一致、变长整数解码、手写 WebSocket 客户端与 tungstenite 服务端互通、变体顺序与敏感值掩码、历史 / 会话列表解析、Cookie 头与消息校验、Cookie 文件必须在仓库外且读后即删；真实登录态的 `#[ignore]` 用例由人工运行（`docs/spikes/MQTT-SPIKE.md` §2） |
@@ -2306,6 +2313,13 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
 - 安全自查：`grep -rn "acquire().await" backend/src` 为空（所有浏览器锁均为 `try_acquire`）；`tests/zhipin_http.rs` 与 `tests/task_login.rs` 断言 Cookie 值不出现在 `Debug` 输出与任务日志；测试夹具把 `cdp.port` 绑到空闲端口、关闭器为 fake，从不启动也不结束真实 Chrome；`--self-test` 不导入 DrissionPage；`pi_smoke` 使用临时 `PI_CODING_AGENT_DIR`，不读写 `~/.pi/agent/`。
 - **仍待人工**（需用户本人 BOSS 登录态与真实模型）：真实 Chrome 全链路、真实模型端到端（含 v0.4 清单 #5）、MQTT spike 实跑——见 §14.2 M1 验收表 #14–#16。
 
+**v0.8 M1 缺陷复核验证记录**（2026-12-04；实机 Windows 11；以下为修复后的完整执行结果，不沿用上方历史数字）：
+
+- 从 `backend/` 执行 `CARGO_INCREMENTAL=0 cargo clippy --all-targets -j 3`：通过、无警告；`CARGO_INCREMENTAL=0 cargo test -j 3 --no-fail-fast`：lib **145 通过**，集成 **28 个测试二进制 153 通过、0 失败、2 ignored**。ignored 仍是真实登录态 MQTT 用例与需本机 Pi 的 `pi_smoke`，未计入通过数。
+- 从仓库根目录执行 `python crawler/worker.py --self-test`：`self-test ok: 6 commands, 8 event types, 20 replay events`；`npm --prefix web run typecheck`、`npm --prefix web test`、`npm --prefix web run build` 均通过，Vitest **4 个文件 47 项通过**。
+- 新增回归覆盖：账号设置非法值 / DB 解码错误不得换绑；sidecar drain `Lagged` → `SIDECAR_EVENT_LOST`；任务 reservation 的退出等待与有界超时；活动任务 / 页面写期间删除方向均 409 且资源保留；WorkerError partial 入库后任务仍 failed 且暴露续采 stats；跨组合计数、EOF 停止、Cookie 域边界；Web 旧水位补偿、首快照低 seq 重置、连接代际与日志分页。
+- 覆盖边界：`Lagged` 为确定性单元测试，未新增完整 fake-sidecar 事件洪水集成测试；Jobs 的 loading 修复经代码审查与 Web 全量检查验证，未引入组件交互测试框架。真实 Chrome / 真实模型 / MQTT 三项仍为 ⏳ 待人工，fake sidecar 不能替代。
+
 ### 14.2 证据校验单测
 
 `evidence` 模块（§10.6）：
@@ -2327,23 +2341,23 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
 
 `zhipin::mask`：手机号、邮箱、URL、Markdown 链接、`www.`、`github.com/`、≥ 7 位数字、换行、201 字符（AC-10-2）。
 
-**M1 验收表**（v0.7，2026-12-04）。「自动化」= 当次 `cargo test` / Vitest / `--self-test` 的实际结果；标「待人工」的三行需要用户本人的 BOSS 登录态或真实模型，尚未执行，结论回写本表。
+**M1 验收表**（v0.8 缺陷复核，2026-12-04）。「自动化」= v0.8 记录的完整 `cargo test` / Vitest / `--self-test` 实际结果；标「待人工」的三行需要用户本人的 BOSS 登录态或真实模型，尚未执行，结论回写本表。
 
 | # | 验收项 | PRD | 证据 | 结果 |
 |---|---|---|---|---|
 | 1 | 方向采集配置：六个已知键字段级校验（关键词 ≤ 10 个、城市 ≤ 10 个且须在码表、上限各有范围）、PATCH 合并、`null` 复位、未知键保留；`AGENTS.md`「采集方向」段幂等渲染；Pi 运行中推迟到下次启动 | F-02-02 | `tests/projects_config.rs`（5）· `tests/mcp_collection.rs` update 两例 | ✅ 自动化 |
-| 2 | 登录任务：成功即绑定统一账号并持久化到期时间；账号一致只校验不换绑；不一致 → `BOSS_ACCOUNT_MISMATCH` + 作废登录态 + 丢桶 + 审计；sidecar 错误码原样落任务；10 分钟硬上限到点 → `LOGIN_TIMEOUT` 并向 sidecar 发 stop；stop → `stopping` → `stopped` 且运行中续租；停止无应答 → `STOP_TIMEOUT` 并重启 sidecar；sidecar 退出 → `SIDECAR_EXITED`；sidecar 重启失败 → 503 且不占队列与锁；槽位 / 锁 / 端口三种争用均 409 且逆序释放；重启后凭持久化到期时间派生登录态；日志不含 Cookie 值 | F-02-01 · AC-02-8 · AC-02-9 · AC-02-11 · AC-09-3 | `tests/task_login.rs`（12）· `tests/zhipin_http.rs`（9） | ✅ 自动化 |
-| 3 | 采集任务：批次即时入库并发 `jobs.updated`；停止后已入库保留，下次采集按库刷新既有岗位；停止留下的快照被入库并提示可续采；工作区外的 `partial_file` 忽略并告警；`COOKIE_EXPIRED` → failed + 作废登录态 + 再启动 409；`VERIFY_PAGE` 失败但保留岗位 / 浏览器 / 登录态；协议错误 ≥ 100 行 → `SIDECAR_PROTOCOL` + 重启；`STOP_TIMEOUT`；6 小时上限到点 → `TIMEOUT` 并发 stop；启动门禁（配置 / 登录态 / 槽位 / 锁 / 端口）；收尾时账号不一致 → failed 但保留岗位；`getUserInfo` 非过期失败不影响成功 | F-02-03 · F-02-04 · AC-02-3 · AC-02-5 · AC-02-8 | `tests/task_collection.rs`（12）· `tests/browser_lock.rs`（2） | ✅ 自动化 |
+| 2 | 登录任务：成功即绑定统一账号并持久化到期时间；账号一致只校验不换绑；设置读取失败 / 持久化值损坏 fail-closed，原绑定不被覆盖；不一致 → `BOSS_ACCOUNT_MISMATCH` + 作废登录态 + 丢桶 + 审计；sidecar 错误码原样落任务；10 分钟硬上限到点 → `LOGIN_TIMEOUT` 并向 sidecar 发 stop；stop → `stopping` → `stopped` 且运行中续租；停止无应答 → `STOP_TIMEOUT` 并重启 sidecar；sidecar 退出 → `SIDECAR_EXITED`；sidecar 重启失败 → 503 且不占队列与锁；槽位 / 锁 / 端口三种争用均 409 且逆序释放；重启后凭持久化到期时间派生登录态；日志不含 Cookie 值 | F-02-01 · AC-02-8 · AC-02-9 · AC-02-11 · AC-09-3 | `tests/task_login.rs`（14）· `tests/zhipin_http.rs`（9） | ✅ 自动化 |
+| 3 | 采集任务：批次即时入库并发 `jobs.updated`；停止后已入库保留，下次采集按库刷新既有岗位；停止留下的快照被入库并提示可续采；`WorkerError` 的 detail 快照经 Rust 校验后入库，任务仍 failed 且 stats 暴露 `partial_file / pending_details`；工作区外的 `partial_file` 忽略并告警；`COOKIE_EXPIRED` → failed + 作废登录态 + 再启动 409；`VERIFY_PAGE` 失败但保留岗位 / 浏览器 / 登录态；协议错误 ≥ 100 行 → `SIDECAR_PROTOCOL` + 重启；`STOP_TIMEOUT`；6 小时上限到点 → `TIMEOUT` 并发 stop；启动门禁（配置 / 登录态 / 槽位 / 锁 / 端口）；收尾时账号不一致 → failed 但保留岗位；`getUserInfo` 非过期失败不影响成功 | F-02-03 · F-02-04 · AC-02-3 · AC-02-5 · AC-02-8 | `tests/task_collection.rs`（13）· `tests/browser_lock.rs`（2） | ✅ 自动化 |
 | 4 | 断点续采：完整岗位与补回的详情入库后删除快照；被停止或仍待补 → 保留快照等下次续完；启动校验快照 / 登录态 / 资源争用（404 / 400 / 409）；失败保留快照 | F-02-05 · AC-02-7（P1） | `tests/process_partial.rs`（4）· `--self-test` 11b | ✅ 自动化 |
 | 5 | 浏览器锁与 CDP 预检：登录持锁时采集立即 409、释放时通知 `/ws/tasks`；实例按端口登记、按方向移除；预检全部分支（§14.1） | F-02-03 · AC-02-5 · AC-02-12 | `tests/browser_lock.rs`（2）· `tests/cdp_preflight.rs`（15） | ✅ 自动化（关闭器为 fake） |
 | 6 | 岗位库：upsert 保留 `first_seen_at` / `is_new`、同公司 + 职位 + 城市不同 `boss_job_id` 分别入库；全部筛选 / 排序 / 游标；看详情清零 `is_new`；REST 与 MCP 逐条一致、MCP `limit` ≤ 50；作用域与方向隔离；1000 行性能（数字见 §14.1） | F-06-01 · AC-02-6 · AC-06-1 · AC-06-2 | `tests/jobs_repo.rs`（1）· `tests/jobs_query.rs`（5）· `tests/mcp_jobs.rs`（4）· `tests/jobs_perf.rs`（1） | ✅ 自动化 |
-| 7 | 粗评分 v2：每条入库岗位带 1–5 分、理由、理由码、置信度、匹配级别；未配置档案时置信度为 low | F-02-08 · AC-02-4 | `scoring::coarse` / `jobs::normalize` 单测（lib 143 的一部分）· `tests/jobs_repo.rs` | ✅ 自动化 |
+| 7 | 粗评分 v2：每条入库岗位带 1–5 分、理由、理由码、置信度、匹配级别；未配置档案时置信度为 low | F-02-08 · AC-02-4 | `scoring::coarse` / `jobs::normalize` 单测（lib 145 的一部分）· `tests/jobs_repo.rs` | ✅ 自动化 |
 | 8 | 筛选项元数据：在线拉取与内置表合并并缓存 12 小时；部分失败与回退路径永远 200 | F-02-10 | `tests/filters_meta.rs`（2） | ✅ 自动化 |
 | 9 | MCP 11 个工具（§9.4）：两阶段确认的每条分支；`reject` / `supersede` 阻断；`request_login` / `start_collection` 批准后任务真的启动，`get_login_state` / `get_task_status` / `stop_collection` 如实跟随；`stop_collection` 免确认并按方向与采集类任务限定范围；重放时槽位已占 → `TASK_RUNNING` 且票据已消费 | F-02-11 · AC-04-2 | `tests/mcp_tools.rs`（4）· `tests/mcp_collection.rs`（12）· `tests/mcp_jobs.rs`（4）· `tests/skills.rs`（1） | ✅ 自动化 |
-| 10 | 任务查询 / 事件流 / 关闭：当前 / 历史 / 日志增量 / 事件补偿；`/ws/tasks` 快照首帧、有序增量、`Lagged` 重同步；孤儿对账；stop 只停任务，`POST /api/system/shutdown` 才关应用 | F-02-04 · AC-02-9 · AC-02-10 | `tests/tasks_rest.rs`（3）· `tests/tasks_ws.rs`（3）· `tests/shutdown.rs`（2） | ✅ 自动化 |
+| 10 | 任务查询 / 事件流 / 关闭与删除守卫：当前 / 历史 / 日志增量 / 事件补偿；`/ws/tasks` 快照首帧、有序增量、`Lagged` 重同步；孤儿对账；stop 只停任务，`POST /api/system/shutdown` 才关应用；退出先停止并等待任务终态且有界超时；活动任务 / 页面写期间删除方向均 409 且 DB 与目录保留 | F-02-04 · AC-02-9 · AC-02-10 | `tests/tasks_rest.rs`（3）· `tests/tasks_ws.rs`（3）· `tests/shutdown.rs`（4）· `tests/workspace.rs`（6） | ✅ 自动化 |
 | 11 | sidecar 契约与线程模型（§14.1 sidecar 行）；sidecar env 无 `BOSSAGENT_RUNTIME_TOKEN` | — | `tests/sidecar_contract.rs`（8）· `--self-test` 13 段剧本 | ✅ 自动化 |
 | 12 | Chrome 环境检测：缺失时标红并给出安装指引，存在时报版本；`/api/health` 的 `chrome` 段 | F-09-01 · AC-09-1 | `env_detect` 单测（`chrome_report_missing_and_found` 等）· `tests/cdp_preflight.rs` 的 health 例 · `tests/sidecar_contract.rs`（Chrome 拉不起来 → `CHROME_LAUNCH_FAILED`，用被文件占用的 profile 目录模拟，不开真实浏览器） | ✅ 自动化 |
-| 13 | Web：任务流 hook（快照优先、重连补偿去重、`lagged` → resync）、岗位查询参数构造、采集配置表单校验；Agent 流与确认卡（M0） | F-02-04 · F-06-01 | Vitest 40 项：`useTaskStream` · `jobsQuery` · `configForm` · `useAgentStream` | ✅ 自动化 |
+| 13 | Web：任务流 hook（快照优先、旧水位重连补偿去重、`lagged` → resync、新连接首快照低 seq 重置、连接代际隔离、日志分页）、岗位查询参数构造、采集配置表单校验；Agent 流与确认卡（M0）。Jobs 空方向 / 非法筛选清 loading 已修复，尚无专门组件交互测试 | F-02-04 · F-06-01 | Vitest 47 项：`useTaskStream` · `jobsQuery` · `configForm` · `useAgentStream` | ✅ 自动化（边界见 §14.1） |
 | 14 | **真实 Chrome 全链路**：设置页环境行显示 Chrome → 配置 2 关键词 × 2 城市、上限 60 → 「登录 BOSS」弹出 1440×900 窗口 → 扫码后 3 s 内登录态可用 → 重启应用仍可采集 → 采集 ≤ 60 条且每条含 JD → 中途停止不丢 → 断点续采 → 登录中启动采集 409 `BROWSER_BUSY` → 外部占用 `cdp.port` 时 409 `CDP_PORT_IN_USE` → 关闭 Electron 后 Rust 8 s 内退出 | AC-02-1 · AC-02-2 · AC-02-3 · AC-02-5 · AC-02-12 · AC-09-1 | 人工（PRD 限额内，遇验证页只验证 `VERIFY_PAGE` 路径） | ⏳ 待人工 |
 | 15 | **真实模型端到端**（含 v0.4 清单 #5）：对话「帮我采集上海的后端岗位」→ `start_collection` 预览确认卡 → 批准 → Pi 重放 → 任务面板进度 / 日志 → 「推荐几个岗位」→ `search_jobs` / `get_job` 卡片；未启用 `read` / `bash` 时 `job-search` 技能被内联进系统提示 | AC-04-1 · AC-04-2 · F-06-03 | 人工 | ⏳ 待人工 |
 | 16 | **MQTT spike 实跑**：A / B / C 三问与 go / no-go，结论回写 ADR-011 修订与 §16 | — | `docs/spikes/MQTT-SPIKE.md` §2 运行、§5 记录 | ⏳ 待人工 |
@@ -2387,14 +2401,17 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | 方向切换 | 切换 A → B | 旧 Pi 退出、新 Pi 启动；MCP 调用只返回 B（AC-01-3） |
 | 采集停止 | 运行中 `stop` | `stopped`；已入库 > 0（AC-02-3） |
 | 去重 | 同岗位两次采集 | `first_seen_at` 不变，`last_seen_at` 更新（`tests/jobs_repo.rs` · `tests/task_collection.rs`，M1） |
-| 登录任务（M1） | 假 sidecar 按 `login_state` / `cookies` / `done` 剧本运行，BOSS mock 应答 `getUserInfo`；逐例注入账号不一致、无 Cookie、用户信息过期、各类 sidecar 错误码、停止无应答、sidecar 退出、三种资源争用、重启失败 | 首次登录绑定统一账号并持久化到期时间；账号一致不换绑；不一致 → `BOSS_ACCOUNT_MISMATCH` + 作废登录态 + 丢桶 + 审计；sidecar 错误码原样落任务；`LOGIN_TIMEOUT` / `STOP_TIMEOUT` / `SIDECAR_EXITED`；409 / 503 且槽位、锁、实例逆序释放；重启后凭持久化到期时间派生登录态；日志与审计无 Cookie 值（`tests/task_login.rs` 12 项，AC-02-8 · AC-02-9 · AC-02-11） |
-| 采集任务（M1） | 假 sidecar 按剧本发出 log / progress / jobs_batch / done；逐例注入停止无应答、协议错误 ≥ 100 行、`COOKIE_EXPIRED`、`VERIFY_PAGE`、6 小时上限、启动门禁、收尾账号不一致、`getUserInfo` 非过期失败 | 批次即时入库并发 `jobs.updated`；停止保留已入库、下次采集按库刷新既有岗位；停止留下的快照被入库；工作区外的快照忽略并告警；失效 → failed + 登录态作废 + 再启动 409；验证页保留岗位 / 浏览器 / 登录态；`STOP_TIMEOUT` / `SIDECAR_PROTOCOL` / `TIMEOUT` 各自并发 stop 或重启 sidecar；门禁 400 / 409；收尾账号不一致 failed 但保留岗位；`getUserInfo` 其他失败不影响成功（`tests/task_collection.rs` 12 项，AC-02-3 · AC-02-5 · AC-02-8 · AC-09-3） |
+| 登录任务（M1） | 假 sidecar 按 `login_state` / `cookies` / `done` 剧本运行，BOSS mock 应答 `getUserInfo`；逐例注入账号不一致、账号设置非法值 / DB 读取错误、无 Cookie、用户信息过期、各类 sidecar 错误码、停止无应答、sidecar 退出、三种资源争用、重启失败 | 首次登录绑定统一账号并持久化到期时间；账号一致不换绑；设置异常 fail-closed 且原值不变；不一致 → `BOSS_ACCOUNT_MISMATCH` + 作废登录态 + 丢桶 + 审计；sidecar 错误码原样落任务；`LOGIN_TIMEOUT` / `STOP_TIMEOUT` / `SIDECAR_EXITED`；409 / 503 且槽位、锁、实例逆序释放；重启后凭持久化到期时间派生登录态；日志与审计无 Cookie 值（`tests/task_login.rs` 14 项，AC-02-8 · AC-02-9 · AC-02-11） |
+| 采集任务（M1） | 假 sidecar 按剧本发出 log / progress / jobs_batch / done；逐例注入停止无应答、协议错误 ≥ 100 行、`COOKIE_EXPIRED`、`VERIFY_PAGE`（含携带 partial 的 WorkerError）、6 小时上限、启动门禁、收尾账号不一致、`getUserInfo` 非过期失败 | 批次即时入库并发 `jobs.updated`；停止保留已入库、下次采集按库刷新既有岗位；停止留下的快照被入库；WorkerError 快照入库后仍 failed 且 stats 提供续采入口；工作区外的快照忽略并告警；失效 → failed + 登录态作废 + 再启动 409；验证页保留岗位 / 浏览器 / 登录态；`STOP_TIMEOUT` / `SIDECAR_PROTOCOL` / `TIMEOUT` 各自并发 stop 或重启 sidecar；门禁 400 / 409；收尾账号不一致 failed 但保留岗位；`getUserInfo` 其他失败不影响成功（`tests/task_collection.rs` 13 项，AC-02-3 · AC-02-5 · AC-02-8 · AC-09-3） |
 | 断点续采（M1） | 写入快照后启动 `process_partial`：全部补全 / 被停止或仍待补 / 快照不存在 / 登录态失效 / 资源争用 / sidecar 报错 | 全部补全后快照被删；否则保留供下次续完；404 / 400 / 409；失败保留快照（`tests/process_partial.rs` 4 项，AC-02-7） |
 | 岗位查询与 MCP 读工具（M1） | 同一入库样本集经 REST 与 MCP 各查一遍（全部筛选 / 排序 / 游标 / 详情 / 关联）；他方向与外部只读 token | 结果逐条一致；MCP `limit` ≤ 50；看详情清零 `is_new`；方向隔离（`tests/jobs_query.rs` 5 · `tests/mcp_jobs.rs` 4 · `tests/jobs_repo.rs` 1，AC-02-6 · AC-06-2） |
 | MCP 写工具两阶段（M1） | `update_project_config` / `request_login` / `start_collection` 的预览 → approve → 重放 → consume；reject / supersede；槽位已占时重放；Pi 运行中改配置 | 预览与拒绝从不启动任务 / Chrome；批准后任务真的入队，`get_login_state` / `get_task_status` / `stop_collection` 如实跟随；`TASK_RUNNING` 时票据已消费；Pi 运行中配置推迟到下次启动（`tests/mcp_collection.rs` 12 项，AC-04-2） |
 | BOSS HTTPS 读重试（M1） | mock 服务端依次返回 5xx / 429 / 超时后成功；`code≠0` 与风控码；超大响应；重定向 | 500 ms / 1 s / 2 s 退避且次数有界；风控码与 4xx 不重试；不跟随重定向；1 MiB 截断（`tests/zhipin_http.rs` 9 项，ADR-023） |
 | 筛选项元数据（M1） | mock 三个公共 URL 成功 / 部分失败 / 全部失败 | `boss` / `partial` / `fallback` 三种来源都返回 200，前两者才写缓存（`tests/filters_meta.rs` 2 项，F-02-10） |
-| 删除方向 | 删除后 | DB 记录与 `p_<id>` 目录不存在；路径越界返回 400（AC-01-2） |
+| 删除方向 | 正常删除；分别预占活动 `TaskSlot`、持 `PageWrite` 浏览器锁后删除 | 正常删除后 DB 记录与 `p_<id>` 目录不存在，路径越界返回 400；活动任务 → `TASK_RUNNING`、页面写 → `BROWSER_BUSY`，两种失败时 DB 与目录均保留；守卫释放后可删除（`tests/workspace.rs` 6 项，AC-01-2） |
+| 退出前任务收尾（v0.8） | 活动假任务上运行 `stop_for_shutdown`；另让假任务拒绝收尾并注入零停止期限 | 先收到 cancel，未收尾时 helper 不返回；落终态并释放槽位后成功；不收尾时有界超时返回 false，不无限等待（`tests/shutdown.rs` 4 项；队列 reservation 覆盖另有 lib 单测） |
+| sidecar 订阅溢出（v0.8） | 容量 2 的 broadcast 预发 4 条日志，再调用真实 `drain_events` | 确定丢失 2 条并返回 `SIDECAR_EVENT_LOST`，不得静默继续；登录 / 采集重启分支由同一错误码纳入。此项为 lib 确定性单测，尚无完整 fake-sidecar 洪水集成场景 |
+| Web 任务流（v0.8） | 对纯逻辑注入 lagged 快照、普通 / REST 快照、新连接低 seq、分页游标不前进与连接失效 | lagged 从旧水位补偿；普通路径单调；只有首快照允许重置；游标必须前进且分页至 EOF；代际失效中止（`useTaskStream.test.ts`，Vitest 总 47 项） |
 | 建议审阅闭环 | Agent 持旧草案，UI 改 decisions / rebind 后再生成 | `get_resume_suggestions` 返回最新 revision / decisions；非 approved + safe 项保存正文失败 |
 | 面试生命周期 | create 后未出首题；同 Pi 会话重复 create；注入旧 pi_session_id 标记 | 创建即 active；重复 `INTERVIEW_ACTIVE`；旧会话事件不入库（AC-08-7） |
 
@@ -2573,7 +2590,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 
 - **背景**：节流与熔断需要保护真实平台账号；若 CookieJar 跨方向共享或任意换绑，会把 A 方向的身份用于 B 方向发送，并绕过账号级限制。
 - **候选**：(a) 全局 Cookie 单桶；(b) 各方向独立账号与独立限流；(c) 全方向绑定同一稳定 BOSS 账号 ID，Cookie 与 Chrome profile 仍按方向分桶。
-- **决定**：(c)。首次登录写 `boss.account_id`；后续登录与平台写预检均经权威用户信息核对，不匹配拒绝换绑。`CookieJar[project_id]` 不向其他方向回退。
+- **决定**：(c)。首次登录写 `boss.account_id`；后续登录与平台写预检均经权威用户信息核对，不匹配拒绝换绑。设置读取失败或持久化值损坏必须 fail-closed，只有键不存在才进入首次绑定。`CookieJar[project_id]` 不向其他方向回退。
 - **后果**：方向间不会混用身份；所有方向共享节流、每日招呼额度与熔断。重启后内存 Cookie 丢失，需轻量刷新，不能仅凭 Chrome profile 执行发送。
 - **PRD**：§3.0、§3.9、§4.5、§6.5、F-10-06。
 
@@ -2655,7 +2672,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
   - **任务启动时序**（§8.2 / §7.5 / §7.6）：`reserve 槽位 → lock.try_acquire → CDP 预检（§4.4 规则 4）→ 插入 tasks 行(queued) → 发 task.update → spawn 任务体`。`LockGuard` **移入任务体**（队列结构不存锁），与 `TaskSlot` 一起在任务终结时释放；启动路径上任一步失败按逆序释放已占资源，不留下 `queued` 空行、不发事件。ADR-007「全部非阻塞」不变：`try_acquire` 仍在请求路径上同步执行，调用方立即得到 409。
   - **顺延与并入**：sidecar 的 PyInstaller 打包顺延至 M6（§2.3 / §17），M1–M5 以本机 Python 运行 `crawler/worker.py`（`env_detect.python` 门控）；M0 §14.1 #5「真实模型端到端」并入 M1 人工验收（§14.1 / §14.2）；MQTT 可行性 spike 仍为 M1 末 time-box（ADR-011、§16）。
 - **未选原因**：(1)(a) 需改 PRD 且让「停止任务」与「退出应用」耦合——UI 任何误调都会杀掉应用，MCP `stop_collection` 也将无法安全复用该端点；(2)(a) 对写请求重试会放大风控与重复写入风险，(c) 让一次瞬时网络抖动直接导致 `getUserInfo` / 筛选项元数据失败；(3)(a) 加锁失败后要删除已插入的行并撤回已发事件，(b) 锁失败时行已可见——两者都会产生「闪现的 queued 任务」。
-- **后果**：`tests/shutdown.rs` 固化两个端点的边界（停止任务不得触发关闭信号）；`with_read_retry` 是所有 BOSS 读请求的唯一重试入口；任务启动失败路径统一按逆序释放，`TaskQueue::launch` 之前失败不得调用；§16 新增「Electron 与 Rust 版本配套」风险。
+- **后果**：`tests/shutdown.rs` 固化两个端点的边界（停止任务不得触发关闭信号）以及退出先 cancel、等待终态和有界超时；`with_read_retry` 是所有 BOSS 读请求的唯一重试入口；任务启动失败路径统一按逆序释放，`TaskQueue::launch` 之前失败不得调用；删除方向复用同一 reservation，再加 `ProjectDelete` 浏览器锁，双守卫持续到删除完成；§16 新增「Electron 与 Rust 版本配套」风险。
 - **PRD**：§3.2 异常与边界、F-02-04、AC-02-5、AC-02-10、AC-02-11、AC-02-12、§4「任务事件通道」、§6.5、§6.8。
 
 ### ADR-024 M1 实现决策：相似岗位键用 sha256、两级采集上限、断点续采的线程与快照归属、CDP 预检先绑定、停止应答期限
@@ -2664,8 +2681,8 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 - **候选**：(1)(a) 按 PRD 用 md5（新增 `md-5` 依赖）；(b) 用 sha256 并回写 PRD。(2)(a) 三个上限都按整次任务计；(b) `new_job_target` / `max_scrolls` 按单个「关键词 × 城市」组合计、`max_jobs` 按整次任务计且只计新岗位。(3)(a) 另开一条不碰浏览器的快速路径；(b) 与 login / collect 共用同一个工作线程与登录探针，快照去留由 Rust 决定。(4)(a) 维持「先探测」；(b) 先试 `TcpListener::bind`，并自动关闭命令行归属本应用的遗留 Chrome。(5)(a) 不设期限；(b) 15 s。
 - **决定**：(1)(b)、(2)(b)、(3)(b)、(4)(b)、(5)(b)。
   - **`similarity_key` = sha256(norm_company + U+001F + norm_title + U+001F + norm_city) 的 hex**（§10.2）：只用于相似岗位分组与展示，不作唯一键、不作安全用途，算法属实现细节；PRD v0.9 已同步。岗位唯一性仍由 `(project_id, boss_job_id)` 保证（AC-02-6）。
-  - **两级采集上限**（§9.6）：`limits.new_job_target` 是**单个**「关键词 × 城市」组合期望的新岗位数，达到即结束该组合的滚动；`limits.max_jobs` 是**整次任务**的新岗位上限（不含 `existing_job_ids` 里已入库的岗位），达到后不再浏览别的组合，但已发现岗位的详情照常补全；`limits.max_scrolls` 是单个组合最多滚动屏数；连续 5 屏无新卡片也结束该组合。
-  - **断点续采**（§7.6）：`process_partial` 与 login / collect 共用 sidecar 的**同一个工作线程**（同样的 busy 拒绝、`stop` 语义与 `seq` 序列）。先回传快照里详情完整的岗位——Rust 即时入库，随后的失败不影响它们；只有存在待补详情时才附着 / 拉起 Chrome 并做登录探针，此时缺 `chrome_profile` / `port` → `PARSE_ERROR`。快照文件 sidecar **只写不删**：`done` 带 `partial_file` 表示仍有残留；Rust 只在「整单处理完且未被停止」时删除快照，其余情况保留供下次续采。`partial_file` 必须在方向工作区内且 ≤ 64 MB，否则忽略并记日志。
+  - **两级采集上限**（§9.6）：`limits.new_job_target` 是**单个**「关键词 × 城市」组合期望的新岗位数，达到即结束该组合的滚动；`limits.max_jobs` 是**整次任务**的新岗位上限（不含 `existing_job_ids` 里已入库的岗位），达到后不再浏览别的组合，但已发现岗位的详情照常补全；`limits.max_scrolls` 是单个组合最多滚动屏数；连续 5 屏无新卡片也结束该组合。`combo_new` 只增加本次运行 `run.cards` 尚未覆盖的新岗位，跨组合重复发现不得重复抬高目标进度。
+  - **断点续采**（§7.6）：`process_partial` 与 login / collect 共用 sidecar 的**同一个工作线程**（同样的 busy 拒绝、`stop` 语义与 `seq` 序列）。先回传快照里详情完整的岗位——Rust 即时入库，随后的失败不影响它们；只有存在待补详情时才附着 / 拉起 Chrome 并做登录探针，此时缺 `chrome_profile` / `port` → `PARSE_ERROR`。正常、停止与 `WorkerError` 共用 flush / 快照收尾；异常把已写快照的绝对路径放在 `error.detail.partial_file`。快照文件 sidecar **只写不删**：`done` 或错误 detail 带 `partial_file` 表示仍有残留；Rust 只在「整单处理完且未被停止」时删除快照，其余情况保留供下次续采。`partial_file` 必须由 `load_partial` 校验为方向工作区内的普通文件且 ≤ 64 MB、JSON 结构合法，否则忽略并记日志；WorkerError 入库不改变任务的 `failed` 终态，失败 stats 保留 `partial_file / pending_details` 供续采。
   - **CDP 预检**（§4.4 规则 4 / 规则 5）：空闲判定先试 `TcpListener::bind`（成功即空闲，零延迟），失败再 `GET /json/version`；有监听时按规则 4 分四类处置。命令行归属本应用的遗留 `chrome.exe` 主进程在预检与启动对账两处自动关闭并审计 `chrome.cleanup`；其余未登记程序一律 `CDP_PORT_IN_USE`，**不附加到未知实例**。只结束登记 pid 且镜像为 `chrome.exe` 的进程。
   - **停止应答期限** `STOP_REPLY_DEADLINE = 15 s`（§8.2 / §12.1）：`stop` 发出后等 `done{stopped:true}`，超时 → `failed(STOP_TIMEOUT)` 并重启 sidecar；已入库的岗位保留，已登记的 Chrome 实例保留供下次接管。sidecar 正常路径 1 s 内收尾（`--self-test` 断言），15 s 只兜住卡死的情况；DrissionPage 的 `page.get` 默认页面加载超时为 30 s，真实网络下停止有可能撞上这个期限——有意接受的取舍见 §16。
 - **未选原因**：(1)(a) 为非安全用途多引一个依赖；(2)(a) 第一个组合就会吃光名额，后面的城市 / 关键词形同虚设，与 PRD「每次新增目标数」的用语和 AC-02-2 的多组合验收不符；(3)(a) 两条线程会同时碰同一个 Chrome profile，`stop` / `seq` 语义还得再做一份，由 sidecar 删快照则失败重试时无快照可用；(4)(a) 每次启动任务先等约 2 s 的连接超时，不处理遗留 Chrome 则应用崩溃后 `CDP_PORT_IN_USE` 会一直出现、只能让用户手动结束进程；(5)(a) sidecar 卡死时任务永远停在 `stopping`，槽位与锁不释放。
@@ -2814,7 +2831,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | `login_state` | `seq` `state`（pending / ok / expired / unknown） | `pid`（`pending` 时上报，Rust 据此登记 Chrome 实例）· `cookie_expires_at`（`ok` 时） | `pending` → `BrowserInstances::register` + 续租；`ok` → 等待 `cookies`；到期时间由 Rust 在账号绑定成功后写 `login.cookie_expires_at.<project_id>` |
 | `cookies` | `seq` `items[{name,value,domain,expires_at}]` | — | 当前方向 `CookieBucket`（登录：调 `getUserInfo` 绑定统一账号；采集：刷新桶并校验账号），不跨方向回退 |
 | `done` | `seq` `id` `stats{collected,added,detail_fetched,stopped}` | `partial_file`（采集结束时仍有待补详情，或被停止且有已补全未发出的岗位；断点续采被停止或仍有待补时） | 任务 → done / stopped；`partial_file` 在工作区内才入库并写进 `stats`，续采整单完成才删快照 |
-| `error` | `seq` `id` `code` `message` | `detail`（如 `VERIFY_PAGE` 的 `{url}`） | 任务 → failed（`error_code` 保留 sidecar 原码）；`VERIFY_PAGE` 只提示人工处理，不触发平台写 breaker；`LOGIN_TIMEOUT` 为登录长轮询耗尽 |
+| `error` | `seq` `id` `code` `message` | `detail`（如 `VERIFY_PAGE` 的 `{url}`；`WorkerError` 收尾成功时可含 `partial_file`，Rust 按 §7.6 校验、入库并保留 failed） | 任务 → failed（`error_code` 保留 sidecar 原码）；`VERIFY_PAGE` 只提示人工处理，不触发平台写 breaker；`LOGIN_TIMEOUT` 为登录长轮询耗尽 |
 | `ocr_result` | `seq` `id` `text` | `pages` | 写 `raw_text_path` |
 
 **`jobs_batch.items[]` 字段**：`boss_job_id`(string, 必填) · `encrypt_job_id`(string, 必填；列表 API `encryptJobId`，缺失时由 `url` 正则恢复) · `title` · `company` · `city` · `district` · `salary` · `exp` · `edu` · `desc`（≤ 200 KB）· `url` · `security_id` · `skills[]` · `welfare[]` · `brand{industry,scale,stage}` · `hr{name,title}` · `live_status`（open / closed / unknown）· `raw{}`（≤ 64 KB，可裁剪）。
@@ -2868,7 +2885,7 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 
 非错误结果（`ok:true` + `data.status`）：`already_greeted`（AC-10-9）· `already_exchanged`（AC-10-6）· `unverified` · `message_verified` · `exchange_verified` · `already_sent` · `rejected`（平台业务拒绝，执行流程终结并触发相应熔断；协议调用本身有结构化结果）。`not_sent` 不是工具返回值，而是人工核对 `resolve` 写入的 `platform_write_attempts.result`（释放预占、不熔断）。
 
-**任务终态 `error_code`**（仅用于任务记录 `tasks.error_code` / `TaskView`，不代表用户其余请求失败；Rust 自判的码是 `tasks::service` 与 `storage::repos::tasks` 的 `ERROR_*` 常量）：`TASK_ORPHANED`（启动对账，§12.5）· `LOGIN_TIMEOUT`（登录长轮询耗尽 10 min 租约）· `COOKIE_EXPIRED` · `COOKIE_NOT_READY` · `VERIFY_PAGE` · `CHROME_LAUNCH_FAILED` · `PARSE_ERROR` · `NETWORK` · `TIMEOUT`（采集超过 6 小时上限）· `INTERNAL` · `SIDECAR_EXITED`（运行中 sidecar 进程退出，§12.1）· `SIDECAR_PROTOCOL`（sidecar 输出累计 100 行无法解析）· `STOP_TIMEOUT`（`stop` 后 15 s 内未确认，ADR-024）· `BOSS_ACCOUNT_MISMATCH`。sidecar 上报的码由 `task_error_code` 原样落任务；`SIDECAR_PROTOCOL` 与 `STOP_TIMEOUT` 会立即重启 sidecar，`SIDECAR_EXITED` 之后由下一个任务的 `ensure_sidecar` 重新拉起。
+**任务终态 `error_code`**（仅用于任务记录 `tasks.error_code` / `TaskView`，不代表用户其余请求失败；Rust 自判的码是 `tasks::service` 与 `storage::repos::tasks` 的 `ERROR_*` 常量）：`TASK_ORPHANED`（启动对账，§12.5）· `LOGIN_TIMEOUT`（登录长轮询耗尽 10 min 租约）· `COOKIE_EXPIRED` · `COOKIE_NOT_READY` · `VERIFY_PAGE` · `CHROME_LAUNCH_FAILED` · `PARSE_ERROR` · `NETWORK` · `TIMEOUT`（采集超过 6 小时上限）· `INTERNAL` · `SIDECAR_EXITED`（运行中 sidecar 进程退出，§12.1）· `SIDECAR_PROTOCOL`（sidecar 输出累计 100 行无法解析）· `SIDECAR_EVENT_LOST`（Rust 的 sidecar 事件订阅 `Lagged`；已丢失事件，任务失败并重启 sidecar）· `STOP_TIMEOUT`（`stop` 后 15 s 内未确认，ADR-024）· `BOSS_ACCOUNT_MISMATCH`。sidecar 上报的码由 `task_error_code` 原样落任务；`SIDECAR_PROTOCOL`、`SIDECAR_EVENT_LOST` 与 `STOP_TIMEOUT` 会立即重启 sidecar，`SIDECAR_EXITED` 之后由下一个任务的 `ensure_sidecar` 重新拉起。
 
 ---
 

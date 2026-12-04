@@ -128,6 +128,8 @@ async fn main() -> anyhow::Result<()> {
 
     state.shutdown.trigger();
     sweep.abort();
+    // 先让活动任务保存已入库岗位 / partial 并落终态，再停 Pi、sidecar 与 Chrome；超时后仍按既有策略强杀。
+    bossagent_backend::tasks::service::stop_for_shutdown(&state).await;
     // 有序停止 Pi（关 stdin → 等 ≤ 5 s → kill）与 sidecar（关 stdin → 等 ≤ 3 s → kill），关闭已登记 Chrome，再记录审计与刷日志
     if let Err(e) = state.pi.stop(&state).await {
         tracing::warn!(error = %e, "pi stop failed during shutdown");

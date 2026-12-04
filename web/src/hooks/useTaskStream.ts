@@ -3,7 +3,9 @@
 // - 记录全局 last_seq；重连或快照带 `hint=resync` 时用 `GET /api/tasks/events?since=` 补偿：
 //   回放的 `task.update` 只补还没见过的 seq（快照优先），日志行按 `n` 去重合并；
 //   `events_complete=false` 则改用 `current` + `logs` 接口校准，不假装事件完整。
-// - 快照里是运行中的任务而本地还没有它的日志（刷新页面 / 断线期间换了任务）→ 先拉一次 `logs?since=0`。
+// - 每个 WebSocket 连接有独立代际，旧 socket / REST 不得写入新连接；仅连接首个快照可识别后端
+//   重启后的低 seq，清空旧任务与日志并从头校准，其余快照与 REST 校准保持序号单调。
+// - 快照里是运行中的任务而本地还没有它的日志（刷新页面 / 断线期间换了任务）→ 按 `next_since/eof` 从 0 拉完整日志。
 // - 空闲快照但本地任务未终结 → 终态事件已丢失，按 id 读权威视图。
 // - 登录态随快照与任务终态刷新；只接受与当前方向一致（或尚未选方向）的视图。
 
@@ -13,6 +15,7 @@ import type {
   LogLine,
   LoginStateView,
   TaskEnvelope,
+  TaskLogsResponse,
   TaskSnapshot,
   TaskStatus,
   TaskView,
@@ -36,7 +39,7 @@ export interface TaskStreamState {
 export type TaskAction =
   | { type: 'connection'; value: ConnectionState }
   /** `loginState` 省略表示保留现有视图（快照里的视图属于别的方向）。 */
-  | { type: 'snapshot'; payload: TaskSnapshot; loginState?: LoginStateView | null }
+  | { type: 'snapshot'; payload: TaskSnapshot; loginState?: LoginStateView | null; reset?: boolean }
   | { type: 'taskUpdate'; view: TaskView; seq: number }
   /** REST 读到的视图（`GET /tasks/:id`、stop 响应）：没有 seq，只用于校准同一任务且不回退状态。 */
   | { type: 'taskView'; view: TaskView }
@@ -101,6 +104,49 @@ export function planSnapshot(task: TaskView | null, lines: LogLine[], payload: T
   return { loadLogsFor: null, refreshTask: task && !isTerminal(task.status) ? task.id : null, resyncSince: resync ? since : null };
 }
 
+export interface PreparedSnapshot extends SnapshotFollowUp {
+  /** 仅新连接首帧检测到后端重启时为 true：清掉上一后端的任务与日志。 */
+  reset: boolean;
+  /** 应用快照后的序号水位；普通快照与 REST 校准始终保持单调。 */
+  lastSeq: number;
+}
+
+/** 在写 lastSeqRef 之前准备好快照的所有决策，避免 lagged 补偿误用快照自身序号。 */
+export function prepareSnapshot(
+  task: TaskView | null,
+  lines: LogLine[],
+  payload: TaskSnapshot,
+  since: number,
+  allowReset = false,
+): PreparedSnapshot {
+  const reset = allowReset && payload.latest_seq < since;
+  if (reset) {
+    // 新后端的任务 id / 日志行号不可与旧后端混用；从日志 0 重新校准。
+    return { loadLogsFor: payload.current?.id ?? null, refreshTask: null, resyncSince: null, reset, lastSeq: payload.latest_seq };
+  }
+  return { ...planSnapshot(task, lines, payload, since), reset, lastSeq: Math.max(since, payload.latest_seq) };
+}
+
+/** 单页最多 2000 行；游标必须前进，另有页数上限防御异常服务端导致死循环。 */
+export const MAX_LOG_PAGES = 100;
+
+export async function fetchAllLogPages(
+  fetchPage: (since: number) => Promise<TaskLogsResponse>,
+  since = 0,
+  shouldContinue: () => boolean = () => true,
+): Promise<LogLine[]> {
+  const lines: LogLine[] = [];
+  let cursor = since;
+  for (let page = 0; page < MAX_LOG_PAGES && shouldContinue(); page += 1) {
+    const result = await fetchPage(cursor);
+    if (!shouldContinue()) break;
+    lines.push(...result.lines);
+    if (result.eof || !Number.isSafeInteger(result.next_since) || result.next_since <= cursor) break;
+    cursor = result.next_since;
+  }
+  return lines;
+}
+
 function withTask(state: TaskStreamState, task: TaskView): TaskStreamState {
   // 换了任务 → 日志重新开始；同一任务保留已收到的行
   return { ...state, task, lines: state.task?.id === task.id ? state.lines : [] };
@@ -112,12 +158,13 @@ export function reducer(state: TaskStreamState, action: TaskAction): TaskStreamS
       return { ...state, connection: action.value };
     case 'snapshot': {
       const { current, latest_seq } = action.payload;
+      const base = action.reset ? { ...state, task: null, lines: [] } : state;
       // 空闲快照：本地任务若仍未终结，保留它等待按 id 校准（终态事件在断线期间丢失）
-      const task = current ?? state.task;
+      const task = current ?? base.task;
       return {
-        ...(task ? withTask(state, task) : state),
+        ...(task ? withTask(base, task) : base),
         loginState: action.loginState === undefined ? state.loginState : action.loginState,
-        lastSeq: Math.max(state.lastSeq, latest_seq),
+        lastSeq: action.reset ? latest_seq : Math.max(state.lastSeq, latest_seq),
       };
     }
     case 'taskUpdate': {
@@ -171,20 +218,19 @@ export function useTaskStream(projectId: number | null) {
   const everConnectedRef = useRef(false);
   const generationRef = useRef(0);
   const stoppingRef = useRef(false);
-  const resyncRef = useRef<(since: number) => Promise<void>>(async () => {});
+  const resyncRef = useRef<(since: number, generation: number) => Promise<void>>(async () => {});
 
-  const loadLogs = useCallback(async (taskId: number, since: number) => {
-    const generation = generationRef.current;
+  const loadLogs = useCallback(async (taskId: number, since: number, generation: number) => {
     try {
-      const result = await api.tasks.logs(taskId, since);
-      if (generation === generationRef.current) dispatch({ type: 'lines', taskId, lines: result.lines });
+      const current = () => generation === generationRef.current;
+      const lines = await fetchAllLogPages((nextSince) => api.tasks.logs(taskId, nextSince), since, current);
+      if (current()) dispatch({ type: 'lines', taskId, lines });
     } catch {
       // 日志暂不可读：保留已有行，下次补偿再试
     }
   }, []);
 
-  const refreshTask = useCallback(async (taskId: number) => {
-    const generation = generationRef.current;
+  const refreshTask = useCallback(async (taskId: number, generation: number) => {
     try {
       const view = await api.tasks.get(taskId);
       if (generation === generationRef.current) dispatch({ type: 'taskView', view });
@@ -194,29 +240,31 @@ export function useTaskStream(projectId: number | null) {
   }, []);
 
   const applySnapshot = useCallback(
-    (payload: TaskSnapshot) => {
-      const since = lastSeqRef.current;
-      lastSeqRef.current = Math.max(since, payload.latest_seq);
+    (payload: TaskSnapshot, since: number, generation: number, allowReset = false) => {
+      if (generation !== generationRef.current) return;
+      const plan = prepareSnapshot(stateRef.current.task, stateRef.current.lines, payload, since, allowReset);
+      lastSeqRef.current = plan.lastSeq;
       const loginState = payload.login_state;
       const mine = loginState !== null && (projectIdRef.current === null || loginState.project_id === projectIdRef.current);
-      dispatch({ type: 'snapshot', payload, loginState: mine ? loginState : undefined });
-      const plan = planSnapshot(stateRef.current.task, stateRef.current.lines, payload, since);
-      if (plan.loadLogsFor !== null) void loadLogs(plan.loadLogsFor, 0);
-      if (plan.refreshTask !== null) void refreshTask(plan.refreshTask);
-      // 服务端订阅方落后 → 补偿 since 之后的事件
-      if (plan.resyncSince !== null) void resyncRef.current(plan.resyncSince);
+      dispatch({ type: 'snapshot', payload, loginState: mine ? loginState : undefined, reset: plan.reset });
+      if (plan.loadLogsFor !== null) void loadLogs(plan.loadLogsFor, 0, generation);
+      if (plan.refreshTask !== null) void refreshTask(plan.refreshTask, generation);
+      // 服务端订阅方落后 → 从应用快照前的水位补偿事件
+      if (plan.resyncSince !== null) void resyncRef.current(plan.resyncSince, generation);
     },
     [loadLogs, refreshTask],
   );
 
   const applyEnvelope = useCallback(
-    (env: TaskEnvelope) => {
-      const since = lastSeqRef.current;
-      lastSeqRef.current = Math.max(since, env.seq);
+    (env: TaskEnvelope, generation: number, firstSnapshot = false) => {
+      if (generation !== generationRef.current) return;
+      if (env.kind === 'task.snapshot') {
+        // since 必须在快照推进水位之前取值；只有本连接首帧允许识别后端重启。
+        applySnapshot(env.payload as TaskSnapshot, lastSeqRef.current, generation, firstSnapshot);
+        return;
+      }
+      lastSeqRef.current = Math.max(lastSeqRef.current, env.seq);
       switch (env.kind) {
-        case 'task.snapshot':
-          applySnapshot(env.payload as TaskSnapshot);
-          break;
         case 'task.update':
           dispatch({ type: 'taskUpdate', view: env.payload as TaskView, seq: env.seq });
           break;
@@ -232,26 +280,32 @@ export function useTaskStream(projectId: number | null) {
   );
 
   const resync = useCallback(
-    async (since: number) => {
-      const generation = generationRef.current;
+    async (since: number, generation: number) => {
+      if (generation !== generationRef.current) return;
       try {
         const result = await api.tasks.events(since);
         if (generation !== generationRef.current) return;
         // REST 往返期间实时流可能已送到更新的 seq：旧 update 由 reducer 按 seq 忽略，日志按 n 去重
-        for (const env of result.events) applyEnvelope(env);
+        for (const env of result.events) applyEnvelope(env, generation);
         if (result.events_complete) return;
         // 更早的事件已淘汰：以 current + 日志接口校准，不假装事件完整
         const before = stateRef.current.task;
         const current = await api.tasks.current();
         if (generation !== generationRef.current) return;
         if (current.latest_seq >= lastSeqRef.current) {
-          applySnapshot({ current: current.task, latest_seq: current.latest_seq, login_state: current.login_state });
+          applySnapshot(
+            { current: current.task, latest_seq: current.latest_seq, login_state: current.login_state },
+            lastSeqRef.current,
+            generation,
+          );
         }
         if (current.task) {
           // 同一任务：补齐断线期间的日志；换了任务时 applySnapshot 已从头拉取
-          if (before?.id === current.task.id && stateRef.current.lines.length > 0) await loadLogs(current.task.id, maxLineNo(stateRef.current.lines));
+          if (before?.id === current.task.id && stateRef.current.lines.length > 0) {
+            await loadLogs(current.task.id, maxLineNo(stateRef.current.lines), generation);
+          }
         } else if (before && !isTerminal(before.status)) {
-          await refreshTask(before.id);
+          await refreshTask(before.id, generation);
         }
       } catch {
         // 补偿失败：下一次快照 / 重连再试
@@ -267,16 +321,20 @@ export function useTaskStream(projectId: number | null) {
     let reconnectTimer: number | undefined;
     let resyncTimer: number | undefined;
     let socket: WebSocket | null = null;
-    const generation = ++generationRef.current;
+    const isCurrent = (candidate: WebSocket, generation: number) => !closed && socket === candidate && generation === generationRef.current;
 
     const connect = () => {
       if (closed) return;
+      // 每次新建 socket 都换连接代际：旧事件、旧补偿与旧日志响应全部失效。
+      const generation = ++generationRef.current;
       dispatch({ type: 'connection', value: everConnectedRef.current ? 'reconnecting' : 'connecting' });
       const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
       // 全局通道，不带 project_id：切换方向不重连（ARCH §9.3、AC-02-10）
-      socket = new WebSocket(`${scheme}://${window.location.host}/ws/tasks`);
-      socket.onopen = () => {
-        if (closed) return;
+      const candidate = new WebSocket(`${scheme}://${window.location.host}/ws/tasks`);
+      socket = candidate;
+      let snapshotSeen = false;
+      candidate.onopen = () => {
+        if (!isCurrent(candidate, generation)) return;
         attempt = 0;
         const since = lastSeqRef.current;
         const first = !everConnectedRef.current;
@@ -284,19 +342,23 @@ export function useTaskStream(projectId: number | null) {
         dispatch({ type: 'connection', value: 'open' });
         // 服务端随后发送快照；重连时先记下旧 seq，再用 REST 补齐缺口
         if (!first && since > 0) {
-          resyncTimer = window.setTimeout(() => void resyncRef.current(since), 50);
+          resyncTimer = window.setTimeout(() => void resyncRef.current(since, generation), 50);
         }
       };
-      socket.onmessage = (event) => {
-        if (closed) return;
+      candidate.onmessage = (event) => {
+        if (!isCurrent(candidate, generation)) return;
         const env = parseTaskEnvelope(event.data);
-        if (env) applyEnvelope(env);
+        if (!env) return;
+        const firstSnapshot = env.kind === 'task.snapshot' && !snapshotSeen;
+        if (env.kind === 'task.snapshot') snapshotSeen = true;
+        applyEnvelope(env, generation, firstSnapshot);
       };
-      socket.onerror = () => {
-        socket?.close();
+      candidate.onerror = () => {
+        if (isCurrent(candidate, generation)) candidate.close();
       };
-      socket.onclose = () => {
-        if (closed) return;
+      candidate.onclose = () => {
+        if (!isCurrent(candidate, generation)) return;
+        window.clearTimeout(resyncTimer);
         dispatch({ type: 'connection', value: everConnectedRef.current ? 'reconnecting' : 'closed' });
         attempt += 1;
         const delay = Math.min(1000 * 2 ** Math.min(attempt - 1, 5), 30000);
@@ -308,10 +370,12 @@ export function useTaskStream(projectId: number | null) {
     return () => {
       closed = true;
       everConnectedRef.current = false;
-      if (generationRef.current === generation) generationRef.current += 1;
+      generationRef.current += 1;
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(resyncTimer);
-      socket?.close();
+      const candidate = socket;
+      socket = null;
+      candidate?.close();
     };
   }, [applyEnvelope]);
 

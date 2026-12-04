@@ -481,7 +481,7 @@ async fn run_job(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient, c
         Outcome::Error(e) => {
             let code = service::failure_code(&e);
             // sidecar 未确认停止 / 输出不可信：结束它，下次任务由 ensure_sidecar 重新拉起（已登记 Chrome 保留供接管）
-            let restart = code == service::ERROR_STOP_TIMEOUT || code == service::ERROR_SIDECAR_PROTOCOL;
+            let restart = matches!(code, service::ERROR_STOP_TIMEOUT | service::ERROR_SIDECAR_PROTOCOL | service::ERROR_SIDECAR_EVENT_LOST);
             if restart && let Err(err) = sidecar.shutdown().await {
                 tracing::warn!(task_id, code, error = %err, "sidecar shutdown after task failure failed");
             }
@@ -489,18 +489,52 @@ async fn run_job(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient, c
             if code == "COOKIE_EXPIRED" {
                 login::invalidate_login(&state, project_id).await;
             }
-            Finish::failed_with(e, failure_stats(&sink.total))
+            // WorkerError 已把 flush 后仍未发出的岗位与待补详情写入快照；校验后入库并暴露续采入口，任务仍保持 failed。
+            let partial = match e.details["detail"]["partial_file"].as_str() {
+                Some(file) => absorb_partial(&state, &ctx, &sink.cfg, &mut sink.total, file).await,
+                None => None,
+            };
+            Finish::failed_with(e, failure_stats(&sink.total, partial))
         }
-        Outcome::SidecarExited => Finish::failed_with(service::sidecar_exited(), failure_stats(&sink.total)),
+        Outcome::SidecarExited => Finish::failed_with(service::sidecar_exited(), failure_stats(&sink.total, None)),
     };
     if let Err(e) = service::finish(&state, ctx, finish).await {
         tracing::error!(task_id, error = %e, "collection task finish failed");
     }
 }
 
-/// 失败终态的 `stats`：没有条目到达时省略（与登录任务一致），否则带入库累计（已入库的岗位保留）。
-fn failure_stats(total: &IngestStats) -> Option<Value> {
-    (total.received > 0).then(|| json!({ "ingest": total }))
+/// 失败终态的 `stats`：保留入库累计；sidecar 给出合法快照时也带上 `partial_file / pending_details` 供续采。
+/// 没有条目且没有快照时省略（与登录任务一致）。
+fn failure_stats(total: &IngestStats, partial: Option<(String, u32)>) -> Option<Value> {
+    if total.received == 0 && partial.is_none() {
+        return None;
+    }
+    let (partial_file, pending_details) = partial.map(|(file, pending)| (Some(file), pending)).unwrap_or((None, 0));
+    Some(json!({ "ingest": total, "partial_file": partial_file, "pending_details": pending_details }))
+}
+
+/// 校验并入库 sidecar 留下的 partial。路径、大小或结构不合法时只记日志，不掩盖任务原有终态；
+/// 即使单批入库失败也保留快照路径，之后仍可通过 `process_partial` 重试。
+async fn absorb_partial(state: &AppState, ctx: &TaskRunCtx, cfg: &CollectionConfig, total: &mut IngestStats, file: &str) -> Option<(String, u32)> {
+    match load_partial(state, ctx.project_id, file, PARTIAL_MAX_BYTES) {
+        Ok(partial) => {
+            let pending = partial.pending_details;
+            match ingest(state, ctx.project_id, &partial.jobs, cfg).await {
+                Ok((stats, rejected)) => {
+                    log_ingest(state, ctx, "partial 文件", &stats, &rejected);
+                    total.add(&stats);
+                }
+                Err(e) => {
+                    service::append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "error", &format!("partial 文件入库失败：{}", e.message), None, None);
+                }
+            }
+            Some((partial.rel_path, pending))
+        }
+        Err(reason) => {
+            service::append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "warn", &reason, None, None);
+            None
+        }
+    }
 }
 
 /// `done` 终态：先入库 partial 文件里尚未发出的岗位（停止时），再复核账号并刷新方向 Cookie 桶。
@@ -509,25 +543,9 @@ fn failure_stats(total: &IngestStats) -> Option<Value> {
 /// 被停止或仍有待补时 sidecar 都会重写快照并带上 `partial_file`，照常入库其中未发出的岗位后保留，下次可再续。
 async fn conclude(state: &AppState, ctx: &mut TaskRunCtx, cfg: &CollectionConfig, total: &mut IngestStats, done: DoneOutcome, stopped: bool, partial_input: Option<&Path>) -> Finish {
     let (partial_file, pending_details) = match done.partial_file.as_deref() {
-        Some(file) => match load_partial(state, ctx.project_id, file, PARTIAL_MAX_BYTES) {
-            Ok(partial) => {
-                let pending = partial.pending_details;
-                match ingest(state, ctx.project_id, &partial.jobs, cfg).await {
-                    Ok((stats, rejected)) => {
-                        log_ingest(state, ctx, "partial 文件", &stats, &rejected);
-                        total.add(&stats);
-                    }
-                    // 文件留在工作区，下次 process_partial 继续
-                    Err(e) => {
-                        service::append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "error", &format!("partial 文件入库失败：{}", e.message), None, None);
-                    }
-                }
-                (Some(partial.rel_path), pending)
-            }
-            Err(reason) => {
-                service::append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "warn", &reason, None, None);
-                (None, 0)
-            }
+        Some(file) => match absorb_partial(state, ctx, cfg, total, file).await {
+            Some((file, pending)) => (Some(file), pending),
+            None => (None, 0),
         },
         None => {
             if !stopped && let Some(input) = partial_input {

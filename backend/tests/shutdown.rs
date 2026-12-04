@@ -78,3 +78,32 @@ async fn stopping_current_task_never_shuts_down_the_app() {
     assert!(!shutdown.has_changed().unwrap(), "停止任务不得触发应用关闭");
     assert_eq!(app_stop_requests(st).await, 0);
 }
+
+#[tokio::test]
+async fn shutdown_task_cleanup_stops_and_waits_for_terminal_state() {
+    let server = spawn_server().await;
+    let st = &server.state;
+    let pid = create_project_via_rest(st, "后端").await["id"].as_i64().unwrap();
+    let (slot, cancel, row) = launch_fake_task(st, pid, TaskKind::Collection).await;
+
+    let cleanup = tokio::spawn({ let st = st.clone(); async move { bossagent_backend::tasks::service::stop_for_shutdown(&st).await } });
+    tokio::task::yield_now().await;
+    assert!(*cancel.borrow(), "退出必须先通知任务停止");
+    assert!(!cleanup.is_finished(), "任务未收尾时退出流程必须等待");
+    finish_fake_task(st, slot, row.id, TaskStatus::Stopped, None).await;
+    assert!(tokio::time::timeout(Duration::from_secs(2), cleanup).await.unwrap().unwrap());
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_task_cleanup_has_a_bounded_timeout() {
+    let mut server = spawn_server().await;
+    let st = &mut server.state;
+    let pid = create_project_via_rest(st, "后端").await["id"].as_i64().unwrap();
+    let (slot, _cancel, _row) = launch_fake_task(st, pid, TaskKind::Login).await;
+    st.task_limits.stop_reply_deadline = Duration::ZERO;
+
+    assert!(!bossagent_backend::tasks::service::stop_for_shutdown(st).await);
+    assert!(st.tasks.current().is_some(), "超时测试中的假任务仍占槽，由测试末尾释放");
+    drop(slot);
+}

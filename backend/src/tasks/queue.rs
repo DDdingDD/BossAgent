@@ -142,12 +142,22 @@ impl Drop for TaskSlot {
         let mut inner = self.queue.inner.lock().expect("task queue poisoned");
         inner.current = None;
         inner.reserved = false;
+        // watch 保留最新空闲状态；wait_idle 先订阅再检查，关闭检查与等待之间的丢通知窗口。
+        self.queue.idle.send_replace(true);
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TaskQueue {
     inner: Arc<Mutex<Inner>>,
+    /// true = 没有 reservation / 运行中任务；供应用退出等待，不用于任务排队。
+    idle: watch::Sender<bool>,
+}
+
+impl Default for TaskQueue {
+    fn default() -> Self {
+        Self { inner: Arc::new(Mutex::new(Inner::default())), idle: watch::channel(true).0 }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -168,6 +178,7 @@ impl TaskQueue {
             return Err(AppError::task_running(inner.current.as_ref().map(|r| r.info.clone())));
         }
         inner.reserved = true;
+        self.idle.send_replace(false);
         Ok(TaskSlot { queue: self.clone() })
     }
 
@@ -184,6 +195,20 @@ impl TaskQueue {
     /// 当前任务快照（占位中尚未 launch → `None`）。
     pub fn current(&self) -> Option<TaskInfo> {
         self.inner.lock().expect("task queue poisoned").current.as_ref().map(|r| r.info.clone())
+    }
+
+    /// 等待槽位释放（含尚未 launch 的 reservation）。调用方负责超时；这不是排队启动机制。
+    pub async fn wait_idle(&self) {
+        let mut idle = self.idle.subscribe();
+        loop {
+            // 先订阅再读队列：即使释放发生在两次操作之间，watch 里也已保留 true。
+            if !self.inner.lock().expect("task queue poisoned").reserved {
+                return;
+            }
+            if idle.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub fn is_active(&self, id: i64) -> bool {
@@ -300,6 +325,19 @@ mod tests {
         drop(slot);
         assert!(queue.current().is_none());
         assert_eq!(queue.cancel(None).unwrap(), None);
+        assert!(queue.reserve().is_ok());
+    }
+
+    #[tokio::test]
+    async fn wait_idle_covers_reservation_and_release() {
+        let queue = TaskQueue::new();
+        queue.wait_idle().await;
+        let slot = queue.reserve().unwrap();
+        let waiting = tokio::spawn({ let queue = queue.clone(); async move { queue.wait_idle().await } });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(slot);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap().unwrap();
         assert!(queue.reserve().is_ok());
     }
 

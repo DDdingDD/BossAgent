@@ -447,6 +447,50 @@ async fn verify_page_fails_the_task_but_keeps_rows_browser_and_login_state() {
 }
 
 #[tokio::test]
+async fn worker_error_ingests_its_partial_and_exposes_resume_stats_without_hiding_failure() {
+    let f = setup_with(
+        vec![],
+        |st, pid| {
+            let path = st.paths.project_workspace(pid).join(collection::PARTIAL_FILE_NAME);
+            let snapshot = json!({
+                "count": 1,
+                "saved_at": "2026-12-04T02:00:00+08:00",
+                "jobs": [item_json("b", "Go 补全", "某公司", 120)],
+                "pending_details": ["e-x", "e-y"],
+                "cards": { "e-x": { "encryptJobId": "e-x" }, "e-y": { "encryptJobId": "e-y" } }
+            });
+            std::fs::write(&path, serde_json::to_string(&snapshot).unwrap()).unwrap();
+            vec![
+                pending(),
+                Step::JobsBatch(vec![item_json("a", "Rust 开发", "某公司", 120)]),
+                Step::ErrorWithDetail(
+                    SidecarErrorCode::VerifyPage,
+                    "security-check page detected",
+                    json!({ "partial_file": path.to_string_lossy(), "url": "https://www.zhipin.com/job_detail/e-x.html" }),
+                ),
+            ]
+        },
+        false,
+    )
+    .await;
+    let st = &f.state;
+    configure(st, f.project_id).await;
+    logged_in(st, f.project_id, FUTURE).await;
+
+    let (status, body) = start(st, f.project_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = wait_task_finished(st, body["data"]["id"].as_i64().unwrap()).await;
+    assert_eq!((done["status"].clone(), done["error_code"].clone()), (json!("failed"), json!("VERIFY_PAGE")));
+    assert_eq!(done["stats"]["partial_file"], json!(format!("projects/p_{}/crawl_partial.json", f.project_id)));
+    assert_eq!(done["stats"]["pending_details"], json!(2));
+    assert_eq!((done["stats"]["ingest"]["received"].clone(), done["stats"]["ingest"]["inserted"].clone()), (json!(2), json!(2)));
+    assert_eq!(job_count(st, f.project_id).await, 2, "已发批次与错误快照中的完整岗位都保留");
+    assert!(st.paths.project_workspace(f.project_id).join(collection::PARTIAL_FILE_NAME).is_file(), "失败快照保留供续采");
+    assert!(log_text(st, &done).contains("partial 文件入库 1 条：新增 1、更新 0、拒绝 0"));
+    assert!(st.sidecar.read().await.running() && st.browser_lock.holder().is_none() && st.tasks.current().is_none());
+}
+
+#[tokio::test]
 async fn protocol_errors_over_the_limit_fail_the_task_and_restart_the_sidecar() {
     let mut f = setup(vec![], vec![pending(), Step::Garbage(120), Step::Sleep(Duration::from_secs(60))]).await;
     f.state.task_limits = TaskLimits { lease_renew: Duration::from_millis(40), ..TaskLimits::default() };

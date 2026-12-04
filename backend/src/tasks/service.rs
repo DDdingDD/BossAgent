@@ -20,7 +20,7 @@ use crate::storage::repos::tasks::{TaskRepo, TaskRow};
 use crate::tasks::events::{KIND_TASK_LOG, KIND_TASK_UPDATE};
 use crate::tasks::logs::LogLine;
 use crate::tasks::queue::{Progress, RunningTask, TaskInfo, TaskKind, TaskSlot, TaskStatus};
-use crate::tasks::sidecar::{DoneOutcome, ExportedCookie, LoginState, SidecarClient, SidecarCommand, SidecarEvent, STOP_REPLY_DEADLINE};
+use crate::tasks::sidecar::{DoneOutcome, ExportedCookie, LoginState, SidecarClient, SidecarCommand, SidecarEvent, STOP_GRACE, STOP_REPLY_DEADLINE};
 use crate::util::now_iso;
 
 /// 审计 action：启动时把孤儿任务判失败。
@@ -38,6 +38,8 @@ pub const ERROR_SIDECAR_EXITED: &str = "SIDECAR_EXITED";
 pub const ERROR_COLLECTION_TIMEOUT: &str = "TIMEOUT";
 /// `tasks.error_code`：sidecar 输出累计无法解析达到 [`PROTOCOL_ERROR_LIMIT`]，任务已停止并重启 sidecar。
 pub const ERROR_SIDECAR_PROTOCOL: &str = "SIDECAR_PROTOCOL";
+/// sidecar 的广播订阅已溢出：可能丢岗位批次 / Cookie / 终态，任务必须失败并重启 sidecar，不能静默继续。
+pub const ERROR_SIDECAR_EVENT_LOST: &str = "SIDECAR_EVENT_LOST";
 
 /// 登录锁租约（秒）：获取时 10 min，任务体每 [`TaskLimits::lease_renew`] 续一次（ARCH §8.3）。
 pub const LOGIN_LEASE_SECS: i64 = 600;
@@ -249,6 +251,22 @@ pub async fn stop(state: &AppState, id: Option<i64>) -> Result<StopOutcome, AppE
     Ok(StopOutcome { stopping: true, task: Some(view) })
 }
 
+/// 应用退出的任务收尾：先请求活动任务停止，再等待任务体落终态并释放浏览器锁 / 槽位。
+/// 返回是否已空闲；超时只记录并交回主流程强杀 sidecar，不能让退出无限等待。
+pub async fn stop_for_shutdown(state: &AppState) -> bool {
+    if let Err(e) = stop(state, None).await {
+        tracing::warn!(error = %e, "request task stop during shutdown failed");
+    }
+    let wait = state.task_limits.stop_reply_deadline + STOP_GRACE + Duration::from_secs(1);
+    match tokio::time::timeout(wait, state.tasks.wait_idle()).await {
+        Ok(()) => true,
+        Err(_) => {
+            tracing::error!(timeout_ms = wait.as_millis(), current = ?state.tasks.current(), "task did not stop before shutdown deadline");
+            false
+        }
+    }
+}
+
 /// 启动对账（ARCH §12.5）：上次进程遗留的 `queued / running / stopping` 全部判为 `failed(TASK_ORPHANED)`，
 /// 逐条审计并通过 `/ws/tasks` 通知；不自动续跑。
 pub async fn reconcile_orphans(state: &AppState) -> Result<Vec<TaskView>, AppError> {
@@ -382,6 +400,11 @@ pub fn protocol_errors_exceeded(count: u64) -> AppError {
     with_task_code(AppError::internal(format!("sidecar 输出累计 {count} 条无法解析，已请求停止并重启 sidecar")), ERROR_SIDECAR_PROTOCOL)
 }
 
+/// sidecar 事件订阅溢出：无法证明岗位批次、Cookie 与终态完整，必须显式失败。
+pub fn sidecar_events_lost(count: u64) -> AppError {
+    with_task_code(AppError::internal(format!("sidecar 事件订阅溢出，已丢失 {count} 条事件；任务失败并将重启 sidecar，请重试")), ERROR_SIDECAR_EVENT_LOST)
+}
+
 /// `stop` 后 sidecar 未在期限内确认。
 pub fn stop_timeout() -> AppError {
     with_task_code(AppError::internal("sidecar 未在期限内确认停止，已重启 sidecar"), ERROR_STOP_TIMEOUT)
@@ -455,9 +478,7 @@ pub async fn dispatch_sidecar<S: BatchSink>(
                         return Outcome::Error(e);
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "warn", &format!("任务事件订阅落后，丢弃 {n} 条 sidecar 事件"), None, None);
-                }
+                Err(broadcast::error::RecvError::Lagged(n)) => return Outcome::Error(sidecar_events_lost(n)),
                 Err(broadcast::error::RecvError::Closed) => return Outcome::SidecarExited,
             },
             _ = renew.tick() => {
@@ -502,9 +523,7 @@ async fn drain_events<S: BatchSink>(
         match events.try_recv() {
             Ok(event) => apply_event(state, ctx, event, last_publish, sink).await?,
             Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => return Ok(()),
-            Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "warn", &format!("任务事件订阅落后，丢弃 {n} 条 sidecar 事件"), None, None);
-            }
+            Err(broadcast::error::TryRecvError::Lagged(n)) => return Err(sidecar_events_lost(n)),
         }
     }
 }
@@ -658,5 +677,39 @@ mod tests {
         assert_eq!((limits.login_timeout, limits.stop_reply_deadline, limits.lease_renew), (Duration::from_secs(600), STOP_REPLY_DEADLINE, Duration::from_secs(60)));
         assert_eq!(log_level("WARNING"), "warn");
         assert_eq!(log_level("verbose"), "info");
+    }
+
+    #[tokio::test]
+    async fn lagged_sidecar_events_fail_instead_of_silently_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::make_state(dir.path(), None, None, 43127);
+        let slot = state.tasks.reserve().unwrap();
+        let lock = state
+            .browser_lock
+            .try_acquire(crate::browser_lock::Owner::new(crate::browser_lock::LockKind::Collection, 1, Some(7), None), &state.task_events)
+            .unwrap();
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let mut ctx = TaskRunCtx {
+            task_id: 7,
+            project_id: 1,
+            kind: TaskKind::Collection,
+            log_file: None,
+            cdp_port: 9333,
+            profile_dir: PathBuf::new(),
+            cancel,
+            progress: Progress::default(),
+            cookie_expires_at: None,
+            cookies: None,
+            lock,
+            slot,
+        };
+        let (tx, mut events) = broadcast::channel(2);
+        for i in 0..4 {
+            tx.send(SidecarEvent::Log { seq: i, level: "info".into(), message: format!("event {i}"), keyword: None, city: None }).unwrap();
+        }
+
+        let err = drain_events(&state, &mut ctx, &mut events, &mut Instant::now(), &mut ()).await.unwrap_err();
+        assert_eq!(failure_code(&err), ERROR_SIDECAR_EVENT_LOST);
+        assert!(err.message.contains("丢失 2 条事件"), "{err}");
     }
 }

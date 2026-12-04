@@ -192,6 +192,51 @@ async fn login_with_matching_account_verifies_without_rebinding() {
 }
 
 #[tokio::test]
+async fn corrupt_account_setting_never_falls_back_to_rebinding() {
+    let f = setup(vec![], fake_sidecar::login_ok_steps(None)).await;
+    let st = &f.state;
+    boss_mock::set_setting(st, KEY_BOSS_ACCOUNT_ID, "not-an-account").await;
+
+    let (_, body) = start_login(st).await;
+    let done = wait_task_finished(st, body["data"]["id"].as_i64().unwrap()).await;
+    assert_eq!((done["status"].clone(), done["error_code"].clone()), (json!("failed"), json!("INTERNAL")));
+    assert!(done["error_message"].as_str().unwrap().contains("绑定设置已损坏"), "{done}");
+    assert_eq!(boss_mock::get_setting(st, KEY_BOSS_ACCOUNT_ID).await.as_deref(), Some("not-an-account"));
+    assert!(st.cookies.get(f.project_id).is_none());
+    assert!(audit_rows(st, login::AUDIT_ACCOUNT_BIND).await.is_empty());
+}
+
+#[tokio::test]
+async fn account_read_error_never_falls_back_to_rebinding() {
+    let f = setup(vec![], fake_sidecar::login_ok_steps(None)).await;
+    let st = &f.state;
+    // SQLite 允许 TEXT 列保存 blob；非法 UTF-8 会让 SettingsRepo::get 的 String 解码失败，而后续写入本来仍可成功。
+    st.db
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES (?1, x'FF', 'now')
+                 ON CONFLICT(key) DO UPDATE SET value=x'FF', updated_at='now'",
+                [KEY_BOSS_ACCOUNT_ID],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (_, body) = start_login(st).await;
+    let done = wait_task_finished(st, body["data"]["id"].as_i64().unwrap()).await;
+    assert_eq!((done["status"].clone(), done["error_code"].clone()), (json!("failed"), json!("INTERNAL")));
+    let raw = st
+        .db
+        .with_conn(|c| c.query_row("SELECT hex(value) FROM settings WHERE key=?1", [KEY_BOSS_ACCOUNT_ID], |r| r.get::<_, String>(0)))
+        .await
+        .unwrap();
+    assert_eq!(raw, "FF", "读取失败不得覆盖原设置");
+    assert!(st.cookies.get(f.project_id).is_none());
+    assert!(audit_rows(st, login::AUDIT_ACCOUNT_BIND).await.is_empty());
+}
+
+#[tokio::test]
 async fn login_with_other_account_is_rejected_and_drops_bucket() {
     let f = setup(vec![], fake_sidecar::login_ok_steps(Some("2027-03-01T00:00:00+08:00"))).await;
     let st = &f.state;

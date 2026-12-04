@@ -133,16 +133,21 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: Jobs
 
   // 首页列表：方向 / 生效筛选变化时重拉；校验失败时保留旧列表，由筛选栏提示
   useEffect(() => {
+    // 包括早退路径：旧首页 / 翻页 / 节流刷新都不能再写入新筛选的列表。
+    const generation = ++listGenerationRef.current;
     if (projectId === null) {
       setItems([]);
       setTotal(0);
       setNextCursor(null);
+      setLoading(false);
       return undefined;
     }
     const { query, error: queryError } = buildQuery(applied);
-    if (queryError) return undefined;
+    if (queryError) {
+      setLoading(false);
+      return undefined;
+    }
     let cancelled = false;
-    const generation = ++listGenerationRef.current;
     setLoading(true);
     api.jobs
       .list({ ...query, limit: PAGE_SIZE }, projectId)
@@ -155,7 +160,7 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: Jobs
         setLoading(false);
       })
       .catch((e: unknown) => {
-        if (cancelled) return;
+        if (cancelled || generation !== listGenerationRef.current) return;
         setError(errorMessage(e));
         setLoading(false);
       });

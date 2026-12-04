@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialState, mergeLines, parseTaskEnvelope, planSnapshot, reducer } from './useTaskStream';
+import { fetchAllLogPages, initialState, mergeLines, parseTaskEnvelope, planSnapshot, prepareSnapshot, reducer } from './useTaskStream';
 import type { LogLine, TaskView } from '../types';
 
 function view(id: number, status: TaskView['status'], collected = 0): TaskView {
@@ -127,6 +127,93 @@ describe('lagged snapshot → resync', () => {
     expect(planSnapshot(view(7, 'stopping'), [line(1)], { current: null, latest_seq: 9, login_state: null }, 5).refreshTask).toBe(7);
     expect(planSnapshot(view(7, 'failed'), [], { current: null, latest_seq: 9, login_state: null }, 5).refreshTask).toBeNull();
     expect(planSnapshot(null, [], { current: null, latest_seq: 9, login_state: null }, 5)).toEqual({ loadLogsFor: null, refreshTask: null, resyncSince: null });
+  });
+});
+
+describe('connection snapshot baseline', () => {
+  it('uses the old seq for a lagged resync before advancing to the snapshot', () => {
+    const payload = { current: view(7, 'running', 40), latest_seq: 30, login_state: null, lagged: 12, hint: 'resync' };
+    const prepared = prepareSnapshot(view(7, 'running', 20), [line(1)], payload, 18);
+    expect(prepared).toEqual({ loadLogsFor: null, refreshTask: null, resyncSince: 18, reset: false, lastSeq: 30 });
+  });
+
+  it('keeps ordinary and REST snapshots monotonic even when their seq is lower', () => {
+    const payload = { current: view(7, 'running', 40), latest_seq: 4, login_state: null };
+    expect(prepareSnapshot(view(7, 'running'), [line(1)], payload, 20)).toMatchObject({ reset: false, lastSeq: 20 });
+
+    let state = reducer(initialState, { type: 'taskUpdate', view: view(7, 'running'), seq: 20 });
+    state = reducer(state, { type: 'log', taskId: 7, line: line(1) });
+    state = reducer(state, { type: 'snapshot', payload, reset: false });
+    expect(state.lastSeq).toBe(20);
+    expect(state.lines).toEqual([line(1)]);
+  });
+
+  it('resets only a new connection first snapshot and discards the old backend task and logs', () => {
+    const payload = { current: view(2, 'running'), latest_seq: 4, login_state: null };
+    const prepared = prepareSnapshot(view(7, 'running'), [line(1)], payload, 20, true);
+    expect(prepared).toEqual({ loadLogsFor: 2, refreshTask: null, resyncSince: null, reset: true, lastSeq: 4 });
+
+    let state = reducer(initialState, { type: 'taskUpdate', view: view(7, 'running'), seq: 20 });
+    state = reducer(state, { type: 'log', taskId: 7, line: line(1) });
+    state = reducer(state, { type: 'snapshot', payload, reset: prepared.reset });
+    expect(state).toMatchObject({ lastSeq: 4, lines: [] });
+    expect(state.task?.id).toBe(2);
+
+    const idle = { current: null, latest_seq: 1, login_state: null };
+    state = reducer(state, { type: 'snapshot', payload: idle, reset: true });
+    expect(state.task).toBeNull();
+    expect(state.lastSeq).toBe(1);
+  });
+
+  it('does not clear same-backend state on the first snapshot', () => {
+    const payload = { current: view(7, 'running', 40), latest_seq: 30, login_state: null };
+    const prepared = prepareSnapshot(view(7, 'running', 20), [line(1)], payload, 20, true);
+    expect(prepared.reset).toBe(false);
+    expect(prepared.lastSeq).toBe(30);
+    expect(prepared.loadLogsFor).toBeNull();
+  });
+});
+
+describe('paged task logs', () => {
+  it('follows next_since until eof and returns every page', async () => {
+    const requested: number[] = [];
+    const pages = [
+      { task_id: 7, lines: [line(1), line(2)], next_since: 2, eof: false },
+      { task_id: 7, lines: [line(3), line(4)], next_since: 4, eof: false },
+      { task_id: 7, lines: [line(5)], next_since: 5, eof: true },
+    ];
+    const lines = await fetchAllLogPages(async (since) => {
+      requested.push(since);
+      return pages[requested.length - 1];
+    });
+    expect(requested).toEqual([0, 2, 4]);
+    expect(lines.map((entry) => entry.n)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('stops on a non-advancing cursor instead of looping forever', async () => {
+    let calls = 0;
+    const lines = await fetchAllLogPages(async (since) => {
+      calls += 1;
+      return { task_id: 7, lines: [line(1)], next_since: since, eof: false };
+    });
+    expect(calls).toBe(1);
+    expect(lines.map((entry) => entry.n)).toEqual([1]);
+  });
+
+  it('stops requesting and returns no lines when its connection becomes stale', async () => {
+    let active = true;
+    const requested: number[] = [];
+    const lines = await fetchAllLogPages(
+      async (since) => {
+        requested.push(since);
+        active = false;
+        return { task_id: 7, lines: [line(1)], next_since: 1, eof: false };
+      },
+      0,
+      () => active,
+    );
+    expect(requested).toEqual([0]);
+    expect(lines).toEqual([]);
   });
 });
 

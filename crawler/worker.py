@@ -263,10 +263,13 @@ class Worker:
 def run(worker: Worker, stdin: io.TextIOBase) -> None:
     for line in stdin:
         worker.handle_line(line)
-    # stdin 关闭 = Rust 要求退出：通知在途任务收尾（工作线程是 daemon，不会阻塞进程退出）
+    # stdin 关闭 = Rust 要求退出：通知在途任务收尾，并打断后端可能阻塞的浏览器等待
     job = worker.active
     if job is not None:
         job.stop.set()
+        backend = worker.backend
+        if backend is not None:
+            backend.request_stop()
 
 
 # ---- --self-test ----------------------------------------------------------------
@@ -682,6 +685,16 @@ def self_test() -> int:
     check(len(dones) == 1 and dones[0]["data"] == {"stopped": True}, "等于活动 id 的 stop 只回一次 done{stopped}")
     check(backend4.stop_requests == 1, "等于活动 id 的 stop 调用 request_stop")
 
+    # 4b. stdin EOF 与 stop 一样：置停止标志并调用 backend.request_stop，打断在途浏览器等待
+    buf_eof = io.StringIO()
+    backend_eof, _ = _blocking_backend()
+    w_eof = Worker(buf_eof, backend=backend_eof)
+    run(w_eof, io.StringIO(json.dumps(_login_cmd("eof1"), ensure_ascii=False) + "\n"))
+    check(w_eof.wait(2), "stdin EOF 后在途任务应收尾")
+    ev_eof = _events(buf_eof)
+    check(backend_eof.stop_requests == 1, "stdin EOF 应调用 backend.request_stop 一次")
+    check(ev_eof[-1]["type"] == "done" and ev_eof[-1]["id"] == "eof1" and ev_eof[-1]["data"] == {"stopped": True}, f"stdin EOF → done{{stopped:true}}：{ev_eof[-1]}")
+
     # 5. 跨线程 seq：工作线程持续发日志时主线程并发应答 ping，seq 仍连续
     buf5 = io.StringIO()
 
@@ -752,9 +765,13 @@ def self_test() -> int:
             {"name": "bst", "value": "", "domain": ".zhipin.com", "expires": 1},
             {"name": "__guid", "value": "g", "domain": ".zhipin.com", "expires": 1},
             {"name": "wt2", "value": "x", "domain": "example.com", "expires": 1},
+            {"name": "wt2", "value": "evil", "domain": "evilzhipin.com", "expires": 1},
+            {"name": "wt2", "value": "evil", "domain": "zhipin.com.evil.com", "expires": 1},
         ]
     )
-    check([i["name"] for i in exported] == ["wt2", "__zp_stoken__"], f"只导出登录态三项且值非空：{[i['name'] for i in exported]}")
+    check([i["name"] for i in exported] == ["wt2", "__zp_stoken__"], f"只导出登录态三项且值非空，evilzhipin.com / zhipin.com.evil.com 不得混入：{[i['name'] for i in exported]}")
+    root_cookie = export_cookies([{"name": "bst", "value": "b", "domain": "zhipin.com", "expires": -1}])
+    check([i["domain"] for i in root_cookie] == ["zhipin.com"], "裸域 zhipin.com 是合法 Cookie 域")
     check(all(set(i) == {"name", "value", "domain", "expires_at"} for i in exported), "导出字段固定为 name / value / domain / expires_at")
     check(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", exported[0]["expires_at"]) and "2027-01-1" in exported[0]["expires_at"], f"到期时间为本地时区 ISO：{exported[0]['expires_at']}")
     check(exported[1]["expires_at"] is None, "会话 cookie（expires -1）→ expires_at null")
@@ -769,6 +786,7 @@ def self_test() -> int:
         DEFAULT_LIMITS,
         PARTIAL_FILE_NAME,
         RAW_MAX_BYTES,
+        _RunState,
         build_search_url,
         bounded_raw,
         clean_cities,
@@ -834,6 +852,14 @@ def self_test() -> int:
     check(clean_keywords([" Rust ", "Rust", "", None, "后端　开发"]) == ["Rust", "后端 开发"], "关键词清洗：去空白、去重")
     check(clean_cities({"上海": 101020100, "杭州": "101210100", " ": 1, "bad": "x"}) == [("上海", "101020100"), ("杭州", "101210100")], "城市清洗")
     check(clean_keywords("Rust") == [] and clean_cities([("上海", 1)]) == [], "keywords / cities 类型不符 → 空")
+    # 同一岗位跨组合再次出现时仍属于本组合 observed，但不得重复抬高 combo_new / run.added
+    absorb_backend = _real_backend(FakePage({}))
+    absorb_run = _RunState([], [], parse_limits({"max_jobs": 100}), {"eid1"})
+    first_combo = absorb_backend._absorb(absorb_run, [_card(1), _card(2)], set())
+    second_combo = absorb_backend._absorb(absorb_run, [_card(1), _card(2), _card(3)], set())
+    check(first_combo == (1, 2), f"首个组合只计库外新岗位：{first_combo}")
+    check(second_combo == (1, 3), f"跨组合已见 eid2 不得重复计入 combo_new，只有 eid3 是本次新岗位：{second_combo}")
+    check(absorb_run.added == 2 and absorb_run.order == ["eid1", "eid2", "eid3"], "跨组合重复卡片不重复累计 added / order")
     profile = Path(tmp) / "w1" / ".chrome_profile"
     partial = partial_path_for(profile)
     check(partial == Path(tmp) / "w1" / PARTIAL_FILE_NAME, "快照路径 = <workspace>/crawl_partial.json")
@@ -949,6 +975,30 @@ def self_test() -> int:
         f"搜索页命中验证 → VERIFY_PAGE：{ev_e[-1]}",
     )
     check(not page_e.listen.listening and w_e.active is None, "失败后监听已停、没有在途任务")
+
+    # 详情阶段 WorkerError：已补全的照常 flush；flush 清空 unsent 后仍保存 pending + cards，并在原 detail 上附加快照绝对路径
+    work_err = Path(tmp) / "p4-error"
+
+    def fail_on_eid3(url: str) -> None:
+        if url.endswith("/eid3.html"):
+            page_err.verify = True
+
+    page_err = FakePage({("Rust", "101020100"): [[_card(1), _card(2), _card(3)]]}, on_get=fail_on_eid3)
+    page_err.details["eid2"] = _detail_body(_jd(40))
+    buf_err = io.StringIO()
+    w_err = Worker(buf_err, backend=_real_backend(page_err))
+    w_err.handle(_collect_cmd(str(work_err), id="c13-error", existing_job_ids=[], limits={"new_job_target": 3, "max_jobs": 100, "max_scrolls": 3}))
+    check(w_err.wait(5), "WorkerError 快照剧本应在 5 s 内结束")
+    ev_err = _events(buf_err)
+    check([i["boss_job_id"] for e in ev_err if e["type"] == "jobs_batch" for i in e["items"]] == ["eid1"], "WorkerError 收尾仍 flush 已补全岗位")
+    expected_partial_err = str((work_err / PARTIAL_FILE_NAME).resolve())
+    expected_detail_err = {"url": "https://www.zhipin.com/job_detail/eid3.html", "partial_file": expected_partial_err}
+    check(ev_err[-1]["type"] == "error" and ev_err[-1]["id"] == "c13-error" and ev_err[-1]["code"] == "VERIFY_PAGE" and ev_err[-1]["detail"] == expected_detail_err, f"WorkerError detail 保留 url 并携带 absolute partial_file：{ev_err[-1]}")
+    check(Path(expected_partial_err).is_absolute(), "错误 detail.partial_file 必须是绝对路径")
+    saved_err = json.loads((work_err / PARTIAL_FILE_NAME).read_text(encoding="utf-8"))
+    card2 = {k: v for k, v in _card(2).items() if k != "bossAvatar"}
+    check({k: v for k, v in saved_err.items() if k != "saved_at"} == {"count": 0, "stopped": False, "jobs": [], "pending_details": ["eid2"], "cards": {"eid2": card2}}, f"flush 后 unsent 为空，但 pending + cards 仍必须落盘：{saved_err}")
+    check(w_err.active is None and not page_err.listen.listening, "WorkerError 收尾后无在途任务且监听已停")
 
     # 11. 采集中途 stop：详情阶段立即收尾，已补全但未发出的岗位写入断点快照；done{stopped:true} 后下一命令可受理
     work11 = Path(tmp) / "p5"

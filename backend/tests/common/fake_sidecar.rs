@@ -37,6 +37,8 @@ pub enum Step {
     /// `done{data}`（登录剧本；采集剧本请用 [`Step::CollectDone`]，或由剧本中断自动生成 `stats.stopped`）。
     Done(Value),
     Error(SidecarErrorCode, &'static str),
+    /// 带 detail 的错误（采集异常可携带 `partial_file` 与原始上下文）。
+    ErrorWithDetail(SidecarErrorCode, &'static str, Value),
     /// 可被 `stop` 打断的等待。
     Sleep(Duration),
     /// 关闭 stdout（模拟 sidecar 进程退出）。
@@ -253,6 +255,11 @@ async fn script(write: Write, seq: Arc<AtomicU64>, id: String, kind: String, ste
             }
             Step::Error(code, message) => {
                 emit(&write, &seq, json!({ "type": "error", "id": id, "code": code, "message": message, "detail": {} })).await;
+                terminal = true;
+                break;
+            }
+            Step::ErrorWithDetail(code, message, detail) => {
+                emit(&write, &seq, json!({ "type": "error", "id": id, "code": code, "message": message, "detail": detail })).await;
                 terminal = true;
                 break;
             }

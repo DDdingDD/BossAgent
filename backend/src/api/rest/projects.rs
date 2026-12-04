@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::{ok, Id, JsonBody};
 use crate::agent::PiManager;
+use crate::browser_lock::{LockKind, Owner};
 use crate::error::AppError;
 use crate::jobs::config::{self, CollectionConfig};
 use crate::state::AppState;
@@ -350,6 +351,10 @@ async fn update_config(
 
 async fn delete_project(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, AppError> {
     let project = state.require_project(id).await?;
+    // 删除期间阻止新任务；已有任务（含启动中的 reservation）一律 409，避免删掉其任务行、日志与快照。
+    let _slot = state.tasks.reserve()?;
+    // 页面写不占任务队列，因此还需持有浏览器锁到删除结束；反向顺序会让新任务先占槽。
+    let _browser = state.browser_lock.try_acquire(Owner::new(LockKind::ProjectDelete, id, None, None), &state.task_events)?;
     let was_current = state.current_project_id().await? == Some(id);
 
     // Pi 的 cwd 就是该工作区：必须先停进程（Windows 下目录被占用无法删除）
