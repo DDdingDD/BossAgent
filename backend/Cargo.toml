@@ -63,6 +63,13 @@ dunce = "1"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset", "macros"] }
 
+# 简历解析（PRD §6.6）：PDF 文本层、DOCX 段落与表格、旧编码回退。pdf-extract 自带 lopdf 0.42，
+# 这里显式声明同一版本只为识别加密文档；docx-rs 关掉默认的 image 特性（只读不写图）
+pdf-extract = "0.12"
+lopdf = { version = "0.42", default-features = false }
+docx-rs = { version = "0.4", default-features = false }
+encoding_rs = "0.8"
+
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

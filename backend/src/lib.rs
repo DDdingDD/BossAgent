@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod pid_file;
 pub mod process;
+pub mod resumes;
 pub mod scoring;
 pub mod state;
 pub mod storage;
