@@ -74,6 +74,10 @@ http-body-util = "0.1"
 tokio = { version = "1.54", features = ["test-util"] }
 # 仅测试用：rmcp 客户端连真实 /mcp（不带 TLS 特性，复用生产依赖里的 reqwest）
 rmcp = { version = "3.12", features = ["transport-streamable-http-client-reqwest"] }
+# 仅测试用 TLS：MQTT 可行性 spike（tests/mqtt_spike.rs）直连 wss://ws.zhipin.com。生产依赖保持无 TLS
+# （CDP 只连 ws://127.0.0.1）；同样只用 ring，不引入 aws-lc-rs
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
 
 [profile.release]
 opt-level = 3
