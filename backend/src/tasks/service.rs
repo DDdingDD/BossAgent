@@ -421,7 +421,11 @@ pub async fn dispatch_sidecar<S: BatchSink>(
     let mut last_publish = Instant::now() - PROGRESS_THROTTLE;
 
     loop {
+        // 按声明顺序轮询：命令先真正写进 stdin 通道，之后取消分支发出的 `stop` 才不会抢先于 `login` / `collect`
+        // 到达 sidecar（紧跟着启动就点停止时，反序会让 sidecar 先清掉停止标志再开跑，直到 STOP_TIMEOUT）。
+        // 取消分支排在事件分支之前：事件再密集也不会饿死停止请求。
         tokio::select! {
+            biased;
             r = &mut request => {
                 // `cookies` / `jobs_batch` 先于 `done` 入通道，但本分支可能先被唤醒：把已缓冲的事件处理完再定论
                 if let Err(e) = drain_events(state, ctx, &mut events, &mut last_publish, sink).await {
@@ -434,6 +438,16 @@ pub async fn dispatch_sidecar<S: BatchSink>(
                     Err(_) if sidecar.is_closed() || !sidecar.running() => Outcome::SidecarExited,
                     Err(e) => Outcome::Error(e),
                 };
+            }
+            _ = cancel.changed() => {
+                if !stopping {
+                    stopping = true;
+                    append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "info", "已请求停止，等待 sidecar 确认…", None, None);
+                    if let Err(e) = sidecar.send(SidecarCommand::Stop { id: None }).await {
+                        return Outcome::Error(e);
+                    }
+                    stop_deadline_at = Some(Instant::now() + limits.stop_reply_deadline);
+                }
             }
             ev = events.recv() => match ev {
                 Ok(event) => {
@@ -456,16 +470,6 @@ pub async fn dispatch_sidecar<S: BatchSink>(
                 }
                 if ctx.lock.owner().lease_expires_at.is_some() {
                     ctx.lock.renew(LOGIN_LEASE_SECS);
-                }
-            }
-            _ = cancel.changed() => {
-                if !stopping {
-                    stopping = true;
-                    append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "info", "已请求停止，等待 sidecar 确认…", None, None);
-                    if let Err(e) = sidecar.send(SidecarCommand::Stop { id: None }).await {
-                        return Outcome::Error(e);
-                    }
-                    stop_deadline_at = Some(Instant::now() + limits.stop_reply_deadline);
                 }
             }
             _ = &mut hard_deadline, if !stopping => {

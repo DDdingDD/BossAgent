@@ -409,13 +409,16 @@ async fn busy_queue_busy_browser_and_cdp_port_in_use_are_409_and_release_resourc
     let (_, list) = rest(&st, Method::GET, "/api/tasks", None).await;
     assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1, "409 的尝试不入库");
 
-    // 换回空闲端口后可正常启动并停止
+    // 换回空闲端口后可正常启动并停止；启动后立刻停止：`login` 必须先于 `stop` 写到 sidecar
+    // （反序时 sidecar 会用新剧本清掉停止标志，任务一直挂到 STOP_TIMEOUT）
     boss_mock::set_setting(&st, KEY_CDP_PORT, &f.port.to_string()).await;
     let (status, body) = start_login(&st).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["data"]["id"].as_i64().unwrap();
     let _ = rest(&st, Method::POST, "/api/tasks/current/stop", None).await;
     assert_eq!(wait_task_finished(&st, id).await["status"], json!("stopped"));
+    let kinds: Vec<String> = f.fake.commands.lock().unwrap().iter().map(|c| c["type"].as_str().unwrap_or_default().to_owned()).collect();
+    assert_eq!(&kinds[kinds.len() - 2..], ["login", "stop"], "{kinds:?}");
 }
 
 #[tokio::test]
