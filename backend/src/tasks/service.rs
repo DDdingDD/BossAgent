@@ -421,7 +421,8 @@ pub fn sidecar_exited() -> AppError {
 ///   Chrome 实例 + 续租；`login_state` / `cookies` → 暂存在 `ctx` 供任务体终态前处理；`jobs_batch` → [`BatchSink`]；
 /// - 取消：行已在 `stop()` 置 `stopping`，这里发 `stop{id:None}`，等 `done{stopped:true}` ≤ `stop_reply_deadline`，
 ///   超时 → `Error(STOP_TIMEOUT)`（调用方据此重启 sidecar）；
-/// - 硬上限 `hard_timeout` 到达 → 发 `stop` 并 `Error(LOGIN_TIMEOUT | TIMEOUT)`；sidecar 退出 → [`Outcome::SidecarExited`]；
+/// - 硬上限 `hard_timeout` 到达 → 发 `stop`、有界关闭 sidecar（下次任务由 `ensure_sidecar` 重拉）并返回
+///   `Error(LOGIN_TIMEOUT | TIMEOUT)`；sidecar 退出 → [`Outcome::SidecarExited`]；
 ///   输出无法解析累计 ≥ [`PROTOCOL_ERROR_LIMIT`] → 发 `stop` 并 `Error(SIDECAR_PROTOCOL)`（巡检随租约 tick）。
 pub async fn dispatch_sidecar<S: BatchSink>(
     state: &AppState,
@@ -495,6 +496,11 @@ pub async fn dispatch_sidecar<S: BatchSink>(
             }
             _ = &mut hard_deadline, if !stopping => {
                 let _ = sidecar.send(SidecarCommand::Stop { id: None }).await;
+                // 工作线程可能卡在不可中断的导入 / 浏览器调用，不能确认 stop；硬超时必须有界回收，
+                // 否则 sidecar 的 active 名额会永久卡住后续任务。已登记 Chrome 不在此关闭。
+                if let Err(e) = sidecar.shutdown().await {
+                    tracing::warn!(task_id = ctx.task_id, error = %e, "sidecar shutdown after hard timeout failed");
+                }
                 return Outcome::Error(if ctx.kind == TaskKind::Collection { collection_timeout() } else { login_timeout() });
             }
             _ = async {

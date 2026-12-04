@@ -11,7 +11,7 @@ The repository has four separately built components:
 - `backend/`: Rust 2024 / Axum / rmcp / SQLite backend (minimum Rust 1.94).
 - `web/`: React 18 + TypeScript + Vite 6 + Tailwind 4 renderer, with Vitest tests.
 - `desktop/`: Electron main/preload processes and Windows packaging.
-- `crawler/`: Python JSONL sidecar; DrissionPage is loaded lazily only for real browser work.
+- `crawler/`: Python JSONL sidecar; real mode preloads DrissionPage on the main thread before the stdin loop, while the self-test stays dependency-free.
 - `resources/`: Pi extension and bundled skills loaded by the backend-managed Pi process.
 
 `docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M1 code implements 11 MCP tools, not the planned final set of 31, so verify implementation in `backend/src` rather than treating every documented module as present.
@@ -94,7 +94,7 @@ Pi uses `PI_CODING_AGENT_DIR=<BOSSAGENT_HOME>/agent/pi`, including for model pro
 
 ### Collection, tasks, and browser ownership
 
-Login and collection use a single-slot serial task queue. Rust communicates with `crawler/worker.py` over newline-delimited JSON on stdin/stdout. The Python main thread remains available for commands while one daemon worker executes browser work; DrissionPage is imported only inside that worker. Collection items flow from sidecar `jobs_batch` events through Rust validation/normalization and deterministic coarse scoring into SQLite, then to REST/MCP and the UI. Partial snapshots are written by Python but deleted only by Rust after all pending work completes.
+Login and collection use a single-slot serial task queue. Rust communicates with `crawler/worker.py` over newline-delimited JSON on stdin/stdout. Real mode preloads DrissionPage on the Python main thread before entering the stdin loop (avoiding Windows native-import deadlocks); one daemon worker then executes browser work while the main thread handles commands. Collection items flow from sidecar `jobs_batch` events through Rust validation/normalization and deterministic coarse scoring into SQLite, then to REST/MCP and the UI. Partial snapshots are written by Python but deleted only by Rust after all pending work completes.
 
 Browser login, collection, and page actions share the global browser lock. Acquisition is always non-blocking `try_acquire`, returning 409 when busy. Rust performs CDP port preflight before delegating to Python and only closes Chrome instances registered as application-owned.
 

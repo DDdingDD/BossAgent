@@ -33,7 +33,7 @@ BossAgent 是一个**本地优先、以 Pi Agent 对话为操作中心**的 Wind
 | `backend/` | REST、WebSocket、MCP、SQLite、任务与进程管理 | Rust 2024、Axum、rmcp、rusqlite |
 | `web/` | 桌面应用的渲染界面 | React 18、TypeScript、Vite 6、Tailwind 4 |
 | `desktop/` | Electron 主进程、预加载脚本和 Windows 打包 | Electron 37、electron-builder |
-| `crawler/` | BOSS 登录与岗位采集 sidecar | Python、DrissionPage（仅真实浏览器工作时装载） |
+| `crawler/` | BOSS 登录与岗位采集 sidecar | Python、DrissionPage（真实模式主线程预载） |
 | `resources/` | Pi 扩展与随包 skills | TypeScript、Markdown |
 | `docs/` | 产品需求、架构设计、ADR 和验证记录 | Markdown |
 

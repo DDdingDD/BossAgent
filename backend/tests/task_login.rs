@@ -278,6 +278,7 @@ async fn sidecar_errors_fail_the_task_with_their_codes() {
     let done = wait_task_finished(&f.state, body["data"]["id"].as_i64().unwrap()).await;
     assert_eq!((done["status"].clone(), done["error_code"].clone()), (json!("failed"), json!("LOGIN_TIMEOUT")));
     assert!(done["error_message"].as_str().unwrap().contains("登录超时"), "{done}");
+    assert!(f.state.sidecar.read().await.running(), "sidecar 自报超时是健康终态，不重启进程");
     assert!(f.state.cookies.get(f.project_id).is_none() && boss_mock::get_setting(&f.state, KEY_BOSS_ACCOUNT_ID).await.is_none());
 
     // COOKIE_EXPIRED：预置桶必须被丢弃
@@ -334,7 +335,7 @@ async fn missing_cookies_or_expired_user_info_fail_the_task() {
 }
 
 #[tokio::test]
-async fn hard_timeout_fails_login_timeout_and_sends_stop() {
+async fn hard_timeout_fails_login_timeout_and_restarts_sidecar() {
     let mut f = setup(vec![], vec![Step::Sleep(Duration::from_secs(60))]).await;
     f.state.task_limits = TaskLimits { login_timeout: Duration::from_millis(300), ..TaskLimits::default() };
     let st = f.state.clone();
@@ -346,6 +347,14 @@ async fn hard_timeout_fails_login_timeout_and_sends_stop() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     wait_received(&f.fake, "stop").await;
     assert!(f.state.browser_lock.holder().is_none() && f.state.tasks.current().is_none(), "超时后锁释放");
+    // Rust 硬超时不等待可能卡死的工作线程：有界关闭 sidecar，下次任务再惰性重拉
+    assert!(!st.sidecar.read().await.running());
+    let (status, body) = start_login(&st).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], json!("SIDECAR_UNAVAILABLE"));
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
+    let (_, list) = rest(&st, Method::GET, "/api/tasks", None).await;
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1, "重拉失败的尝试不入库");
 }
 
 #[tokio::test]

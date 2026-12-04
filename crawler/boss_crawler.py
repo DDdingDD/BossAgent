@@ -1,7 +1,7 @@
 """BOSS 直聘浏览器后端（DrissionPage；ARCH §5.6、§7.5、§9.6、ADR-012）。
 
-只在工作线程内被导入：DrissionPage 在 :meth:`DrissionBackend._attach` 内懒导入，
-``ping`` 与 ``--self-test`` 都不依赖它。``login`` 为长轮询；``collect`` 移植 BossFlow 的 ``BossCrawler``
+本模块由工作线程懒导入；DrissionPage 由 worker 主线程在真实模式进入 stdin 循环前预导入，
+避免 Windows 原生依赖在工作线程首次导入时卡死。``ping`` 与 ``--self-test`` 都不依赖它。``login`` 为长轮询；``collect`` 移植 BossFlow 的 ``BossCrawler``
 （API 拦截 + 无限滚动 + 详情补全），只做字段抽取与私有字体解码，岗位数据经 stdout 回传，由 Rust 做最终校验与入库。
 
 不变量：

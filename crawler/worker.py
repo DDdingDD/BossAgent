@@ -6,8 +6,9 @@
 
 线程模型：主线程只读 stdin 并分发。`ping` / `stop` / `ocr` 内联应答（`stop` 永不等工作线程）；
 `login` / `collect` / `process_partial` 在**单个** daemon 工作线程执行，同时只允许一个（重复下发 → ``error(INTERNAL, busy)``）。
-浏览器后端 :class:`boss_crawler.DrissionBackend` 在工作线程内懒导入 DrissionPage；``--self-test`` 注入
-:class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` / ``process_partial`` 循环（不等待、不碰浏览器）。
+浏览器后端 :class:`boss_crawler.DrissionBackend` 在工作线程内懒创建。真实模式由主线程在进入 stdin 循环前
+预导入 DrissionPage，避免 Windows 原生依赖在工作线程首次导入、主线程阻塞读 stdin 时卡死；
+``--self-test`` 注入 :class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` / ``process_partial`` 循环（不等待、不碰浏览器、不导入 DrissionPage）。
 Chrome 由 sidecar 启动但**不关闭**：实例留给后续任务，由 Rust 在退出 / 删方向 /
 他方向预检时关闭（§7.1、§4.4）。stdin EOF = Rust 要求退出。
 
@@ -1199,6 +1200,13 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     if args.self_test:
         return self_test()
+
+    # Windows 下主线程阻塞读 stdin 时，工作线程首次导入 DrissionPage 的 NumPy/OpenBLAS
+    # 传递依赖可能卡死。真实模式先在主线程完成导入；失败只诊断，保留无依赖时 ping 等协议能力。
+    try:
+        import DrissionPage  # noqa: F401
+    except Exception as exc:
+        print(f"DrissionPage preload failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
     worker = Worker(sys.stdout)
     print(f"worker {WORKER_VERSION} ready (python {platform.python_version()})", file=sys.stderr, flush=True)

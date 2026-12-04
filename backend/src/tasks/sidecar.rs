@@ -542,6 +542,8 @@ impl SidecarClient {
                 let mut write = write;
                 loop {
                     let line = tokio::select! {
+                        // 已入队的 stop 必须先写完再响应 shutdown；否则硬超时紧随其后的关闭会随机丢弃它。
+                        biased;
                         line = stdin_rx.recv() => match line {
                             Some(l) => l,
                             None => break,

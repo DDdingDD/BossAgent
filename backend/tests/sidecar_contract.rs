@@ -265,8 +265,8 @@ async fn spawn_real_worker_ping_env_whitelist_and_stop() {
     assert!(extra.is_empty(), "白名单外的变量：{extra:?}");
     let _ = events.try_recv();
 
-    // login：profile 目录建在普通文件之下 → 确定性 CHROME_LAUNCH_FAILED，且在触碰 Chrome / DrissionPage 之前失败
-    // （测试机上有真实 Chrome，这里绝不能启动它）；错误信封保留原码与任务终态码
+    // login：profile 目录建在普通文件之下 → 确定性 CHROME_LAUNCH_FAILED，且在触碰 Chrome 之前失败
+    // （真实模式可能已在主线程预导入 DrissionPage，但这里绝不能启动 Chrome）；错误信封保留原码与任务终态码
     let blocker = tempfile::tempdir().unwrap();
     let blocker_file = blocker.path().join("blocker.txt");
     std::fs::write(&blocker_file, b"").unwrap();

@@ -547,7 +547,7 @@ async fn stop_without_reply_is_stop_timeout_for_collection_too() {
 }
 
 #[tokio::test]
-async fn collection_hard_timeout_is_timeout_and_sends_stop() {
+async fn collection_hard_timeout_is_timeout_and_restarts_sidecar() {
     let mut f = setup(vec![], vec![Step::Sleep(Duration::from_secs(60))]).await;
     f.state.task_limits = TaskLimits { collection_timeout: Duration::from_millis(300), ..TaskLimits::default() };
     let st = &f.state;
@@ -562,6 +562,11 @@ async fn collection_hard_timeout_is_timeout_and_sends_stop() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     wait_received(&f.fake, "stop").await;
     assert!(st.browser_lock.holder().is_none() && st.tasks.current().is_none(), "超时后锁释放");
+    assert!(!st.sidecar.read().await.running(), "硬超时回收无法确认停止的 sidecar");
+    let (status, body) = start(st, f.project_id).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], json!("SIDECAR_UNAVAILABLE"));
+    assert!(st.tasks.current().is_none() && st.browser_lock.holder().is_none());
 }
 
 #[tokio::test]

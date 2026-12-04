@@ -1,6 +1,6 @@
 """sidecar 内部契约（ARCH §9.6、附录 B）：命令分发器（worker.py）与浏览器后端（boss_crawler.py）共用。
 
-只用标准库；DrissionPage 只在 boss_crawler 的工作线程内懒导入。单独成模块是为了避免
+只用标准库；真实模式由 worker 主线程预导入 DrissionPage，浏览器命令仍在工作线程执行。单独成模块是为了避免
 ``python worker.py`` 以 ``__main__`` 身份运行时再被 ``from worker import …`` 重复导入
 （两份 ``WorkerError`` 类互不相等，异常映射会失效）。
 """

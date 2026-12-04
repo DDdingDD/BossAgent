@@ -500,7 +500,7 @@ M1 已落地组件：`TaskPanel`（任务面板：当前任务状态、进度、
 | 组件 | 职责 |
 |---|---|
 | 主循环 | 从 stdin 逐行读 JSON；按 `type` 分发；所有输出为 stdout 单行 JSON；自身日志走 stderr 与 `log` 事件。不是合法 JSON 或缺 `type` → `error(PARSE_ERROR)` |
-| 线程模型（M1） | `login` / `collect` / `process_partial` 都在**单个 daemon 工作线程**执行（`_start_job` → `_run_job`），主线程始终可读命令；同一时间只允许一个浏览器任务，重复下发 → `error(INTERNAL, "busy：…")`。`emit()` 在同一把锁内递增 `seq` 并写出，跨线程 `seq` 严格递增。工作线程先释放名额再发终态，Rust 收到 `done` / `error` 后可立即下发下一任务。DrissionPage 只在工作线程内懒导入，`ping` 与 `--self-test` 不依赖它 |
+| 线程模型（M1） | `login` / `collect` / `process_partial` 都在**单个 daemon 工作线程**执行（`_start_job` → `_run_job`），主线程始终可读命令；同一时间只允许一个浏览器任务，重复下发 → `error(INTERNAL, "busy：…")`。`emit()` 在同一把锁内递增 `seq` 并写出，跨线程 `seq` 严格递增。工作线程先释放名额再发终态，Rust 收到 `done` / `error` 后可立即下发下一任务。真实模式由主线程在进入 stdin 循环前预导入 DrissionPage，避免 Windows 下工作线程首次导入 NumPy/OpenBLAS 等原生依赖时卡死；导入失败只写 stderr，`ping` 与 `--self-test` 不依赖它 |
 | `handle_login` | `boss_crawler.py`：附着 / 拉起 Chrome 后发 `login_state{state:"pending", pid}`，打开登录页，每 3 s 探针一次登录态，直到成功 / 停止 / 10 分钟（`LOGIN_TIMEOUT`）；成功 → `login_state{ok, cookie_expires_at}` → `cookies{items}`（仅 `wt2` / `__zp_stoken__` / `bst`）→ `done`；命中安全验证页 → `error(VERIFY_PAGE)`，浏览器保持打开、不绕过 |
 | `handle_collect` | `boss_crawler.py`（BossFlow `BossCrawler` 移植）：先探针登录态（失败 → `COOKIE_EXPIRED`）并导出 `cookies`；关键词 × 城市随机顺序；每组合开始发 `log{keyword, city}` + `progress`，每屏结束发 `progress`；详情每 25 条一批，补全后以 ≤ 20 条的 `jobs_batch` 发出（组合结束或达到 `max_jobs` 后补完已发现岗位即结束）；已入库岗位（`existing_job_ids`）不取详情、只回传列表字段；清洗后 JD 不足 100 字的新岗位不发出，记入快照 `pending_details`；任务结束时仍有未发出或待补的岗位 → 写 `crawl_partial.json` 并在 `done` 带 `partial_file`（正常完成与被停止同理，是否停止由 `stats.stopped` 表达）；失败前也先把已补全的岗位发出，Rust 照常入库 |
 | `handle_stop` | 主线程内联处理，永不等工作线程：`id` 省略或等于活动任务 id → 置停止标志 + `backend.request_stop()`，由任务自己的 `done{stopped:true}` 应答；带其他 `id` → 直接回 `done{id, data:{stopped:true}}`。停止检查点：关键词 / 城市组合之间、滚动屏之间、详情批次之间与详情页之间；正在等待的 `page.get` / `listen.wait` 结束后才到下一个检查点（§16） |
@@ -1303,7 +1303,7 @@ stateDiagram-v2
 | 持久化 | `tasks` 表一行；`status` 实时更新；`stats_json` 在终态写入（采集失败时也带已入库累计 `ingest`；`error_code` 取值见附录 C） |
 | 启动对账 | 上次进程遗留的 `queued / running / stopping` 一律改为 `failed(TASK_ORPHANED)` 并写完成时间与审计；不自动续跑、不复用旧 sidecar 句柄 |
 | 日志 | 环形缓冲 2000 行 + 方向工作区 `logs/tasks/<task_id>.log`；`GET /api/tasks/:id/logs?since=n` 增量；实时增量经 `/ws/tasks` 的 `task.log` 事件（不设 SSE 端点） |
-| 超时 | 登录 10 分钟（sidecar 自报 `LOGIN_TIMEOUT`，Rust 以同上限兜底）；采集 / 断点续采 6 小时硬上限 → `failed(TIMEOUT)`；sidecar 已退出 → `failed(SIDECAR_EXITED)`；sidecar 输出累计 ≥ 100 行不可解析 → 发 stop 并以 `failed(SIDECAR_PROTOCOL)` 结束并重启 sidecar |
+| 超时 | 登录 10 分钟（sidecar 自报 `LOGIN_TIMEOUT`，Rust 以同上限兜底）；采集 / 断点续采 6 小时硬上限 → `failed(TIMEOUT)`；Rust 硬上限到达时先发 stop，再有界结束 sidecar，下次任务由 `ensure_sidecar` 重新拉起（sidecar 自报超时不重启；已登记 Chrome 保留供接管）；sidecar 已退出 → `failed(SIDECAR_EXITED)`；sidecar 输出累计 ≥ 100 行不可解析 → 发 stop 并以 `failed(SIDECAR_PROTOCOL)` 结束并重启 sidecar |
 | 停止 | `POST /api/tasks/:id/stop` 或 `POST /api/tasks/current/stop` → `stopping` → sidecar `{"type":"stop"}` → `done{stopped:true}`；已入库岗位不丢失（AC-02-3）；空闲或任务已终结时幂等 `200 {stopping:false, task:\|null}`；应用退出另走 `POST /api/system/shutdown`（ADR-023）。停止应答期限 `STOP_REPLY_DEADLINE` = 15 s：超时 → `failed(STOP_TIMEOUT)` 并结束 sidecar，下次任务由 `ensure_sidecar` 重新拉起（已登记的 Chrome 保留供接管）；登录 / 采集不自动重试 |
 | 归属 | 任务携带 `project_id`；切换方向后任务继续在后台，UI 显示"任务属于：A"（PRD §3.1） |
 | 事件 | `/ws/tasks` 广播 `{seq, task_id, project_id, status, payload}`；使用全局任务 seq，切方向不影响投递。Rust 的 sidecar 事件订阅容量 256；主接收与终态 drain 遇 `Lagged(n)` 均立即 `failed(SIDECAR_EVENT_LOST)` 并重启 sidecar，不得仅告警后继续——可能缺失的 `jobs_batch` / `cookies` / 终态不能被当作成功 |
@@ -1594,7 +1594,7 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 
 约定（M1 实现回写，2026-12-04）：
 
-- **线程模型**：sidecar 主线程逐行读命令；`ping` / `stop` / `ocr` 内联应答，`login` / `collect` / `process_partial` 在**单个 daemon 工作线程**串行执行。工作线程忙时再下发任务命令 → `error(INTERNAL, "busy：…")`；`emit()` 加锁写 stdout，`seq` 在锁内严格递增。
+- **线程模型**：真实模式由主线程在进入 stdin 循环前预导入 DrissionPage（导入失败只写 stderr），避免 Windows 原生依赖在工作线程首次导入时卡死；随后主线程逐行读命令，`ping` / `stop` / `ocr` 内联应答，`login` / `collect` / `process_partial` 在**单个 daemon 工作线程**串行执行。工作线程忙时再下发任务命令 → `error(INTERNAL, "busy：…")`；`emit()` 加锁写 stdout，`seq` 在锁内严格递增。`--self-test` 不导入 DrissionPage。
 - **登录探针**：`login` / `collect` / `process_partial`（需要补详情时）都先开新标签页请求 `wapi/zpgeek/…/geekGetJob`（`code in (0,"0")` 即已登录）。`login` 为**长轮询**：Chrome 附着 / 启动后立即发 `login_state{state:"pending", pid}`（Rust 据此登记实例，§7.5），每 3 s 探针一次，直到成功、收到 `stop` 或超过 10 min（`error.code = LOGIN_TIMEOUT`）；没有"8 次后弹窗"的 BossFlow 式预检，也不需要用户手动点"已登录"。`collect` / `process_partial` 只探针**一次**，失败 → `error(COOKIE_EXPIRED)`，不导出 Cookie、不开搜索页。命中安全验证页 → `error(VERIFY_PAGE, detail{url})`，浏览器保持打开、不绕过。
 - **CDP 预检**：Rust 在下发 `login` / `collect` / `process_partial` 前先做端口预检（§4.4 规则 4），端口被外部实例占用时不下发。sidecar 信任 Rust 的结论，对已监听端口直接接管（DrissionPage `set_local_port`），不自行探测归属。
 - `jobs_batch.items[]` 只完成 DOM 字段抽取与私有字体解码；**`boss_job_id` 必填**（取自 BossFlow 内部 `encryptJobId`），同时输出 `encrypt_job_id`（列表卡片 `encryptJobId`，缺失时可由 `job_detail/<id>` URL 正则恢复；供招呼卡片导航与 `waitForChatButton(jobId)` 对齐，§7.11）。sidecar 输出不可信，Rust 逐项执行 schema / 长度校验（`desc` ≤ 200 KB、`raw` ≤ 64 KB）、薪资解析、`similarity_key`、upsert 与粗评分；缺失 ID 或校验失败者拒绝该条，不影响同批其他条目（PRD §6.3）。清洗后 JD 不足 100 字的岗位 sidecar 不发出，留在快照 `pending_details` 待补（断点续采）。
