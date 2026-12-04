@@ -181,6 +181,23 @@ pub fn sessions_dir(workspace: &Path) -> PathBuf {
     workspace.join("agent").join("sessions")
 }
 
+/// 落盘文件名主干的长度上限（§10.5）。
+pub const SAFE_NAME_MAX_CHARS: usize = 60;
+
+/// 文件名净化（§10.5）：去掉 `<>:"/\|?*` 与控制字符、首尾空白、结尾的点与空格，截断到 [`SAFE_NAME_MAX_CHARS`] 个字符；
+/// 净化后为空用 `fallback`。只处理主干，扩展名由调用方另行拼接。
+pub fn safe_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control())
+        .collect();
+    let mut out: String = cleaned.trim().chars().take(SAFE_NAME_MAX_CHARS).collect();
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    if out.is_empty() { fallback.to_owned() } else { out }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +258,25 @@ mod tests {
         ensure_no_agents_md_in_ancestors(home.path()).unwrap();
         std::fs::write(home.path().join("AGENTS.md"), "x").unwrap();
         assert!(ensure_no_agents_md_in_ancestors(home.path()).is_err());
+    }
+
+    #[test]
+    fn safe_name_strips_forbidden_characters_and_truncates() {
+        assert_eq!(safe_name("丁先生-架构师", "resume"), "丁先生-架构师");
+        // 禁止字符、控制字符与路径分隔符一律去掉；中文、空格、括号保留
+        assert_eq!(safe_name(" a:b*c?d\"e|f<g>h/i\\j ", "resume"), "abcdefghij");
+        assert_eq!(safe_name("张三\u{7f}\u{0}简历", "resume"), "张三简历");
+        assert_eq!(safe_name("my resume (v2).pdf", "resume"), "my resume (v2).pdf");
+        // 结尾的点与空格去掉；全部去掉后用 fallback
+        assert_eq!(safe_name("...", "resume"), "resume");
+        assert_eq!(safe_name(" . ", "resume"), "resume");
+        assert_eq!(safe_name("", "resume"), "resume");
+        assert_eq!(safe_name("///", "resume"), "resume");
+        assert_eq!(safe_name("???", "fallback"), "fallback");
+        // 截断到 60 个字符（按字符而非字节），截断后结尾的点 / 空格同样去掉
+        let long = "简".repeat(80);
+        assert_eq!(safe_name(&long, "resume").chars().count(), SAFE_NAME_MAX_CHARS);
+        let dots = format!("{}{}", "a".repeat(59), ".".repeat(5));
+        assert_eq!(safe_name(&dots, "resume"), "a".repeat(59));
     }
 }
