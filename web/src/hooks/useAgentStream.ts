@@ -41,6 +41,15 @@ export interface ConfirmationResolution {
   seq: number;
 }
 
+/** `jobs.updated`（方向级，采集每批入库后发出）：岗位页据此刷新列表并提示（ARCH §5「UI 以 jobs.updated 提示评分已更新」）。 */
+export interface JobsUpdated {
+  seq: number;
+  reason: string;
+  inserted: number;
+  updated: number;
+  rejected: number;
+}
+
 export interface StreamState {
   snapshot: PiSnapshot | null;
   messages: PiMessage[];
@@ -50,6 +59,8 @@ export interface StreamState {
   confirmations: Record<string, Ticket>;
   /** resolved 可早于 Created / REST 水合到达；保留它以防旧 open 快照回滚状态。 */
   confirmationResolutions: Record<string, ConfirmationResolution>;
+  /** 最近一次岗位库变更；只保留最新一条，页面按 seq 去重。 */
+  jobsUpdated: JobsUpdated | null;
   lastSeq: number;
   connection: ConnectionState;
 }
@@ -63,6 +74,7 @@ export type Action =
   | { type: 'confirmationCreated'; ticket: Ticket }
   | { type: 'confirmationResolved'; payload: ConfirmationResolved; seq?: number }
   | { type: 'confirmationsHydrated'; tickets: Ticket[]; knownIds: string[] }
+  | { type: 'jobsUpdated'; payload: unknown; seq: number }
   | { type: 'seq'; seq: number };
 
 export const initialState: StreamState = {
@@ -72,6 +84,7 @@ export const initialState: StreamState = {
   toolRuns: {},
   confirmations: {},
   confirmationResolutions: {},
+  jobsUpdated: null,
   lastSeq: 0,
   connection: 'connecting',
 };
@@ -254,6 +267,19 @@ function applyAgentEvent(state: StreamState, event: PiAgentEvent): StreamState {
   }
 }
 
+/** `jobs.updated` 载荷 `{reason, inserted, updated, rejected}`；缺字段按 0 处理（reason 为 M2 的重评分预留）。 */
+export function parseJobsUpdated(payload: unknown, seq: number): JobsUpdated {
+  const record = isRecord(payload) ? payload : {};
+  const count = (key: string) => (typeof record[key] === 'number' ? (record[key] as number) : 0);
+  return {
+    seq,
+    reason: typeof record.reason === 'string' ? record.reason : '',
+    inserted: count('inserted'),
+    updated: count('updated'),
+    rejected: count('rejected'),
+  };
+}
+
 export function reducer(state: StreamState, action: Action): StreamState {
   switch (action.type) {
     case 'connection':
@@ -265,6 +291,8 @@ export function reducer(state: StreamState, action: Action): StreamState {
       return { ...state, snapshot: action.payload };
     case 'messages':
       return { ...state, messages: action.messages, pendingBlocks: null, toolRuns: toolRunsFromMessages(action.messages) };
+    case 'jobsUpdated':
+      return { ...state, jobsUpdated: parseJobsUpdated(action.payload, action.seq) };
     case 'seq':
       return action.seq > state.lastSeq ? { ...state, lastSeq: action.seq } : state;
     case 'confirmationCreated': {
@@ -398,6 +426,9 @@ export function useAgentStream(projectId: number | null) {
         dispatch({ type: 'confirmationResolved', payload, seq: env.seq });
         break;
       }
+      case 'jobs.updated':
+        dispatch({ type: 'jobsUpdated', payload: env.payload, seq: env.seq });
+        break;
       default:
         break;
     }

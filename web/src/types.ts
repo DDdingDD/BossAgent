@@ -434,6 +434,108 @@ export interface StopOutcome {
   task: TaskView | null;
 }
 
+/* ---------- 岗位库：ARCH §9.2「岗位」、PRD F-02-08 / F-06-01 / F-06-02 ---------- */
+
+/** 公司信息（sidecar `brand`）：空串表示 BOSS 未给出。 */
+export interface BrandInfo {
+  industry?: string;
+  scale?: string;
+  stage?: string;
+  [key: string]: unknown;
+}
+
+export interface HrInfo {
+  name?: string;
+  title?: string;
+  [key: string]: unknown;
+}
+
+/** 粗评分解释（`CoarseScore::explain_json`）；门槛取值 `matched / near / risk / unknown`。 */
+export interface CoarseReasons {
+  version?: number;
+  reasons?: string[];
+  reason_codes?: string[];
+  matched_terms?: string[];
+  missing_terms?: string[];
+  coverage?: number | null;
+  salary?: string | null;
+  experience?: string;
+  required_years?: number | null;
+  education?: string;
+  required_education?: number | null;
+}
+
+/** 列表项（不含 JD）；对话 `search_jobs` 返回同一形状（AC-06-2）。 */
+export interface JobCard {
+  id: number;
+  project_id: number;
+  boss_job_id: string;
+  encrypt_job_id: string | null;
+  title: string;
+  company: string;
+  city: string;
+  district: string;
+  salary_text: string;
+  /** 月薪均值（K）；面议为 null。 */
+  salary_avg: number | null;
+  salary_tier: string | null;
+  experience: string;
+  degree: string;
+  skills: string[];
+  brand: BrandInfo | null;
+  hr: HrInfo | null;
+  url: string;
+  security_id: string;
+  coarse_score: number | null;
+  coarse_confidence: string | null;
+  fit_level: string | null;
+  coarse_reasons: CoarseReasons | null;
+  live_status: string;
+  is_new: boolean;
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+  similarity_key: string | null;
+}
+
+/** M1 只有候选人记录可读；简历 / 面试 / 沟通在 M2+ 接入前恒空。 */
+export interface JobRelated {
+  candidate: Record<string, unknown> | null;
+  resumes: unknown[];
+  interviews: unknown[];
+  conversation: unknown;
+}
+
+/** 详情 = 列表项 + JD + 福利 + 关联；读取即清零 `is_new`（PRD F-02-06）。 */
+export interface JobDetail extends JobCard {
+  description: string;
+  welfare: string[];
+  related: JobRelated;
+}
+
+export interface JobList {
+  items: JobCard[];
+  /** 不透明游标 `<sort>|<key>|<id>`；换排序必须从头翻。 */
+  next_cursor: string | null;
+  total: number;
+}
+
+export interface FilterOption {
+  /** 空串表示「不限」。 */
+  value: string;
+  label: string;
+  group?: string;
+}
+
+/** `GET /api/jobs/filters/meta`：永远 200（在线失败回退内置表）。 */
+export interface JobsFilterMeta {
+  fields: Record<string, { label: string; options: FilterOption[] }>;
+  cities: { code: number; name: string }[];
+  source: string;
+  fetched_at: string | null;
+  cached: boolean;
+  stale: boolean;
+}
+
 /* ---------- 桌面桥接（preload.cjs） ---------- */
 
 export interface DesktopSettings {

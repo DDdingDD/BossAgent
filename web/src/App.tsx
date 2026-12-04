@@ -112,7 +112,7 @@ export function App() {
         <div className="min-h-0 flex-1">
           {page === 'chat' ? <Chat stream={stream} projects={projects} onOpenSettings={() => setPage('settings')} onNotice={onNotice} /> : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} onNotice={onNotice} /> : null}
-          {page === 'jobs' ? <Jobs /> : null}
+          {page === 'jobs' ? <Jobs projectId={projects.projectId} stream={stream} /> : null}
           {page === 'resume' ? <Resume /> : null}
           {page === 'interviews' ? <Interviews /> : null}
         </div>

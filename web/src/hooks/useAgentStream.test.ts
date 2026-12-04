@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialState, reducer } from './useAgentStream';
+import { initialState, parseJobsUpdated, reducer } from './useAgentStream';
 import type { ConfirmationResolved, Ticket } from '../types';
 
 function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
@@ -66,5 +66,23 @@ describe('confirmation hydration ordering', () => {
 
     expect(state.confirmations.t1.status).toBe('consumed');
     expect(state.confirmationResolutions.t1.seq).toBe(20);
+  });
+});
+
+describe('jobs.updated tracking', () => {
+  it('keeps only the latest ingest summary and clears it on project switch', () => {
+    let state = reducer(initialState, { type: 'jobsUpdated', payload: { reason: 'collection', inserted: 3, updated: 1, rejected: 0 }, seq: 5 });
+    expect(state.jobsUpdated).toEqual({ seq: 5, reason: 'collection', inserted: 3, updated: 1, rejected: 0 });
+
+    state = reducer(state, { type: 'jobsUpdated', payload: { reason: 'collection', inserted: 0, updated: 2, rejected: 1 }, seq: 6 });
+    expect(state.jobsUpdated).toEqual({ seq: 6, reason: 'collection', inserted: 0, updated: 2, rejected: 1 });
+
+    state = reducer(state, { type: 'reset' });
+    expect(state.jobsUpdated).toBeNull();
+  });
+
+  it('tolerates unknown payloads', () => {
+    expect(parseJobsUpdated(undefined, 1)).toEqual({ seq: 1, reason: '', inserted: 0, updated: 0, rejected: 0 });
+    expect(parseJobsUpdated({ inserted: 'x', updated: 2 }, 3)).toEqual({ seq: 3, reason: '', inserted: 0, updated: 2, rejected: 0 });
   });
 });

@@ -1,4 +1,4 @@
-// 后续里程碑才交付的页面占位（岗位 / 简历 / 面试）。
+// 后续里程碑才交付的页面占位（简历 / 面试）。
 
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from './PageHeader';

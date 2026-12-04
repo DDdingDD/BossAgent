@@ -10,6 +10,10 @@ import type {
   AuditItem,
   EnvReport,
   HealthResponse,
+  JobDetail,
+  JobList,
+  JobRelated,
+  JobsFilterMeta,
   ModelsResponse,
   PiMessage,
   PiModel,
@@ -164,4 +168,16 @@ export const api = {
 
   /** 方向登录状态；未选择方向 404。 */
   loginState: (projectId?: number) => request<LoginStateView>(`/api/login-state${buildQuery({ project_id: projectId })}`),
+
+  // 岗位库（PRD F-06-01 / F-06-02）；查询参数由 jobs/jobsQuery.ts 构造
+  jobs: {
+    /** `limit` 服务端上限 200（REST 默认 50）；`cursor` 的排序段必须与 `sort` 一致，否则 400。 */
+    list: (query: Record<string, string | number>, projectId?: number) =>
+      request<JobList>(`/api/jobs${buildQuery({ ...query, project_id: projectId })}`),
+    /** 永远 200：在线拉取失败时回退内置筛选项表。 */
+    filtersMeta: (refresh = false) => request<JobsFilterMeta>(`/api/jobs/filters/meta${buildQuery({ refresh: refresh ? 1 : undefined })}`),
+    /** 读取即清零该岗位的 `is_new`；跨方向 404。 */
+    get: (id: number, projectId?: number) => request<JobDetail>(`/api/jobs/${id}${buildQuery({ project_id: projectId })}`),
+    related: (id: number, projectId?: number) => request<JobRelated>(`/api/jobs/${id}/related${buildQuery({ project_id: projectId })}`),
+  },
 };
