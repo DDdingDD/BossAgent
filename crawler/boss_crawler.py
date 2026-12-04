@@ -18,6 +18,13 @@
 - ``limits.max_scrolls``：单个组合最多滚动屏数；连续 5 屏无新卡片也结束该组合；
 - 已入库岗位不取详情，只回传列表字段（``desc`` 为空），由 Rust 刷新 ``last_seen`` 等可变字段；
 - 详情补全后 JD 不足 100 字的新岗位不发出，其 ``encrypt_job_id`` 记入断点快照的 ``pending_details``。
+
+断点续采 ``process_partial``（PRD F-02-05 / AC-02-7）：读取 Rust 指定的快照（``crawl_partial.json``），
+先回传其中详情完整的岗位，再复用 / 附着 Chrome 逐条打开详情页补全 ``pending_details``；全部处理完则 ``done``
+不带 ``partial_file``（由 Rust 删除快照），被停止或仍有待补则重写快照并带上 ``partial_file``（Rust 保留）。
+sidecar 从不删除快照文件。``stats``：``collected`` = 详情完整的岗位数（快照里回传的 + 本次补全的），``added`` /
+``detail_fetched`` = 本次补全的条数。快照里的 ``cards``（待补岗位的列表卡片，旧快照可没有）让补详情不必再开搜索页；
+没有卡片的岗位用 ``job/detail.json`` 响应里的 ``jobInfo`` 兜底，两者都没有的仍留在待补里。
 """
 
 from __future__ import annotations
@@ -242,19 +249,27 @@ def extract_jobs_from_api(body: Any) -> list[dict[str, Any]]:
     return cards
 
 
-def post_description(body: Any) -> str:
-    """``job/detail.json`` 响应体 → ``zpData.jobInfo.postDescription``（非 JSON 或形状不符 → 空串）。"""
+def _decode_body(body: Any) -> dict[str, Any] | None:
+    """响应体（可能是 str / bytes）→ JSON 对象；非 JSON 或不是对象 → None。"""
     if isinstance(body, (str, bytes)):
         try:
             body = json.loads(body)
         except ValueError:
-            return ""
-    if not isinstance(body, dict):
-        return ""
-    info = (body.get("zpData") or {}).get("jobInfo")
-    if not isinstance(info, dict):
-        return ""
-    desc = info.get("postDescription")
+            return None
+    return body if isinstance(body, dict) else None
+
+
+def post_job_info(body: Any) -> dict[str, Any] | None:
+    """``job/detail.json`` 响应体 → ``zpData.jobInfo``（岗位卡片同名字段 + ``postDescription``）；形状不符 → None。"""
+    payload = _decode_body(body)
+    data = payload.get("zpData") if payload else None
+    info = data.get("jobInfo") if isinstance(data, dict) else None
+    return info if isinstance(info, dict) else None
+
+
+def post_description(body: Any) -> str:
+    """``job/detail.json`` 响应体 → ``zpData.jobInfo.postDescription``（非 JSON 或形状不符 → 空串）。"""
+    desc = (post_job_info(body) or {}).get("postDescription")
     return decode_private_digits(desc) if isinstance(desc, str) else ""
 
 
@@ -308,17 +323,50 @@ def partial_path_for(profile: Path) -> Path:
     return profile.parent / PARTIAL_FILE_NAME
 
 
-def write_partial(path: Path, jobs: list[dict[str, Any]], pending_details: list[str], *, stopped: bool) -> bool:
-    """写断点快照：``{count, saved_at, stopped, jobs:[未发出的 JobItem], pending_details:[encrypt_job_id…]}``。
+def parse_partial(raw: Any) -> dict[str, Any]:
+    """断点快照正文 → ``{"jobs": [JobItem…], "pending_details": [encrypt_job_id…], "cards": {encrypt_job_id: 列表卡片}}``。
 
+    结构不对抛 ``ValueError``（消息进 ``PARSE_ERROR``）。``cards`` 是 S7 新增的键，旧快照没有 → 空字典；
+    非对象条目 / 空白 id 一律丢弃，不让一条脏数据拖垮整次续采。
+    """
+    try:
+        payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except ValueError as exc:
+        raise ValueError(f"不是合法 JSON：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("顶层必须是 JSON 对象")
+    jobs = payload.get("jobs")
+    pending = payload.get("pending_details")
+    if not isinstance(jobs, list) or not isinstance(pending, list):
+        raise ValueError("jobs / pending_details 必须是数组")
+    cards = payload.get("cards")
+    return {
+        "jobs": [job for job in jobs if isinstance(job, dict)],
+        "pending_details": [str(x).strip() for x in pending if str(x or "").strip()],
+        "cards": {str(k): v for k, v in cards.items() if isinstance(v, dict)} if isinstance(cards, dict) else {},
+    }
+
+
+def write_partial(
+    path: Path,
+    jobs: list[dict[str, Any]],
+    pending_details: list[str],
+    *,
+    stopped: bool,
+    cards: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """写断点快照：``{count, saved_at, stopped, jobs:[未发出的 JobItem], pending_details:[encrypt_job_id…], cards:{…}}``。
+
+    ``cards`` 为待补岗位的列表卡片（去头像 / Logo），下次 ``process_partial`` 据此拼出完整条目而不必再开搜索页。
     先写临时文件再替换，Rust 读到的永远是完整 JSON；失败只返回 False，不让已采集的数据因快照失败而丢失。
     """
-    payload = {
+    payload: dict[str, Any] = {
         "count": len(jobs),
         "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "stopped": stopped,
         "jobs": jobs,
         "pending_details": pending_details,
+        "cards": {eid: bounded_raw(card) for eid, card in (cards or {}).items() if isinstance(card, dict)},
     }
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -484,7 +532,8 @@ class DrissionBackend(Backend):
         partial_file = None
         if run.unsent or run.pending:
             partial = partial_path_for(profile)
-            if write_partial(partial, run.unsent, run.pending, stopped=stopped):
+            cards = {k: run.cards[k] for k in run.pending if k in run.cards}
+            if write_partial(partial, run.unsent, run.pending, stopped=stopped, cards=cards):
                 partial_file = str(partial)
                 emit.log("info", f"已保存断点快照 {partial.name}：未发出 {len(run.unsent)} 条，待补详情 {len(run.pending)} 条")
             else:
@@ -494,6 +543,104 @@ class DrissionBackend(Backend):
         if run.pending:
             summary += f"，待补详情 {len(run.pending)} 条"
         emit.log("info", ("采集已停止：" if stopped else "采集完成：") + summary)
+        return JobResult(stats=stats, partial_file=partial_file)
+
+    def process_partial(self, cmd: dict[str, Any], stop: StopToken, emit: Any) -> JobResult:
+        """断点续采（PRD F-02-05）：回传快照里详情完整的岗位，再补全待补详情；详见模块文档。
+
+        快照路径由 Rust 校验过（方向工作区内、≤ 64 MB），sidecar 仍不信任内容：读不出 / 结构不对 → ``PARSE_ERROR``，
+        任务开始即已被停止则原样返回（不改文件，由 Rust 把快照里未发出的岗位入库）。
+        """
+        path = Path(str(cmd["file"]))
+        profile = Path(str(cmd["chrome_profile"])) if cmd.get("chrome_profile") else None
+        port = int(cmd["port"]) if cmd.get("port") is not None else None
+        try:
+            snapshot = parse_partial(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise WorkerError("PARSE_ERROR", f"读取断点快照失败：{path.name}：{exc}", {"path": str(path)}) from exc
+        self._stop_requested = False
+        stats = {"collected": 0, "added": 0, "detail_fetched": 0, "stopped": stop.stopped or self._stop_requested}
+        if stats["stopped"]:
+            return JobResult(stats=stats, partial_file=str(path))
+
+        # 快照里的 jobs 理应都是详情完整者；JD 不足的是坏条目，只记 warn 丢弃（不发、也不留待补）
+        ready: list[dict[str, Any]] = []
+        for job in snapshot["jobs"]:
+            if description_length(str(job.get("desc") or "")) >= MIN_DESCRIPTION_CHARS and str(job.get("encrypt_job_id") or "").strip():
+                ready.append(job)
+            else:
+                emit.log("warn", f"快照条目 {job.get('encrypt_job_id') or '?'} 详情不完整，已丢弃")
+        pending = snapshot["pending_details"]
+        known_cards = dict(snapshot["cards"])
+        emit.log("info", f"读取断点快照 {path.name}：详情完整 {len(ready)} 条，待补详情 {len(pending)} 条")
+        # 详情完整者先回传，Rust 即时入库：后面的登录态检查失败也不影响它们
+        run = _RunState([], [], parse_limits(None), set())
+        run.unsent = ready
+        self._flush(emit, run)
+        stats["collected"] = len(ready)
+        if not pending:
+            emit.log("info", f"断点续采完成：回传 {stats['collected']} 条，没有待补详情")
+            return JobResult(stats=stats)
+
+        if profile is None or port is None:
+            raise WorkerError("PARSE_ERROR", "process_partial 有待补详情但未提供 chrome_profile / port", {"pending_details": len(pending)})
+        page = self._page_for(profile, port, emit)
+        if not verify_logged_in(page):
+            # 探针失败：若是验证页则按 VERIFY_PAGE 终止（不绕过），否则视为登录态失效
+            self._check_page(page)
+            raise WorkerError("COOKIE_EXPIRED", "BOSS 登录状态已失效，请重新登录后再继续处理未入库岗位")
+        self._emit_login_cookies(page, emit)
+
+        # 逐条补详情：完整的拼成条目发出，仍不完整的与尚未处理的一起留在待补里
+        remaining: list[str] = []
+        try:
+            for index, eid in enumerate(pending):
+                if stop.stopped or self._stop_requested:
+                    remaining.extend(pending[index:])
+                    break
+                self._require_alive(page)
+                result = self._fetch_detail(page, stop, eid)
+                if result is None:  # 被 stop 打断：这条不算处理过
+                    remaining.extend(pending[index:])
+                    break
+                desc, info = result
+                card = known_cards.get(eid)
+                if card is None and isinstance(info, dict) and str(info.get("encryptJobId") or "").strip():
+                    card = known_cards[eid] = info  # 详情接口带回的 jobInfo 兜底（列表卡片同名字段）
+                if card is None:
+                    emit.log("warn", f"岗位 {eid} 没有列表卡片，详情接口也未返回岗位信息，留待下次")
+                    remaining.append(eid)
+                elif description_length(desc) >= MIN_DESCRIPTION_CHARS:
+                    run.detail_fetched += 1
+                    run.unsent.append(job_item(card, desc))
+                else:
+                    emit.log("warn", f"岗位 {eid} 的详情仍不足 {MIN_DESCRIPTION_CHARS} 字，留待下次")
+                    remaining.append(eid)
+                done = index + 1
+                if done % DETAIL_BATCH_SIZE == 0 or done == len(pending):
+                    self._flush(emit, run)
+                    stats.update(collected=len(ready) + run.detail_fetched, added=run.detail_fetched, detail_fetched=run.detail_fetched)
+                    emit.progress(keyword="", keyword_index=0, keyword_total=0, city="", city_index=0, city_total=0, collected=stats["collected"], added=stats["added"])
+                    emit.log("info", f"详情 {done}/{len(pending)}：已取 {run.detail_fetched}，仍待补 {len(remaining) + len(pending) - done}")
+                    if done < len(pending):
+                        self._sleep(stop, *DETAIL_BATCH_PAUSE)
+        except WorkerError:
+            # 失败前把已补全的岗位发出，Rust 仍可入库；快照保持原样，下次再续（已回传的按更新入库）
+            self._flush(emit, run)
+            raise
+        stopped = stop.stopped or self._stop_requested
+        if not stopped:
+            self._flush(emit, run)
+        stats.update(collected=len(ready) + run.detail_fetched, added=run.detail_fetched, detail_fetched=run.detail_fetched, stopped=stopped)
+        partial_file = None
+        if run.unsent or remaining:
+            # 被停止：已补全但未发出的进 jobs；仍有待补：留在 pending_details。重写同一份快照，Rust 保留文件
+            if write_partial(path, run.unsent, remaining, stopped=stopped, cards={eid: known_cards[eid] for eid in remaining if eid in known_cards}):
+                partial_file = str(path)
+                emit.log("info", f"已重写断点快照 {path.name}：未发出 {len(run.unsent)} 条，待补详情 {len(remaining)} 条")
+            else:
+                emit.log("error", f"断点快照写入失败：{path}")
+        emit.log("info", ("断点续采已停止：" if stopped else "断点续采完成：") + f"回传 {stats['collected']} 条，本次补全 {stats['detail_fetched']} 条" + (f"，仍待补 {len(remaining)} 条" if remaining else ""))
         return JobResult(stats=stats, partial_file=partial_file)
 
     # ---- 采集主循环 ----------------------------------------------------------
@@ -629,9 +776,10 @@ class DrissionBackend(Backend):
             if stop.stopped or self._stop_requested:
                 break
             self._require_alive(page)
-            desc = self._fetch_detail(page, stop, key)
-            if desc is None:  # 被 stop 打断
+            result = self._fetch_detail(page, stop, key)
+            if result is None:  # 被 stop 打断
                 break
+            desc, _ = result
             if description_length(desc) >= MIN_DESCRIPTION_CHARS:
                 run.detail_fetched += 1
                 run.unsent.append(job_item(run.cards[key], desc))
@@ -650,12 +798,13 @@ class DrissionBackend(Backend):
                 self._sleep(stop, *DETAIL_FAIL_REST)
                 streak = 0
 
-    def _fetch_detail(self, page: Any, stop: StopToken, eid: str) -> str | None:
+    def _fetch_detail(self, page: Any, stop: StopToken, eid: str) -> tuple[str, dict[str, Any] | None] | None:
         """打开详情页并读取拦截到的 ``job/detail.json``；拿不到就读 DOM（BossFlow）。
 
-        返回 JD 文本（失败为空串）；被 stop 打断返回 None，调用方不得把它记成「待补详情」。
+        返回 ``(JD 文本, 响应里的 jobInfo 或 None)``（失败为空串）；被 stop 打断返回 None，调用方不得把它记成「待补详情」。
         """
         desc = ""
+        info: dict[str, Any] | None = None
         try:
             page.listen.start(DETAIL_API)
             page.get(DETAIL_URL.format(eid))
@@ -668,6 +817,7 @@ class DrissionBackend(Backend):
                 packet = page.listen.wait(timeout=DETAIL_LISTEN_TIMEOUT)
                 if packet and packet.response:
                     desc = post_description(packet.response.body)
+                    info = post_job_info(packet.response.body)
             except Exception:
                 desc = ""
             if stop.stopped or self._stop_requested:
@@ -683,7 +833,7 @@ class DrissionBackend(Backend):
         if random.random() < 0.1:
             simulate_human(page, lambda secs: stop.wait(secs * self.delay_scale))
         self._sleep(stop, *DETAIL_DELAY)
-        return desc
+        return desc, info
 
     def _scroll_page(self, page: Any, stop: StopToken) -> None:
         """向下滚动一屏并等待（BossFlow：25% 直接到底，其余分 1–2 段滚 800–1600 px）。"""

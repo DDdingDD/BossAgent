@@ -1,4 +1,4 @@
-//! 采集任务执行器（ARCH §7.6、§8.3、§9.6；PRD F-02-03，AC-02-2/3/8、AC-09-3）。
+//! 采集任务执行器（ARCH §7.6、§8.3、§9.6；PRD F-02-03 / F-02-05，AC-02-2/3/7/8、AC-09-3）。
 //!
 //! [`start_collection`]：配置非空（400 `VALIDATION`）→ 登录态门禁 `can_collect`（409 `LOGIN_REQUIRED`，AC-09-3）→
 //! 保证 sidecar → reserve 槽位 → `try_acquire(Collection)` → CDP 预检 → 插 `queued` 行 → 发事件 → launch → spawn 任务体
@@ -6,12 +6,16 @@
 //!（[`ingest`]）并发 `jobs.updated`；终态前处理 sidecar 指向的 partial 文件（停止时尚未发出的岗位）并复核账号
 //!（[`refresh_bucket`]）。
 //!
+//! [`start_process_partial`]（断点续采，P1）：同一时序与登录态门禁（配置不要求关键词 / 城市），下发 `process_partial`
+//! 让 sidecar 读取上次留下的快照——详情完整者直接回传，待补详情逐条打开详情页补全后回传，批次同样即时入库。
+//! 全部处理完（`done` 不带 `partial_file`）就删除快照；仍有待补 / 被停止时 sidecar 重写快照并保留，下次可再续。
+//!
 //! sidecar 输出一律不可信：每条岗位经 `JobItem::parse` + `normalize` 校验，partial 文件须在方向工作区内且有大小上限。
 //! 已入库岗位（最近 5000 条）以 `existing_job_ids` 下发，sidecar 对命中项只发列表字段（`desc` 为空），这里用库中 JD
 //! 补齐后再评分，粗评分不会因缺 JD 退化。Cookie 值只在 [`refresh_bucket`] 内经过内存，不进日志 / 审计 / 任何响应。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -24,6 +28,8 @@ use crate::jobs::config::{self, CollectionConfig};
 use crate::jobs::normalize::{normalize, NewJob, RejectReason};
 use crate::state::AppState;
 use crate::storage::repos::jobs::{JobRepo, EXISTING_CAP};
+use crate::storage::repos::projects::Project;
+use crate::storage::repos::tasks::TaskRow;
 use crate::tasks::login::{self, BindOutcome};
 use crate::tasks::queue::{Progress, TaskKind};
 use crate::tasks::service::{self, BatchSink, Finish, Outcome, TaskRunCtx, TaskView};
@@ -33,6 +39,12 @@ use crate::zhipin::cookies::CookieBucket;
 
 /// 审计 action：启动采集任务。
 pub const AUDIT_COLLECTION_START: &str = "collection.start";
+/// 审计 action：启动断点续采任务（`process_partial`）。
+pub const AUDIT_PROCESS_PARTIAL: &str = "collection.process_partial";
+/// 断点续采任务在 `TaskView.params.mode` 里的标记（采集任务不带此键；两者 `kind` 都是 `collection`）。
+pub const MODE_PROCESS_PARTIAL: &str = "process_partial";
+/// 断点快照文件名（sidecar `boss_crawler.PARTIAL_FILE_NAME`，位于方向工作区）。
+pub const PARTIAL_FILE_NAME: &str = "crawl_partial.json";
 /// partial 文件读取上限（sidecar 输出不可信；单次采集 ≤ 500 条岗位的 JSON 远小于此）。
 pub const PARTIAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// 解析失败说明进任务日志的截断长度（serde 的错误文本可能带原始值）。
@@ -288,6 +300,41 @@ fn load_partial(state: &AppState, project_id: i64, file: &str, max_bytes: u64) -
     Ok(PartialFile { jobs, pending_details, rel_path })
 }
 
+/// ADR-023 入队时序的后半段（采集与断点续采共用）：reserve 槽位 → `try_acquire(Collection)` → CDP 预检 →
+/// 插 `queued` 行 → 发事件 → launch。`params` 以预检结论（`reuse_instance`）补全后入行；早期失败按逆序释放。
+/// 返回任务行与任务体上下文（锁守卫与槽位随之交给任务体）。
+async fn enqueue_browser_task(state: &AppState, project: &Project, port: u16, params: impl FnOnce(bool) -> Value) -> Result<(TaskRow, TaskRunCtx), AppError> {
+    let project_id = project.id;
+    // 声明顺序即释放顺序：slot 先声明后释放，guard 后声明先释放
+    let slot = state.tasks.reserve()?;
+    let mut guard = match state.browser_lock.try_acquire(Owner::new(LockKind::Collection, project_id, None, None), &state.task_events) {
+        Ok(guard) => guard,
+        Err(e) => return Err(e),
+    };
+    let preflight = match cdp::preflight(state, port, project_id).await {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let row = service::enqueue(state, project, TaskKind::Collection, params(matches!(preflight, Preflight::Ours(_)))).await?;
+    guard.set_task_id(row.id);
+    let cancel = service::launch(state, &slot, &row, TaskKind::Collection).await;
+    let ctx = TaskRunCtx {
+        task_id: row.id,
+        project_id,
+        kind: TaskKind::Collection,
+        log_file: row.log_path.as_ref().map(|rel| state.paths.home.join(rel)),
+        cdp_port: port,
+        profile_dir: login::profile_dir(state, project_id),
+        cancel,
+        progress: Progress::default(),
+        cookie_expires_at: None,
+        cookies: None,
+        lock: guard,
+        slot,
+    };
+    Ok((row, ctx))
+}
+
 /// `POST /api/tasks/collection`：登录态与配置门禁通过后按 ADR-023 时序入队并 spawn 任务体，返回 `running` 视图。
 /// 同步错误：400 `VALIDATION`（关键词 / 城市为空）· 409 `LOGIN_REQUIRED` · 503 `SIDECAR_UNAVAILABLE` · 409 `TASK_RUNNING` ·
 /// 409 `BROWSER_BUSY` · 409 `CDP_PORT_IN_USE`。登录 / 采集不自动重试（ADR-023）。
@@ -306,73 +353,97 @@ pub async fn start_collection(state: &AppState, project_id: i64) -> Result<TaskV
     let sidecar = service::ensure_sidecar(state).await?;
     let existing = state.db.with_conn(move |c| JobRepo::boss_ids(c, project_id, EXISTING_CAP)).await?;
 
-    // 声明顺序即释放顺序：slot 先声明后释放，guard / ctx 后声明先释放
-    let slot = state.tasks.reserve()?;
-    let mut guard = match state.browser_lock.try_acquire(Owner::new(LockKind::Collection, project_id, None, None), &state.task_events) {
-        Ok(guard) => guard,
-        Err(e) => return Err(e),
-    };
-    let preflight = match cdp::preflight(state, port, project_id).await {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    let reuse = matches!(preflight, Preflight::Ours(_));
+    let keywords = cfg.keywords.clone();
     let cities: Vec<String> = cfg.cities.keys().cloned().collect();
+    let max_jobs = cfg.limits.max_jobs;
     let filters: BTreeMap<&str, &str> = config::FILTER_KEYS.iter().filter_map(|k| cfg.filters.get(k).filter(|v| !v.is_empty()).map(|v| (*k, v))).collect();
-    let params = json!({
-        "port": port,
-        "reuse_instance": reuse,
-        "keywords": cfg.keywords,
-        "cities": cities,
-        "filters": filters,
-        "limits": config::sidecar_limits(&cfg.limits),
-        "existing_jobs": existing.len(),
-    });
-    let row = service::enqueue(state, &project, TaskKind::Collection, params.clone()).await?;
-    guard.set_task_id(row.id);
-    let cancel = service::launch(state, &slot, &row, TaskKind::Collection).await;
+    let (row, ctx) = enqueue_browser_task(state, &project, port, |reuse| {
+        json!({
+            "port": port,
+            "reuse_instance": reuse,
+            "keywords": keywords,
+            "cities": cities,
+            "filters": filters,
+            "limits": config::sidecar_limits(&cfg.limits),
+            "existing_jobs": existing.len(),
+        })
+    })
+    .await?;
     let view = service::task_view(state, row.clone());
-    let ctx = TaskRunCtx {
-        task_id: row.id,
-        project_id,
-        kind: TaskKind::Collection,
-        log_file: row.log_path.as_ref().map(|rel| state.paths.home.join(rel)),
-        cdp_port: port,
-        profile_dir: login::profile_dir(state, project_id),
-        cancel,
-        progress: Progress::default(),
-        cookie_expires_at: None,
-        cookies: None,
-        lock: guard,
-        slot,
-    };
-    let (keywords, max_jobs) = (cfg.keywords.clone(), cfg.limits.max_jobs);
     tokio::spawn(run_collection(state.clone(), ctx, sidecar, cfg, existing));
 
     // 审计尽力而为：任务已在跑，失败只记日志
     let detail = json!({ "keywords": keywords, "cities": cities, "max_jobs": max_jobs });
-    if let Err(e) = state.audit.record(AUDIT_COLLECTION_START, Some(&row.id.to_string()), Some(project_id), Some(&fingerprint(&params)), "ok", detail).await {
+    if let Err(e) = state.audit.record(AUDIT_COLLECTION_START, Some(&row.id.to_string()), Some(project_id), Some(&fingerprint(&row.params_json)), "ok", detail).await {
         tracing::warn!(task_id = row.id, error = %e, "audit collection.start failed");
     }
     Ok(view)
 }
 
-/// 任务体：下发 `collect` → 事件循环（批次由 [`CollectionSink`] 入库）→ 终态收尾。6 h 硬上限由 [`service::dispatch_sidecar`] 兜底。
-async fn run_collection(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient, cfg: CollectionConfig, existing: Vec<String>) {
-    let (task_id, project_id) = (ctx.task_id, ctx.project_id);
+/// `POST /api/tasks/collection/process-partial {file?}`（PRD F-02-05 / AC-02-7）：让 sidecar 继续处理上次快照里未入库的岗位。
+/// `file` 缺省为方向工作区的 `crawl_partial.json`，否则须是方向工作区内、相对 HOME 的路径（上次 `stats.partial_file` 原样回传）。
+/// 同步错误：404（没有快照）· 400 `VALIDATION`（路径越界 / 结构或大小不合法）· 409 `LOGIN_REQUIRED`（补详情要打开详情页）·
+/// 其余同采集。配置不要求关键词 / 城市：入库仍按配置的黑名单与评分口径。
+pub async fn start_process_partial(state: &AppState, project_id: i64, file: Option<&str>) -> Result<TaskView, AppError> {
+    let project = state.require_project(project_id).await?;
+    let cfg = config::parse_lenient_json(&project.config_json);
+    let (path, rel_path, pending) = resolve_partial(state, project_id, file)?;
+    let snapshot = login::login_snapshot(state, project_id).await;
+    if !snapshot.can_collect {
+        return Err(AppError::login_required(snapshot.status));
+    }
+
+    let port = cdp::cdp_port(state).await;
+    let sidecar = service::ensure_sidecar(state).await?;
+    let (row, ctx) = enqueue_browser_task(state, &project, port, |reuse| {
+        json!({ "mode": MODE_PROCESS_PARTIAL, "file": rel_path, "pending_details": pending, "port": port, "reuse_instance": reuse })
+    })
+    .await?;
+    let view = service::task_view(state, row.clone());
+    tokio::spawn(run_process_partial(state.clone(), ctx, sidecar, cfg, path, rel_path.clone(), pending));
+
+    // 审计尽力而为：任务已在跑，失败只记日志
+    let detail = json!({ "file": rel_path, "pending_details": pending });
+    if let Err(e) = state.audit.record(AUDIT_PROCESS_PARTIAL, Some(&row.id.to_string()), Some(project_id), Some(&fingerprint(&row.params_json)), "ok", detail).await {
+        tracing::warn!(task_id = row.id, error = %e, "audit collection.process_partial failed");
+    }
+    Ok(view)
+}
+
+/// 解析 `process-partial` 的 `file`（用户输入不可信）：缺省 = 方向工作区的 [`PARTIAL_FILE_NAME`]；给了则须是相对 HOME 的
+/// 路径且落在方向工作区内（防 `..` 越界到其他方向）。不存在 → 404；结构 / 大小不合法 → 400 `VALIDATION`。
+/// 返回绝对路径、相对 HOME 的 `/` 分隔路径（进 `params.file`）与待补详情条数。
+fn resolve_partial(state: &AppState, project_id: i64, file: Option<&str>) -> Result<(PathBuf, String, u32), AppError> {
+    let workspace = normalize_path(&state.paths.project_workspace(project_id));
+    let file = file.map(str::trim).filter(|f| !f.is_empty());
+    let path = match file {
+        Some(rel) => {
+            if Path::new(rel).is_absolute() {
+                return Err(AppError::validation(format!("file 必须是相对 HOME 的路径（上次任务的 stats.partial_file）：{rel}")));
+            }
+            let path = normalize_path(&state.paths.home.join(rel));
+            if !path.starts_with(&workspace) {
+                return Err(AppError::validation(format!("file 必须是方向工作区内的断点快照：{rel}")));
+            }
+            path
+        }
+        None => workspace.join(PARTIAL_FILE_NAME),
+    };
+    if !path.is_file() {
+        let name = file.unwrap_or(PARTIAL_FILE_NAME);
+        return Err(AppError::not_found(format!("没有可继续处理的断点快照：{name}")));
+    }
+    let text = path.to_string_lossy().into_owned();
+    let partial = load_partial(state, project_id, &text, PARTIAL_MAX_BYTES).map_err(AppError::validation)?;
+    Ok((path, partial.rel_path, partial.pending_details))
+}
+
+/// 采集任务体：下发 `collect` → 事件循环（批次由 [`CollectionSink`] 入库）→ 终态收尾。6 h 硬上限由 [`service::dispatch_sidecar`] 兜底。
+async fn run_collection(state: AppState, ctx: TaskRunCtx, sidecar: SidecarClient, cfg: CollectionConfig, existing: Vec<String>) {
     let (keywords, cities, max_jobs) = (cfg.keywords.len(), cfg.cities.len(), cfg.limits.max_jobs);
-    service::append_log(
-        &state,
-        task_id,
-        project_id,
-        ctx.log_file.as_deref(),
-        "info",
-        &format!("采集任务开始：{keywords} 个关键词 × {cities} 个城市，本次最多抓取 {max_jobs} 个岗位；CDP 端口 {}；已入库 {} 条岗位只刷新列表字段", ctx.cdp_port, existing.len()),
-        None,
-        None,
-    );
+    let intro = format!("采集任务开始：{keywords} 个关键词 × {cities} 个城市，本次最多抓取 {max_jobs} 个岗位；CDP 端口 {}；已入库 {} 条岗位只刷新列表字段", ctx.cdp_port, existing.len());
     let cmd = SidecarCommand::Collect {
-        id: format!("collect-{task_id}"),
+        id: format!("collect-{}", ctx.task_id),
         chrome_profile: ctx.profile_dir.clone(),
         port: ctx.cdp_port,
         keywords: cfg.keywords.clone(),
@@ -381,11 +452,32 @@ async fn run_collection(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarCl
         limits: config::sidecar_limits(&cfg.limits),
         existing_job_ids: existing,
     };
+    run_job(state, ctx, sidecar, cfg, cmd, intro, None).await;
+}
+
+/// 断点续采任务体：下发 `process_partial`（带 profile 与端口，sidecar 复用或附着 Chrome 补详情）→ 事件循环（批次同样
+/// 即时入库）→ 终态收尾（全部处理完则删除快照）。
+async fn run_process_partial(state: AppState, ctx: TaskRunCtx, sidecar: SidecarClient, cfg: CollectionConfig, file: PathBuf, rel_path: String, pending: u32) {
+    let intro = format!("断点续采任务开始：读取 {rel_path}，待补详情 {pending} 条；CDP 端口 {}", ctx.cdp_port);
+    let cmd = SidecarCommand::ProcessPartial {
+        id: format!("process-partial-{}", ctx.task_id),
+        file: file.clone(),
+        chrome_profile: Some(ctx.profile_dir.clone()),
+        port: Some(ctx.cdp_port),
+    };
+    run_job(state, ctx, sidecar, cfg, cmd, intro, Some(&file)).await;
+}
+
+/// 采集 / 断点续采任务体共用：首行日志 → 下发命令 → 事件循环 → 终态收尾。
+/// `partial_input` 为断点续采读取的快照（全部处理完时删除；采集任务为 `None`）。
+async fn run_job(state: AppState, mut ctx: TaskRunCtx, sidecar: SidecarClient, cfg: CollectionConfig, cmd: SidecarCommand, intro: String, partial_input: Option<&Path>) {
+    let (task_id, project_id) = (ctx.task_id, ctx.project_id);
+    service::append_log(&state, task_id, project_id, ctx.log_file.as_deref(), "info", &intro, None, None);
     let mut sink = CollectionSink { state: state.clone(), cfg, total: IngestStats::default() };
     let outcome = service::dispatch_sidecar(&state, sidecar.clone(), cmd, &mut ctx, state.task_limits.collection_timeout, &mut sink).await;
     let finish = match outcome {
-        Outcome::Done(done) => conclude(&state, &mut ctx, &sink.cfg, &mut sink.total, done, false).await,
-        Outcome::Cancelled(done) => conclude(&state, &mut ctx, &sink.cfg, &mut sink.total, done, true).await,
+        Outcome::Done(done) => conclude(&state, &mut ctx, &sink.cfg, &mut sink.total, done, false, partial_input).await,
+        Outcome::Cancelled(done) => conclude(&state, &mut ctx, &sink.cfg, &mut sink.total, done, true, partial_input).await,
         Outcome::Error(e) => {
             let code = service::failure_code(&e);
             // sidecar 未确认停止 / 输出不可信：结束它，下次任务由 ensure_sidecar 重新拉起（已登记 Chrome 保留供接管）
@@ -413,7 +505,9 @@ fn failure_stats(total: &IngestStats) -> Option<Value> {
 
 /// `done` 终态：先入库 partial 文件里尚未发出的岗位（停止时），再复核账号并刷新方向 Cookie 桶。
 /// `stopped` = Rust 发过 stop 且 sidecar 以 `done{stopped:true}` 确认 → `stopped`（AC-02-3：已入库保留）。
-async fn conclude(state: &AppState, ctx: &mut TaskRunCtx, cfg: &CollectionConfig, total: &mut IngestStats, done: DoneOutcome, stopped: bool) -> Finish {
+/// 断点续采（`partial_input`）：sidecar 报告已全部处理（`done` 不带 `partial_file`）且未被停止 → 删除快照；
+/// 被停止或仍有待补时 sidecar 都会重写快照并带上 `partial_file`，照常入库其中未发出的岗位后保留，下次可再续。
+async fn conclude(state: &AppState, ctx: &mut TaskRunCtx, cfg: &CollectionConfig, total: &mut IngestStats, done: DoneOutcome, stopped: bool, partial_input: Option<&Path>) -> Finish {
     let (partial_file, pending_details) = match done.partial_file.as_deref() {
         Some(file) => match load_partial(state, ctx.project_id, file, PARTIAL_MAX_BYTES) {
             Ok(partial) => {
@@ -423,7 +517,7 @@ async fn conclude(state: &AppState, ctx: &mut TaskRunCtx, cfg: &CollectionConfig
                         log_ingest(state, ctx, "partial 文件", &stats, &rejected);
                         total.add(&stats);
                     }
-                    // 文件留在工作区，供 process_partial 继续（S7.1）
+                    // 文件留在工作区，下次 process_partial 继续
                     Err(e) => {
                         service::append_log(state, ctx.task_id, ctx.project_id, ctx.log_file.as_deref(), "error", &format!("partial 文件入库失败：{}", e.message), None, None);
                     }
@@ -435,7 +529,12 @@ async fn conclude(state: &AppState, ctx: &mut TaskRunCtx, cfg: &CollectionConfig
                 (None, 0)
             }
         },
-        None => (None, 0),
+        None => {
+            if !stopped && let Some(input) = partial_input {
+                remove_partial(state, ctx, input);
+            }
+            (None, 0)
+        }
     };
     if let Err(e) = refresh_bucket(state, ctx).await {
         return Finish::failed_with(e, Some(json!({ "ingest": total })));
@@ -450,6 +549,22 @@ async fn conclude(state: &AppState, ctx: &mut TaskRunCtx, cfg: &CollectionConfig
         "pending_details": pending_details,
     });
     if stopped || done.stats.stopped { Finish::stopped(Some(stats)) } else { Finish::done(Some(stats)) }
+}
+
+/// 快照已全部处理：删除（sidecar 从不删文件，去留由 Rust 决定）。不存在视为已删；其他失败只记 warn，
+/// 下次 process_partial 会把其中已入库的岗位按更新再走一遍，不丢数据。
+fn remove_partial(state: &AppState, ctx: &TaskRunCtx, path: &Path) {
+    let (task_id, project_id, file) = (ctx.task_id, ctx.project_id, ctx.log_file.as_deref());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            service::append_log(state, task_id, project_id, file, "info", &format!("断点快照已全部处理，删除 {name}"), None, None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            service::append_log(state, task_id, project_id, file, "warn", &format!("断点快照删除失败：{e}"), None, None);
+        }
+    }
 }
 
 /// 终态前刷新方向 Cookie 桶（ARCH §9.6：采集成功后 sidecar 以 `cookies` 事件导出）：构造桶 → `getUserInfo` 复核账号 →
@@ -640,5 +755,43 @@ mod tests {
         assert!(load(&workspace, PARTIAL_MAX_BYTES).unwrap_err().contains("不是文件"));
         assert!(load(&write("ok.json", r#"{"jobs": []}"#), 8).unwrap_err().contains("上限"));
         assert_eq!((PARTIAL_MAX_BYTES, AUDIT_COLLECTION_START), (64 * 1024 * 1024, "collection.start"));
+    }
+
+    #[tokio::test]
+    async fn resolve_partial_defaults_validates_and_counts_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::test_support::make_state(dir.path(), None, None, 0);
+        let workspace = state.paths.project_workspace(7);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(state.paths.project_workspace(8)).unwrap();
+        let resolve = |file: Option<&str>| resolve_partial(&state, 7, file);
+
+        // 没有快照 → 404（缺省路径与指定路径都如此），消息点名文件
+        let e = resolve(None).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::NotFound, "没有可继续处理的断点快照：crawl_partial.json"));
+        assert_eq!(resolve(Some("projects/p_7/other.json")).unwrap_err().code, ErrorCode::NotFound);
+
+        std::fs::write(workspace.join(PARTIAL_FILE_NAME), r#"{"jobs": [{"boss_job_id": "a"}], "pending_details": ["e-b", "e-c"]}"#).unwrap();
+        // 缺省：方向工作区的 crawl_partial.json；返回绝对路径、相对 HOME 的路径与待补条数
+        let (path, rel, pending) = resolve(None).unwrap();
+        assert_eq!(normalize_path(&path), normalize_path(&workspace.join(PARTIAL_FILE_NAME)));
+        assert_eq!((rel.as_str(), pending), ("projects/p_7/crawl_partial.json", 2));
+        // 指定路径（上次任务的 stats.partial_file 原样回传）；空白视为缺省
+        assert_eq!(resolve(Some("projects/p_7/crawl_partial.json")).unwrap().2, 2);
+        assert_eq!(resolve(Some("  ")).unwrap().1, "projects/p_7/crawl_partial.json");
+
+        // 越界：其他方向的文件 / 绝对路径 / 以 .. 逃出工作区 → 400 VALIDATION
+        std::fs::write(state.paths.project_workspace(8).join("crawl_partial.json"), r#"{"jobs": []}"#).unwrap();
+        let absolute = workspace.join(PARTIAL_FILE_NAME).to_string_lossy().into_owned();
+        for bad in ["projects/p_8/crawl_partial.json", "projects/p_7/../p_8/crawl_partial.json", absolute.as_str()] {
+            let e = resolve(Some(bad)).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Validation, "{bad}");
+            assert!(e.message.contains("file 必须"), "{bad}: {}", e.message);
+        }
+
+        // 结构 / 大小不合法 → 400（原因来自 load_partial）
+        std::fs::write(workspace.join("bad.json"), "{nope").unwrap();
+        assert!(resolve(Some("projects/p_7/bad.json")).unwrap_err().message.contains("JSON"));
+        assert_eq!((MODE_PROCESS_PARTIAL, AUDIT_PROCESS_PARTIAL), ("process_partial", "collection.process_partial"));
     }
 }

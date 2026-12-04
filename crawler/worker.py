@@ -4,10 +4,10 @@
 协议：stdin 每行一个 JSON 命令；stdout 每行一个 JSON 事件；自身诊断只走 stderr。
 `id` 由 Rust 生成并原样回显在 `done` / `error` 中，`seq` 由本进程递增——递增与写入在同一把锁内，跨线程严格单调。
 
-线程模型：主线程只读 stdin 并分发。`ping` / `stop` / `process_partial` / `ocr` 内联应答（`stop` 永不等工作线程）；
-`login` / `collect` 在**单个** daemon 工作线程执行，同时只允许一个（重复下发 → ``error(INTERNAL, busy)``）。
+线程模型：主线程只读 stdin 并分发。`ping` / `stop` / `ocr` 内联应答（`stop` 永不等工作线程）；
+`login` / `collect` / `process_partial` 在**单个** daemon 工作线程执行，同时只允许一个（重复下发 → ``error(INTERNAL, busy)``）。
 浏览器后端 :class:`boss_crawler.DrissionBackend` 在工作线程内懒导入 DrissionPage；``--self-test`` 注入
-:class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` 循环（不等待、不碰浏览器）。
+:class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` / ``process_partial`` 循环（不等待、不碰浏览器）。
 Chrome 由 sidecar 启动但**不关闭**：实例留给后续任务，由 Rust 在退出 / 删方向 /
 他方向预检时关闭（§7.1、§4.4）。stdin EOF = Rust 要求退出。
 
@@ -45,8 +45,8 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "process_partial": ("id", "file"),
     "ocr": ("id", "file"),
 }
-# 在工作线程执行、同一时间只允许一个的命令
-JOB_KINDS = ("login", "collect")
+# 在工作线程执行、同一时间只允许一个的命令（process_partial 补详情要开详情页，PRD F-02-05）
+JOB_KINDS = ("login", "collect", "process_partial")
 # 每种事件的必填字段，供 --self-test 校验 golden 文件
 EVENT_FIELDS: dict[str, tuple[str, ...]] = {
     "log": ("seq", "level", "message"),
@@ -199,7 +199,7 @@ class Worker:
         self._start_job("collect", cmd)
 
     def handle_process_partial(self, cmd: dict[str, Any]) -> None:
-        self.error(cmd["id"], "INTERNAL", "process_partial 尚未实现（M1 S7.1）")
+        self._start_job("process_partial", cmd)
 
     def handle_ocr(self, cmd: dict[str, Any]) -> None:
         self.error(cmd["id"], "INTERNAL", "ocr 尚未实现（M3+）")
@@ -322,16 +322,24 @@ def _collect_steps() -> list[Step]:
     return [start, progress, batch]
 
 
+def _process_partial_steps() -> list[Step]:
+    def batch(emit: Emitter, stop: StopToken) -> None:
+        emit.jobs_batch([_fake_job()])
+
+    return [batch]
+
+
 class FakeBackend(Backend):
     """脚本化后端（--self-test）：按剧本回放事件，不碰浏览器；``request_stop`` 只计数。
 
-    ``login_steps`` / ``collect_steps`` 是步骤列表，或每次任务调用时返回列表的函数（用于「第一次慢、之后快」之类剧本）。
-    剧本执行中若停止已置位，任务以 ``stopped`` 收尾。
+    ``login_steps`` / ``collect_steps`` / ``process_partial_steps`` 是步骤列表，或每次任务调用时返回列表的函数
+    （用于「第一次慢、之后快」之类剧本）。剧本执行中若停止已置位，任务以 ``stopped`` 收尾。
     """
 
-    def __init__(self, login_steps: Any = None, collect_steps: Any = None) -> None:
+    def __init__(self, login_steps: Any = None, collect_steps: Any = None, process_partial_steps: Any = None) -> None:
         self.login_steps = login_steps if login_steps is not None else _login_ok_steps()
         self.collect_steps = collect_steps if collect_steps is not None else _collect_steps()
+        self.process_partial_steps = process_partial_steps if process_partial_steps is not None else _process_partial_steps()
         self.stop_requests = 0
 
     def login(self, cmd: dict[str, Any], stop: StopToken, emit: Emitter) -> JobResult:
@@ -339,6 +347,9 @@ class FakeBackend(Backend):
 
     def collect(self, cmd: dict[str, Any], stop: StopToken, emit: Emitter) -> JobResult:
         return self._play(self.collect_steps, stop, emit, "stats")
+
+    def process_partial(self, cmd: dict[str, Any], stop: StopToken, emit: Emitter) -> JobResult:
+        return self._play(self.process_partial_steps, stop, emit, "stats")
 
     def request_stop(self) -> None:
         self.stop_requests += 1
@@ -584,13 +595,14 @@ def self_test() -> int:
     w.handle_line('{"type":"nope","id":"x9"}')
     w.handle_line('{"type":"ping"}')  # 缺 id
     w.handle_line('{"type":"collect","id":"c3"}')  # 缺多数字段
+    w.handle_line('{"type":"process_partial","id":"pp0"}')  # 缺 file
     lines = buf.getvalue().split("\n")
     check(lines[-1] == "", "输出应以换行结束")
     events = [json.loads(l) for l in lines if l]
     check([e["seq"] for e in events] == list(range(1, len(events) + 1)), "seq 必须从 1 连续递增")
     check(all("\n" not in l for l in lines), "每个事件只占一行")
-    # done(c1) · login(c2)：log/pending/log/ok/cookies/done · collect(c3)：log/progress/jobs_batch/done · done(c4) · error(c5) · error(c6) · 4 个 error
-    expected_types = ["done", "log", "login_state", "log", "login_state", "cookies", "done", "log", "progress", "jobs_batch", "done", "done", "error", "error"] + ["error"] * 4
+    # done(c1) · login(c2)：log/pending/log/ok/cookies/done · collect(c3)：log/progress/jobs_batch/done · done(c4) · process_partial(c5)：jobs_batch/done · error(c6) · 5 个 error
+    expected_types = ["done", "log", "login_state", "log", "login_state", "cookies", "done", "log", "progress", "jobs_batch", "done", "done", "jobs_batch", "done"] + ["error"] * 6
     check([e["type"] for e in events] == expected_types, f"回放类型不符：{[e['type'] for e in events]}")
     check(events[0]["data"]["pong"] is True and events[0]["data"]["worker_version"] == WORKER_VERSION, "ping 回包")
     check(events[2]["state"] == "pending" and events[2]["pid"] == FAKE_PID, "login 先报 login_state pending + pid")
@@ -602,11 +614,13 @@ def self_test() -> int:
     check(events[9]["items"][0]["boss_job_id"] == "w123456789", "jobs_batch 字段")
     check(events[10]["id"] == "c3" and events[10]["stats"]["collected"] == 1 and events[10]["stats"]["stopped"] is False, "collect 以 done{stats} 收尾")
     check(events[11]["data"] == {"stopped": True} and events[11]["id"] == "c4", "无活动任务时 stop{id} 立即回包")
-    check(events[13]["code"] == "INTERNAL" and events[13]["id"] == "c6", "ocr 尚未实现")
-    check(events[14]["code"] == "PARSE_ERROR" and events[14]["id"] is None, "非 JSON 行 → PARSE_ERROR 无 id")
-    check(events[15]["code"] == "INTERNAL" and events[15]["id"] == "x9", "未知命令 → INTERNAL")
-    check(events[16]["code"] == "PARSE_ERROR" and events[16]["id"] is None, "缺 id 的 ping → PARSE_ERROR")
-    check(events[17]["code"] == "PARSE_ERROR" and "keywords" in events[17]["message"], "collect 缺字段逐项列出")
+    check(events[13]["id"] == "c5" and events[13]["stats"]["stopped"] is False and "partial_file" not in events[13], "process_partial 在工作线程以 done{stats} 收尾")
+    check(events[14]["code"] == "INTERNAL" and events[14]["id"] == "c6", "ocr 尚未实现")
+    check(events[15]["code"] == "PARSE_ERROR" and events[15]["id"] is None, "非 JSON 行 → PARSE_ERROR 无 id")
+    check(events[16]["code"] == "INTERNAL" and events[16]["id"] == "x9", "未知命令 → INTERNAL")
+    check(events[17]["code"] == "PARSE_ERROR" and events[17]["id"] is None, "缺 id 的 ping → PARSE_ERROR")
+    check(events[18]["code"] == "PARSE_ERROR" and "keywords" in events[18]["message"], "collect 缺字段逐项列出")
+    check(events[19]["code"] == "PARSE_ERROR" and events[19]["id"] == "pp0" and "file" in events[19]["message"], "process_partial 缺 file → PARSE_ERROR")
     check(w.active is None, "回放结束后没有在途任务")
 
     # 2. env 回显：只含键名
@@ -766,8 +780,10 @@ def self_test() -> int:
         extract_jobs_from_api,
         job_item,
         parse_limits,
+        parse_partial,
         partial_path_for,
         post_description,
+        post_job_info,
         write_partial,
     )
 
@@ -800,6 +816,7 @@ def self_test() -> int:
     check(post_description(_detail_body(_jd(120))) == _jd(120), "详情 API 正文")
     check(post_description('{"code":0,"zpData":{"jobInfo":{"postDescription":"年"}}}') == "5年", "字符串响应体也解析并解码")
     check(post_description({"zpData": {"jobInfo": {}}}) == "" and post_description(None) == "" and post_description("") == "", "缺 postDescription → 空串")
+    check(post_job_info(_detail_body(_jd(120))) == {"postDescription": _jd(120)} and post_job_info("x") is None and post_job_info({"zpData": {"jobInfo": []}}) is None, "jobInfo 提取：对象 / 非 JSON / 形状不符")
     item = job_item(_card(3), _jd(120))
     check(
         set(item) == {"boss_job_id", "encrypt_job_id", "title", "company", "city", "district", "salary", "exp", "edu", "desc", "url", "security_id", "skills", "welfare", "brand", "hr", "live_status", "raw"},
@@ -821,14 +838,25 @@ def self_test() -> int:
     partial = partial_path_for(profile)
     check(partial == Path(tmp) / "w1" / PARTIAL_FILE_NAME, "快照路径 = <workspace>/crawl_partial.json")
     partial.parent.mkdir()
-    check(write_partial(partial, [item], ["eid9"], stopped=True), "快照写入成功")
+    card9 = {k: v for k, v in _card(9).items() if k != "bossAvatar"}
+    check(write_partial(partial, [item], ["eid9"], stopped=True, cards={"eid9": _card(9), "junk": "x"}), "快照写入成功")
     saved = json.loads(partial.read_text(encoding="utf-8"))
     check(
-        saved["count"] == 1 and saved["stopped"] is True and saved["jobs"] == [item] and saved["pending_details"] == ["eid9"],
+        saved["count"] == 1 and saved["stopped"] is True and saved["jobs"] == [item] and saved["pending_details"] == ["eid9"] and saved["cards"] == {"eid9": card9},
         f"快照形状：{sorted(saved)}",
     )
     check(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", saved["saved_at"]) is not None, "saved_at 为本地时区 ISO")
     check(not partial.with_name(partial.name + ".tmp").exists(), "临时文件已被替换")
+    # parse_partial：与 write_partial 互逆；旧快照没有 cards → 空字典；脏条目丢弃；结构不对抛 ValueError
+    check(parse_partial(partial.read_text(encoding="utf-8")) == {"jobs": [item], "pending_details": ["eid9"], "cards": {"eid9": card9}}, "parse_partial 与 write_partial 互逆")
+    check(parse_partial({"jobs": ["x", {"encrypt_job_id": "a"}], "pending_details": [" ", None, 7], "cards": None}) == {"jobs": [{"encrypt_job_id": "a"}], "pending_details": ["7"], "cards": {}}, "parse_partial 丢弃脏条目、容忍没有 cards 的旧快照")
+    for bad_snapshot in ("{nope", "[]", '{"pending_details": []}', '{"jobs": [], "pending_details": {}}'):
+        try:
+            parse_partial(bad_snapshot)
+        except ValueError:
+            pass
+        else:
+            check(False, f"parse_partial 应拒绝：{bad_snapshot}")
     blocker = Path(tmp) / "blocker"
     blocker.write_text("not a dir", encoding="utf-8")
     check(not write_partial(blocker / PARTIAL_FILE_NAME, [], [], stopped=False), "父路径不是目录 → False，不抛")
@@ -863,7 +891,8 @@ def self_test() -> int:
     check(done10["type"] == "done" and done10["id"] == "c9" and done10["stats"] == {"collected": 10, "added": 9, "detail_fetched": 8, "stopped": False}, f"done stats：{done10}")
     check(done10.get("partial_file") == str(work / PARTIAL_FILE_NAME), "有待补详情 → done.partial_file")
     saved10 = json.loads((work / PARTIAL_FILE_NAME).read_text(encoding="utf-8"))
-    check({k: v for k, v in saved10.items() if k != "saved_at"} == {"count": 0, "stopped": False, "jobs": [], "pending_details": ["eid4"]}, f"快照只记待补详情：{saved10}")
+    card4 = {k: v for k, v in _card(4).items() if k != "bossAvatar"}
+    check({k: v for k, v in saved10.items() if k != "saved_at"} == {"count": 0, "stopped": False, "jobs": [], "pending_details": ["eid4"], "cards": {"eid4": card4}}, f"快照只记待补详情（及其列表卡片）：{saved10}")
 
     # 全局上限：上限只计新岗位；达到后不再滚动、不浏览其他城市，但已发现岗位的详情照常补全
     work_b = Path(tmp) / "p2"
@@ -952,7 +981,7 @@ def self_test() -> int:
     check(done11["type"] == "done" and done11["id"] == "c14" and done11["stats"] == {"collected": 6, "added": 5, "detail_fetched": 2, "stopped": True}, f"停止后的 stats：{done11}")
     check(done11["partial_file"] == str(work11 / PARTIAL_FILE_NAME), "停止 → done.partial_file")
     saved11 = json.loads((work11 / PARTIAL_FILE_NAME).read_text(encoding="utf-8"))
-    check(saved11["stopped"] is True and saved11["count"] == 3 and [j["boss_job_id"] for j in saved11["jobs"]] == ["eid1", "eid2", "eid3"] and saved11["pending_details"] == [], f"快照含已补全但未发出的岗位（含 FAST 刷新项）：{saved11['count']}")
+    check(saved11["stopped"] is True and saved11["count"] == 3 and [j["boss_job_id"] for j in saved11["jobs"]] == ["eid1", "eid2", "eid3"] and saved11["pending_details"] == [] and saved11["cards"] == {}, f"快照含已补全但未发出的岗位（含 FAST 刷新项），没有待补详情就没有 cards：{saved11['count']}")
     check(w11.active is None, "停止后没有在途任务")
     w11.handle({"type": "ping", "id": "p11"})
     check(_events(buf11)[-1]["id"] == "p11", "stop 之后 ping 立即应答")
@@ -960,6 +989,118 @@ def self_test() -> int:
     check(w11.wait(5), "停止后的新采集应正常完成")
     ev11 = _events(buf11)
     check(ev11[-1]["type"] == "done" and ev11[-1]["id"] == "c16" and ev11[-1]["stats"]["stopped"] is False and ev11[-1]["stats"]["detail_fetched"] == 5, "新采集不受上一次停止影响（eid4 仍待补详情）")
+
+    # 11b. 真实 process_partial 循环（DrissionBackend + FakePage）：先回传快照里详情完整者，再逐条补详情（卡片取自快照 cards，
+    #      没有卡片用详情接口的 jobInfo 兜底）；全部补全 → done 不带 partial_file（Rust 删快照），仍待补 / 被停止 → 重写快照并带 partial_file
+    work_pp = Path(tmp) / "p6"
+    snap_pp = work_pp / PARTIAL_FILE_NAME
+    ready_pp = job_item(_card(1), _jd(120))
+    check(write_partial(snap_pp, [ready_pp, {"encrypt_job_id": "bad", "desc": "短"}], ["eid4", "eid5"], stopped=True, cards={"eid4": _card(4)}), "写入待续采的快照")
+    page_pp = FakePage({})
+    page_pp.details["eid4"] = None  # 有卡片、没有 API 响应 → DOM 兜底
+    page_pp.dom["eid4"] = _jd(130)
+    page_pp.details["eid5"] = {"code": 0, "zpData": {"jobInfo": {**_card(5), "postDescription": _jd(140)}}}  # 没有卡片 → 用 jobInfo
+    buf_pp = io.StringIO()
+    w_pp = Worker(buf_pp, backend=_real_backend(page_pp))
+    pp_cmd: dict[str, Any] = {"type": "process_partial", "id": "pp1", "file": str(snap_pp), "chrome_profile": str(work_pp / ".chrome_profile"), "port": 9333}
+    w_pp.handle(pp_cmd)
+    check(w_pp.wait(5), "process_partial 应在 5 s 内结束")
+    ev_pp = _events(buf_pp)
+    check(any(e["type"] == "log" and "读取断点快照 crawl_partial.json：详情完整 1 条，待补详情 2 条" in e["message"] for e in ev_pp), "开始日志点名快照与条数")
+    check(any(e["type"] == "log" and "bad 详情不完整，已丢弃" in e["message"] for e in ev_pp), "快照里 JD 不足的坏条目丢弃并告警")
+    batches_pp = [e["items"] for e in ev_pp if e["type"] == "jobs_batch"]
+    check([[i["boss_job_id"] for i in b] for b in batches_pp] == [["eid1"], ["eid4", "eid5"]], f"先回传快照里详情完整者，再回传补全的：{[[i['boss_job_id'] for i in b] for b in batches_pp]}")
+    check(batches_pp[1][0]["desc"] == _jd(130) and batches_pp[1][0]["skills"] == ["Rust", "Tokio"] and batches_pp[1][1]["desc"] == _jd(140) and batches_pp[1][1]["company"] == "示例科技 5", "补全条目：卡片 + JD / jobInfo 兜底")
+    check([e["state"] for e in ev_pp if e["type"] == "login_state"] == ["pending", "ok"] and [i["name"] for e in ev_pp if e["type"] == "cookies" for i in e["items"]] == ["wt2"], "有待补详情 → 复用 Chrome 并导出 Cookie")
+    check(not [g for g in page_pp.gets if "/web/geek/job" in g] and [g.rsplit("/", 1)[-1] for g in page_pp.gets] == ["eid4.html", "eid5.html"], f"只打开待补岗位的详情页，不开搜索页：{page_pp.gets}")
+    progress_pp = [e for e in ev_pp if e["type"] == "progress"]
+    check(len(progress_pp) == 1 and progress_pp[0]["keyword"] == "" and progress_pp[0]["keyword_index"] == 0 and progress_pp[0]["collected"] == 3 and progress_pp[0]["added"] == 2, f"progress：补全批次结束一次，索引为零：{progress_pp}")
+    done_pp = ev_pp[-1]
+    check(done_pp["type"] == "done" and done_pp["id"] == "pp1" and done_pp["stats"] == {"collected": 3, "added": 2, "detail_fetched": 2, "stopped": False} and "partial_file" not in done_pp, f"全部处理完 → done 不带 partial_file：{done_pp}")
+    check(snap_pp.is_file() and parse_partial(snap_pp.read_text(encoding="utf-8"))["pending_details"] == ["eid4", "eid5"], "sidecar 不删也不改已处理完的快照（由 Rust 删）")
+
+    # 补到一半被停止：已补全未发出的进 jobs、未处理的留在 pending；done{stopped:true, partial_file}
+    snap_stop = Path(tmp) / "p7" / PARTIAL_FILE_NAME
+    check(write_partial(snap_stop, [], ["eid7", "eid8"], stopped=False, cards={"eid7": _card(7), "eid8": _card(8)}), "写入第二个快照")
+    reached_pp = threading.Event()
+    release_pp = threading.Event()
+
+    def on_get_pp(url: str) -> None:
+        if url.endswith("/eid8.html"):
+            reached_pp.set()
+            release_pp.wait(5)
+
+    page_stop = FakePage({}, on_get=on_get_pp)
+    buf_stop = io.StringIO()
+    w_stop = Worker(buf_stop, backend=_real_backend(page_stop))
+    w_stop.handle({**pp_cmd, "id": "pp2", "file": str(snap_stop)})
+    check(reached_pp.wait(2), "应已进入第二条详情")
+    w_stop.handle({**pp_cmd, "id": "pp3"})
+    ev_stop = _events(buf_stop)
+    check(ev_stop[-1]["type"] == "error" and ev_stop[-1]["id"] == "pp3" and "busy" in ev_stop[-1]["message"], "断点续采进行中重复下发 → busy")
+    t_pp = time.monotonic()
+    w_stop.handle({"type": "stop"})
+    release_pp.set()
+    check(w_stop.wait(2) and time.monotonic() - t_pp < 1.0, "stop 必须在 1 s 内让断点续采收尾")
+    ev_stop = _events(buf_stop)
+    check(not [e for e in ev_stop if e["type"] == "jobs_batch"], "停止时不发 jobs_batch")
+    done_stop = ev_stop[-1]
+    check(done_stop["type"] == "done" and done_stop["id"] == "pp2" and done_stop["stats"] == {"collected": 1, "added": 1, "detail_fetched": 1, "stopped": True} and done_stop["partial_file"] == str(snap_stop), f"停止 → done{{stopped:true, partial_file}}：{done_stop}")
+    saved_stop = parse_partial(snap_stop.read_text(encoding="utf-8"))
+    check([j["boss_job_id"] for j in saved_stop["jobs"]] == ["eid7"] and saved_stop["pending_details"] == ["eid8"] and set(saved_stop["cards"]) == {"eid8"}, f"重写的快照：已补全未发出的进 jobs，未处理的留待补：{saved_stop}")
+    check(json.loads(snap_stop.read_text(encoding="utf-8"))["stopped"] is True, "重写的快照标记 stopped")
+
+    # 仍待补：JD 仍不足 / 没有卡片也没有 jobInfo → 留在 pending，done 带 partial_file（Rust 保留快照）
+    snap_left = Path(tmp) / "p8" / PARTIAL_FILE_NAME
+    check(write_partial(snap_left, [], ["eid6", "eid9"], stopped=False, cards={"eid6": _card(6)}), "写入第三个快照")
+    page_left = FakePage({})
+    page_left.details["eid6"] = _detail_body(_jd(40))  # JD 仍不足
+    page_left.details["eid9"] = ""  # 没有卡片，详情接口也没有岗位信息
+    buf_left = io.StringIO()
+    w_left = Worker(buf_left, backend=_real_backend(page_left))
+    w_left.handle({**pp_cmd, "id": "pp4", "file": str(snap_left)})
+    check(w_left.wait(5), "仍待补剧本应在 5 s 内结束")
+    ev_left = _events(buf_left)
+    done_left = ev_left[-1]
+    check(done_left["type"] == "done" and done_left["stats"] == {"collected": 0, "added": 0, "detail_fetched": 0, "stopped": False} and done_left["partial_file"] == str(snap_left), f"仍待补 → done 带 partial_file：{done_left}")
+    saved_left = parse_partial(snap_left.read_text(encoding="utf-8"))
+    check(saved_left["jobs"] == [] and saved_left["pending_details"] == ["eid6", "eid9"] and set(saved_left["cards"]) == {"eid6"}, f"重写的快照只留待补：{saved_left}")
+    check(any(e["type"] == "log" and "岗位 eid9 没有列表卡片" in e["message"] for e in ev_left) and any(e["type"] == "log" and "岗位 eid6 的详情仍不足" in e["message"] for e in ev_left), "告警说明为何仍待补")
+
+    # 登录态失效：快照里详情完整者已先回传，再以 COOKIE_EXPIRED 终止；不开详情页、快照不动
+    snap_exp = Path(tmp) / "p9" / PARTIAL_FILE_NAME
+    check(write_partial(snap_exp, [ready_pp], ["eid4"], stopped=True, cards={"eid4": _card(4)}), "写入第四个快照")
+    page_exp = FakePage({}, logged_in=False)
+    buf_exp = io.StringIO()
+    w_exp = Worker(buf_exp, backend=_real_backend(page_exp))
+    w_exp.handle({**pp_cmd, "id": "pp5", "file": str(snap_exp)})
+    check(w_exp.wait(5), "失效剧本应在 5 s 内结束")
+    ev_exp = _events(buf_exp)
+    check(ev_exp[-1]["type"] == "error" and ev_exp[-1]["id"] == "pp5" and ev_exp[-1]["code"] == "COOKIE_EXPIRED", f"探针失败 → COOKIE_EXPIRED：{ev_exp[-1]}")
+    check([i["boss_job_id"] for e in ev_exp if e["type"] == "jobs_batch" for i in e["items"]] == ["eid1"] and page_exp.gets == [] and parse_partial(snap_exp.read_text(encoding="utf-8"))["jobs"] == [ready_pp], "失效前已回传详情完整者；不开详情页；快照不动")
+
+    # 任务开始即已停止：原样返回 partial_file、不碰浏览器与文件；有待补却缺 chrome_profile / port、快照读不出或不合法 → PARSE_ERROR
+    backend_now = _real_backend(FakePage({}))
+    stop_now = threading.Event()
+    stop_now.set()
+    result_now = backend_now.process_partial({**pp_cmd, "id": "pp6", "file": str(snap_left)}, StopToken(stop_now), Emitter(Worker(io.StringIO())))
+    check(result_now.stats == {"collected": 0, "added": 0, "detail_fetched": 0, "stopped": True} and result_now.partial_file == str(snap_left), "已停止：done{stopped:true, partial_file}")
+    bad_path = Path(tmp) / "p10" / PARTIAL_FILE_NAME
+    bad_path.parent.mkdir()
+    bad_path.write_text("{nope", encoding="utf-8")
+    broken_cmds = [
+        {**pp_cmd, "id": "pp7", "file": str(Path(tmp) / "missing" / PARTIAL_FILE_NAME)},
+        {**pp_cmd, "id": "pp8", "file": str(bad_path)},
+        {**pp_cmd, "id": "pp9", "file": str(snap_left), "chrome_profile": None, "port": None},
+    ]
+    for broken in broken_cmds:
+        try:
+            backend_now.process_partial(broken, StopToken(threading.Event()), Emitter(Worker(io.StringIO())))
+        except WorkerError as exc:
+            check(exc.code == "PARSE_ERROR", f"坏快照 / 缺端口 → PARSE_ERROR：{exc.code} {exc.message}")
+        else:
+            check(False, f"应抛 PARSE_ERROR：{broken['id']}")
+    check(not (Path(tmp) / "missing").exists() and bad_path.read_text(encoding="utf-8") == "{nope", "失败的续采不创建也不改写任何文件")
 
     # 12. 慢速 fake collect 中 stop：1 s 内 done{stopped:true}，request_stop 被调用，下一命令可受理
     started12 = threading.Event()

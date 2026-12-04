@@ -1,4 +1,4 @@
-//! 任务 REST（ARCH §9.2「任务」）：启动登录 · 启动采集 · 登录状态 · 当前 / 历史 / 事件补偿 / 日志增量 / 停止。
+//! 任务 REST（ARCH §9.2「任务」）：启动登录 · 启动采集 · 断点续采 · 登录状态 · 当前 / 历史 / 事件补偿 / 日志增量 / 停止。
 //!
 //! 应用关闭不在任务端点（`POST /api/system/shutdown`，ADR-023）：
 //! `POST /tasks/current/stop` 只停止当前任务，空闲时幂等返回，绝不关闭应用。
@@ -27,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .route("/tasks", get(list))
         .route("/tasks/login", post(start_login))
         .route("/tasks/collection", post(start_collection))
+        .route("/tasks/collection/process-partial", post(start_process_partial))
         .route("/tasks/current", get(current))
         .route("/tasks/current/stop", post(stop_current))
         .route("/tasks/events", get(events))
@@ -78,6 +79,19 @@ async fn start_login(State(state): State<AppState>, JsonBody(body): JsonBody) ->
 async fn start_collection(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
     let project = body_project(&state, &body).await?;
     Ok(ok(collection::start_collection(&state, project.id).await?))
+}
+
+/// `POST /tasks/collection/process-partial` `{file?}`（可选 `project_id`）：断点续采（PRD F-02-05）——让 sidecar 继续处理
+/// 上次快照里未入库的岗位，`file` 为上次 `stats.partial_file`（缺省方向工作区的 `crawl_partial.json`）。
+/// 404（没有快照）· 400 `VALIDATION`（`file` 越界 / 快照不合法）· 409 `LOGIN_REQUIRED` · 其余同采集。
+async fn start_process_partial(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let project = body_project(&state, &body).await?;
+    let file = match body.get("file") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(AppError::validation("file 必须是字符串")),
+    };
+    Ok(ok(collection::start_process_partial(&state, project.id, file).await?))
 }
 
 /// `GET /login-state?project_id=`：方向登录状态（PRD F-09-03）；缺省当前方向，未选择方向 → 404。

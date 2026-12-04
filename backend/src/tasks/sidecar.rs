@@ -74,9 +74,15 @@ pub enum SidecarCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// 断点续采：读取 `file` 指向的快照，回传详情完整者并补全待补详情（PRD F-02-05）。
+    /// `chrome_profile` / `port` 供 sidecar 复用或附着 Chrome（补详情要开详情页）；省略时只能复用已附着的实例。
     ProcessPartial {
         id: String,
         file: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chrome_profile: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
     },
     Ocr {
         id: String,

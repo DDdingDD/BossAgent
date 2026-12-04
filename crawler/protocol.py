@@ -37,7 +37,8 @@ class WorkerError(Exception):
 
 
 class JobResult(NamedTuple):
-    """任务正常结束的载荷：``collect`` 填 ``stats``（停止时 ``stats.stopped``），``login`` 填 ``data``（停止时 ``data.stopped``）。"""
+    """任务正常结束的载荷：``collect`` / ``process_partial`` 填 ``stats``（停止时 ``stats.stopped``）与可选的 ``partial_file``，
+    ``login`` 填 ``data``（停止时 ``data.stopped``）。"""
 
     data: dict[str, Any] | None = None
     stats: dict[str, Any] | None = None
@@ -60,7 +61,7 @@ class StopToken:
 
 
 class Backend:
-    """后端接口：``login`` / ``collect`` 收 ``(cmd, stop, emit)`` 并返回 :class:`JobResult`，失败抛 :class:`WorkerError`。
+    """后端接口：``login`` / ``collect`` / ``process_partial`` 收 ``(cmd, stop, emit)`` 并返回 :class:`JobResult`，失败抛 :class:`WorkerError`。
 
     ``request_stop`` 由主线程在收到 ``stop`` 时调用，用于打断阻塞中的浏览器等待；
     工作线程随后仍会在下一个可中断点通过 ``stop.stopped`` 自行退出。
@@ -70,6 +71,10 @@ class Backend:
         raise NotImplementedError
 
     def collect(self, cmd: dict[str, Any], stop: StopToken, emit: Any) -> JobResult:
+        raise NotImplementedError
+
+    def process_partial(self, cmd: dict[str, Any], stop: StopToken, emit: Any) -> JobResult:
+        """断点续采（PRD F-02-05）：回传快照里详情完整的岗位，并补全待补详情；仍有剩余时重写快照并带 ``partial_file``。"""
         raise NotImplementedError
 
     def request_stop(self) -> None:

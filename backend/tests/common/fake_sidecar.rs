@@ -1,8 +1,9 @@
-//! 假 sidecar：没有真实进程，用两条 `tokio::io::simplex` 接上 [`SidecarClient::start`]，按脚本回放 `login` / `collect` 命令的事件。
+//! 假 sidecar：没有真实进程，用两条 `tokio::io::simplex` 接上 [`SidecarClient::start`]，按脚本回放 `login` / `collect` /
+//! `process_partial` 命令的事件。
 //!
-//! - `ping` → `done{pong}`；`login` / `collect` → 另起任务跑脚本（seq 跨任务单调递增）；
+//! - `ping` → `done{pong}`；`login` / `collect` / `process_partial` → 另起任务跑脚本（seq 跨任务单调递增）；
 //! - `stop{id}` → 立即回 `done{id, stopped:true}`；`stop{}` → 置停止标志，脚本在下一个可中断点回 `done` 确认：
-//!   登录是 `data.stopped:true`，采集是 `stats.stopped:true`（剧本跑完而中断时带 [`Step::SleepWithPartial`] 记下的
+//!   登录是 `data.stopped:true`，采集 / 断点续采是 `stats.stopped:true`（剧本跑完而中断时带 [`Step::SleepWithPartial`] 记下的
 //!   `partial_file`）（`ignore_stop` 时无视，用于 `STOP_TIMEOUT` 路径）；
 //! - [`Step::Exit`] → 关闭 stdout（等价于 sidecar 进程退出）；[`Step::Garbage`] → 写非 JSON 行（`SIDECAR_PROTOCOL` 路径）。
 //!
@@ -78,6 +79,11 @@ impl Fake {
     /// 收到的 `collect` 命令（至多一条）。
     pub fn collect_command(&self) -> Option<Value> {
         self.command("collect")
+    }
+
+    /// 收到的 `process_partial` 命令（至多一条）。
+    pub fn process_partial_command(&self) -> Option<Value> {
+        self.command("process_partial")
     }
 
     /// 收到的 `stop` 命令（JSON），按序。
@@ -166,7 +172,7 @@ async fn serve(read: ReadHalf<SimplexStream>, write: WriteHalf<SimplexStream>, s
             "ping" => {
                 emit(&write, &seq, json!({ "type": "done", "id": id, "data": { "pong": true, "python": "fake", "worker": "fake" } })).await;
             }
-            "login" | "collect" => {
+            "login" | "collect" | "process_partial" => {
                 let Some(id) = id else { continue };
                 // 新命令清掉上一条剧本的停止标志（同一个假 sidecar 可先后跑多条剧本）
                 stop_tx.send_replace(false);
@@ -264,8 +270,8 @@ async fn script(write: Write, seq: Arc<AtomicU64>, id: String, kind: String, ste
         }
     }
     if !terminal {
-        // 采集：停止确认在 stats.stopped（data 为 null），带剧本记下的 partial 文件
-        if kind == "collect" {
+        // 采集 / 断点续采：停止确认在 stats.stopped（data 为 null），带剧本记下的 partial 文件
+        if kind != "login" {
             let event = collect_done(&id, collected, stopped(&stop_rx), partial_file.as_deref());
             emit(&write, &seq, event).await;
         } else {
