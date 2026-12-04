@@ -7,7 +7,8 @@
 线程模型：主线程只读 stdin 并分发。`ping` / `stop` / `process_partial` / `ocr` 内联应答（`stop` 永不等工作线程）；
 `login` / `collect` 在**单个** daemon 工作线程执行，同时只允许一个（重复下发 → ``error(INTERNAL, busy)``）。
 浏览器后端 :class:`boss_crawler.DrissionBackend` 在工作线程内懒导入 DrissionPage；``--self-test`` 注入
-:class:`FakeBackend`，不碰浏览器。Chrome 由 sidecar 启动但**不关闭**：实例留给后续任务，由 Rust 在退出 / 删方向 /
+:class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` 循环（不等待、不碰浏览器）。
+Chrome 由 sidecar 启动但**不关闭**：实例留给后续任务，由 Rust 在退出 / 删方向 /
 他方向预检时关闭（§7.1、§4.4）。stdin EOF = Rust 要求退出。
 
 `stop` 语义：省略 `id` 或 `id` 等于活动任务 → 置停止标志（任务在自己的下一个可中断点以 ``done{id, data:{stopped:true}}``
@@ -21,12 +22,17 @@ import io
 import json
 import os
 import platform
+import random
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from protocol import ERROR_CODES, WORKER_VERSION, Backend, JobResult, StopToken, WorkerError
 
@@ -375,6 +381,189 @@ def _login_cmd(cmd_id: str) -> dict[str, Any]:
     return {"type": "login", "id": cmd_id, "chrome_profile": "<HOME>/projects/p_1/.chrome_profile", "port": 9333}
 
 
+def _collect_cmd(profile: str, **overrides: Any) -> dict[str, Any]:
+    cmd: dict[str, Any] = {
+        "type": "collect",
+        "id": "c9",
+        "chrome_profile": f"{profile}/.chrome_profile",
+        "port": 9333,
+        "keywords": ["Rust"],
+        "cities": {"上海": 101020100},
+        "filters": {"salary": "405", "experience": "", "position": "0"},
+        "limits": {"new_job_target": 40, "max_jobs": 100, "max_scrolls": 3},
+        "existing_job_ids": ["eid1"],
+    }
+    cmd.update(overrides)
+    return cmd
+
+
+def _card(n: int) -> dict[str, Any]:
+    """列表 API 的岗位卡片（字段名同 ``joblist.json``）。"""
+    return {
+        "encryptJobId": f"eid{n}",
+        "jobName": f"Rust 工程师 {n}",
+        "brandName": f"示例科技 {n}",
+        "cityName": "上海",
+        "areaDistrict": "杨浦区",
+        "salaryDesc": "20-35K·14薪",
+        "jobExperience": "3-5年",
+        "jobDegree": "本科",
+        "skills": ["Rust", "Tokio"],
+        "welfareList": ["五险一金"],
+        "securityId": f"sec-{n}",
+        "brandIndustry": "互联网",
+        "brandScaleName": "10000人以上",
+        "brandStageName": "已上市",
+        "bossName": "张女士",
+        "bossTitle": "HR",
+        "bossAvatar": "https://example.com/avatar.png",
+    }
+
+
+def _jd(n: int = 150) -> str:
+    return ("负责后端服务的开发与维护，参与需求评审与技术方案设计，完成模块编码与单元测试。" * 10)[:n]
+
+
+def _detail_body(desc: str) -> dict[str, Any]:
+    return {"code": 0, "zpData": {"jobInfo": {"postDescription": desc}}}
+
+
+class _FakeTab:
+    """探针标签页：只提供 ``html`` 与 ``close``。"""
+
+    def __init__(self, html: str) -> None:
+        self.html = html
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakePacket:
+    """DrissionPage ``DataPacket`` 的最小替身：``response.body``。"""
+
+    def __init__(self, body: Any) -> None:
+        self.response = SimpleNamespace(body=body)
+
+
+class _FakeListener:
+    """DrissionPage ``page.listen`` 的最小替身：``start`` 清空队列；``push`` 只在监听中且 URL 命中目标时入队；``wait`` 立即返回队首或 False。"""
+
+    def __init__(self) -> None:
+        self.listening = False
+        self.targets: list[str] = []
+        self.starts = 0
+        self.stops = 0
+        self._queue: list[_FakePacket] = []
+
+    def start(self, targets: Any) -> None:
+        self.targets = [targets] if isinstance(targets, str) else list(targets or [])
+        self._queue = []
+        self.listening = True
+        self.starts += 1
+
+    def stop(self) -> None:
+        self.listening = False
+        self._queue = []
+        self.stops += 1
+
+    def push(self, url: str, body: Any) -> None:
+        if self.listening and any(t in url for t in self.targets):
+            self._queue.append(_FakePacket(body))
+
+    def wait(self, count: int = 1, timeout: float | None = None) -> Any:
+        if not self.listening:
+            raise RuntimeError("not listening")
+        return self._queue.pop(0) if self._queue else False
+
+
+class FakePage:
+    """collect 用到的 ChromiumPage 子集（``get`` / ``listen`` / ``scroll`` / ``run_js`` / ``cookies`` / ``new_tab``）。
+
+    ``pages``：``{(关键词, 城市码): [首屏卡片, 滚动 1 屏后的响应, …]}``，用尽的屏不再产生响应；
+    ``details``：``{encrypt_job_id: detail.json 响应体 | None}``，None 表示没有响应（走 DOM 兜底），缺省给完整 JD；
+    ``dom``：``{encrypt_job_id: DOM 文本}``；``on_get`` 钩子用于在打开某页时制造并发（如下发 stop）。
+    """
+
+    def __init__(
+        self,
+        pages: dict[tuple[str, str], list[list[dict[str, Any]]]] | None = None,
+        *,
+        logged_in: bool = True,
+        verify: bool = False,
+        on_get: Callable[[str], None] | None = None,
+    ) -> None:
+        self.pages = pages or {}
+        self.details: dict[str, Any] = {}
+        self.dom: dict[str, str] = {}
+        self.listen = _FakeListener()
+        self.scroll = SimpleNamespace(down=self._scroll, up=lambda px: None, to_bottom=self._scroll)
+        self.logged_in = logged_in
+        self.verify = verify
+        self.on_get = on_get
+        self.gets: list[str] = []
+        self.scrolls = 0
+        self.title = "about:blank"
+        self._url = "about:blank"
+        self._screens: list[list[dict[str, Any]]] = []
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    @staticmethod
+    def _current_eid(url: str) -> str:
+        return url.rsplit("/", 1)[-1].removesuffix(".html")
+
+    def _fire(self, url: str, body: Any) -> None:
+        self.listen.push(url, body)
+
+    def _next_screen(self) -> None:
+        if self._screens:
+            self._fire("https://www.zhipin.com/wapi/zpgeek/search/joblist.json", {"code": 0, "zpData": {"jobList": self._screens.pop(0)}})
+
+    def get(self, url: str) -> None:
+        self.gets.append(url)
+        self._url = url
+        if self.on_get is not None:
+            self.on_get(url)
+        if "/web/geek/job" in url:
+            self.title = "安全验证" if self.verify else "职位列表"
+            query = parse_qs(urlparse(url).query)
+            self._screens = list(self.pages.get((query["query"][0], query["city"][0]), []))
+            self._next_screen()
+        elif "/job_detail/" in url:
+            self.title = "安全验证" if self.verify else "职位详情"
+            eid = self._current_eid(url)
+            if eid in self.details and self.details[eid] is None:
+                return  # 没有响应
+            self._fire("https://www.zhipin.com/wapi/zpgeek/job/detail.json", self.details.get(eid, _detail_body(_jd())))
+
+    def _scroll(self, px: int | None = None) -> None:
+        self.scrolls += 1
+        self._next_screen()
+
+    def run_js(self, script: str) -> Any:
+        if "job-sec-text" in script and "/job_detail/" in self._url:
+            return self.dom.get(self._current_eid(self._url), "")
+        return ""
+
+    def new_tab(self, url: str) -> _FakeTab:
+        return _FakeTab('<pre>{"code":0,"zpData":{}}</pre>' if self.logged_in else "<html>请登录</html>")
+
+    def cookies(self, **kwargs: Any) -> list[dict[str, Any]]:
+        return [{"name": "wt2", "value": "fake-wt2", "domain": ".zhipin.com", "expires": 1800000000}]
+
+
+def _real_backend(page: FakePage) -> Any:
+    """真实的 ``DrissionBackend``（随机延迟缩放为 0），页面换成 :class:`FakePage`——跳过会导入 DrissionPage 的 ``_attach``。"""
+    from boss_crawler import DrissionBackend
+
+    backend = DrissionBackend(delay_scale=0)
+    backend._page, backend._pid, backend._port = page, FAKE_PID, 9333
+    return backend
+
+
 def self_test() -> int:
     failures: list[str] = []
 
@@ -560,7 +749,245 @@ def self_test() -> int:
     check(is_verify_page("", "安全验证"), "标题含「安全验证」→ 验证页")
     check(not is_verify_page("https://www.zhipin.com/web/user/?ka=header-login", "BOSS直聘 - 登录"), "登录页不是验证页")
 
-    # 9. 整个 self-test 不得导入 DrissionPage（D3：懒导入）
+    # 9. collect 纯函数：搜索 URL / 筛选、limits 防御、字体解码、卡片抽取、JobItem 形状、断点快照（不碰浏览器）
+    tmp = tempfile.mkdtemp(prefix="bossagent-selftest-")
+    from boss_crawler import (
+        DEFAULT_LIMITS,
+        PARTIAL_FILE_NAME,
+        RAW_MAX_BYTES,
+        build_search_url,
+        bounded_raw,
+        clean_cities,
+        clean_keywords,
+        decode_private_digits,
+        describe_filters,
+        description_length,
+        draw_delay,
+        extract_jobs_from_api,
+        job_item,
+        parse_limits,
+        partial_path_for,
+        post_description,
+        write_partial,
+    )
+
+    url = build_search_url("Rust 后端", 101020100, {"salary": "405", "experience": "104", "position": "", "jobType": "0", "degree": "２０２", "scale": None})
+    check(url == "https://www.zhipin.com/web/geek/job?query=Rust+%E5%90%8E%E7%AB%AF&city=101020100&salary=405&experience=104", f"搜索 URL 只带纯 ASCII 数字筛选：{url}")
+    check(build_search_url("Rust", 101020100) == "https://www.zhipin.com/web/geek/job?query=Rust&city=101020100", "无筛选参数")
+    check(describe_filters({"salary": "405", "experience": "104", "degree": "", "stage": "0"}) == "薪资 405、经验 104", "筛选摘要只列生效项")
+    check(parse_limits(None) == DEFAULT_LIMITS, "limits 缺失 → 默认")
+    check(parse_limits({"new_job_target": "7", "max_jobs": 0, "max_scrolls": 10_000}) == {"new_job_target": 7, "max_jobs": 1, "max_scrolls": 100}, "limits 夹到范围")
+    check(parse_limits({"max_jobs": "abc"})["max_jobs"] == DEFAULT_LIMITS["max_jobs"], "非数字回默认")
+    check(decode_private_digits("K") == "50K" and decode_private_digits("20-35K") == "20-35K", "私有区数字解码且幂等")
+    check(description_length(_jd(150)) == 150 and description_length("职位描述 " * 30) == 0 and description_length("来自BOSS直聘\n\n微信扫码分享") == 0, "字数口径：去噪音、不计空白")
+    delays = [draw_delay(0.8, 1.8, random.Random(7)) for _ in range(2000)]
+    check(min(delays) >= 0.64 and max(delays) < 6 and 1.2 < sum(delays) / len(delays) < 1.5, "随机延迟：下限 0.8×0.8，均值约 1.3 s，偶发 +1–3 s")
+    cards = extract_jobs_from_api(
+        {
+            "zpData": {
+                "jobList": [
+                    _card(1),
+                    {"encryptJobId": "", "jobName": "x", "brandName": "y"},
+                    {"encryptJobId": "e2", "jobName": "", "brandName": "y"},
+                    {"encryptJobId": "e3", "jobName": "x", "brandName": ""},
+                    "junk",
+                ]
+            }
+        }
+    )
+    check([c["encryptJobId"] for c in cards] == ["eid1"], "缺 id / 标题 / 公司的卡片丢弃（Rust 必拒）")
+    check(extract_jobs_from_api("not json") == [] and extract_jobs_from_api({"zpData": None}) == [], "非 JSON / 无 zpData → 空")
+    check(post_description(_detail_body(_jd(120))) == _jd(120), "详情 API 正文")
+    check(post_description('{"code":0,"zpData":{"jobInfo":{"postDescription":"年"}}}') == "5年", "字符串响应体也解析并解码")
+    check(post_description({"zpData": {"jobInfo": {}}}) == "" and post_description(None) == "" and post_description("") == "", "缺 postDescription → 空串")
+    item = job_item(_card(3), _jd(120))
+    check(
+        set(item) == {"boss_job_id", "encrypt_job_id", "title", "company", "city", "district", "salary", "exp", "edu", "desc", "url", "security_id", "skills", "welfare", "brand", "hr", "live_status", "raw"},
+        f"JobItem 键齐全：{sorted(item)}",
+    )
+    check(item["boss_job_id"] == item["encrypt_job_id"] == "eid3" and item["url"] == "https://www.zhipin.com/job_detail/eid3.html", "ID 取 encryptJobId，url 由其拼出")
+    check(item["brand"] == {"industry": "互联网", "scale": "10000人以上", "stage": "已上市"} and item["hr"] == {"name": "张女士", "title": "HR"}, "brand / hr 形状")
+    check(item["live_status"] == "open" and item["desc"] == _jd(120) and item["district"] == "杨浦区" and item["skills"] == ["Rust", "Tokio"], "列表字段")
+    check("bossAvatar" not in item["raw"] and item["raw"]["encryptJobId"] == "eid3", "raw 去头像 / Logo，其余保留")
+    dense = _card(5)
+    dense["blob"] = "漢" * 60_000
+    check(bounded_raw(dense) == {k: v for k, v in _card(5).items() if k != "bossAvatar"}, "raw 超限：先去头像 / Logo，再去长文本")
+    check(len(json.dumps(bounded_raw(dense), ensure_ascii=False).encode("utf-8")) <= RAW_MAX_BYTES, "raw 按 UTF-8 字节计 ≤ 上限")
+    check(bounded_raw({"a": ["x" * 100] * 3000}) == {}, "raw 实在裁不下来 → 空对象")
+    check(clean_keywords([" Rust ", "Rust", "", None, "后端　开发"]) == ["Rust", "后端 开发"], "关键词清洗：去空白、去重")
+    check(clean_cities({"上海": 101020100, "杭州": "101210100", " ": 1, "bad": "x"}) == [("上海", "101020100"), ("杭州", "101210100")], "城市清洗")
+    check(clean_keywords("Rust") == [] and clean_cities([("上海", 1)]) == [], "keywords / cities 类型不符 → 空")
+    profile = Path(tmp) / "w1" / ".chrome_profile"
+    partial = partial_path_for(profile)
+    check(partial == Path(tmp) / "w1" / PARTIAL_FILE_NAME, "快照路径 = <workspace>/crawl_partial.json")
+    partial.parent.mkdir()
+    check(write_partial(partial, [item], ["eid9"], stopped=True), "快照写入成功")
+    saved = json.loads(partial.read_text(encoding="utf-8"))
+    check(
+        saved["count"] == 1 and saved["stopped"] is True and saved["jobs"] == [item] and saved["pending_details"] == ["eid9"],
+        f"快照形状：{sorted(saved)}",
+    )
+    check(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", saved["saved_at"]) is not None, "saved_at 为本地时区 ISO")
+    check(not partial.with_name(partial.name + ".tmp").exists(), "临时文件已被替换")
+    blocker = Path(tmp) / "blocker"
+    blocker.write_text("not a dir", encoding="utf-8")
+    check(not write_partial(blocker / PARTIAL_FILE_NAME, [], [], stopped=False), "父路径不是目录 → False，不抛")
+
+    # 10. 真实 collect 循环（DrissionBackend + FakePage，不等待）：探针 / cookie、FAST 刷新、详情兜底、待补详情、三种上限、失效与验证页
+    work = Path(tmp) / "p1"
+    page = FakePage({("Rust", "101020100"): [[_card(i) for i in range(1, 7)], [_card(i) for i in range(5, 11)], []]})
+    page.details["eid3"] = None  # 没有 API 响应 → DOM 兜底
+    page.dom["eid3"] = _jd(130)
+    page.details["eid4"] = ""  # 响应体为空、DOM 也没有 → 待补详情
+    buf10 = io.StringIO()
+    w10 = Worker(buf10, backend=_real_backend(page))
+    w10.handle(_collect_cmd(str(work)))
+    check(w10.wait(5), "collect 应在 5 s 内结束")
+    ev10 = _events(buf10)
+    check([e["type"] for e in ev10[:4]] == ["log", "login_state", "login_state", "cookies"], f"复用 Chrome：log + pending，探针通过后 ok + cookies：{[e['type'] for e in ev10[:4]]}")
+    check("复用" in ev10[0]["message"] and ev10[1]["state"] == "pending" and ev10[1]["pid"] == FAKE_PID and ev10[2]["state"] == "ok", "login_state pending(pid) → ok")
+    check([i["name"] for e in ev10 if e["type"] == "cookies" for i in e["items"]] == ["wt2"], "cookies 事件（无 cookie 值以外的泄漏字段）")
+    check(page.gets[0] == "https://www.zhipin.com/web/geek/job?query=Rust&city=101020100&salary=405", f"搜索 URL：{page.gets[0]}")
+    check(any(e["type"] == "log" and "筛选：薪资 405" in e["message"] and "1 个关键词 × 1 个城市" in e["message"] for e in ev10), "开始采集日志带规模与筛选摘要")
+    check(page.scrolls >= 3, "max_scrolls=3：至少滚动 3 次（模拟真人浏览可能额外滚动）")
+    progress = [e for e in ev10 if e["type"] == "progress"]
+    check([p.get("scrolls") for p in progress] == [0, 1, 2, 3, None], f"progress：组合开始 + 每屏 + 详情批次结束：{[p.get('scrolls') for p in progress]}")
+    check(all(p["keyword"] == "Rust" and p["keyword_index"] == 1 and p["keyword_total"] == 1 and p["city"] == "上海" and p["city_index"] == 1 and p["city_total"] == 1 for p in progress), "progress 索引 1 基")
+    check(progress[-1]["collected"] == 10 and progress[-1]["added"] == 9, "collected 含已入库岗位，added 只计新岗位")
+    check([g.rsplit("/", 1)[-1] for g in page.gets[1:]] == [f"eid{i}.html" for i in range(2, 11)], "已入库的 eid1 不取详情")
+    batches = [e for e in ev10 if e["type"] == "jobs_batch"]
+    check(len(batches) == 1 and [i["boss_job_id"] for i in batches[0]["items"]] == ["eid1", "eid2", "eid3", "eid5", "eid6", "eid7", "eid8", "eid9", "eid10"], f"先已入库（FAST）再按发现顺序；待补详情的不发：{[i['boss_job_id'] for e in batches for i in e['items']]}")
+    check(batches[0]["items"][0]["desc"] == "" and batches[0]["items"][1]["desc"] == _jd() and batches[0]["items"][2]["desc"] == _jd(130), "desc：FAST 为空 / API / DOM 兜底")
+    check(page.listen.starts == 10 and page.listen.stops == 10 and not page.listen.listening, "每次 start 都有对应的 stop（组合 1 + 详情 9）")
+    done10 = ev10[-1]
+    check(done10["type"] == "done" and done10["id"] == "c9" and done10["stats"] == {"collected": 10, "added": 9, "detail_fetched": 8, "stopped": False}, f"done stats：{done10}")
+    check(done10.get("partial_file") == str(work / PARTIAL_FILE_NAME), "有待补详情 → done.partial_file")
+    saved10 = json.loads((work / PARTIAL_FILE_NAME).read_text(encoding="utf-8"))
+    check({k: v for k, v in saved10.items() if k != "saved_at"} == {"count": 0, "stopped": False, "jobs": [], "pending_details": ["eid4"]}, f"快照只记待补详情：{saved10}")
+
+    # 全局上限：上限只计新岗位；达到后不再滚动、不浏览其他城市，但已发现岗位的详情照常补全
+    work_b = Path(tmp) / "p2"
+    page_b = FakePage({("Rust", "101020100"): [[_card(i) for i in range(1, 9)]], ("Rust", "101210100"): [[_card(i) for i in range(20, 25)]]})
+    buf_b = io.StringIO()
+    w_b = Worker(buf_b, backend=_real_backend(page_b))
+    w_b.handle(_collect_cmd(str(work_b), id="c10", cities={"上海": 101020100, "杭州": 101210100}, limits={"new_job_target": 40, "max_jobs": 5, "max_scrolls": 3}))
+    check(w_b.wait(5), "上限剧本应在 5 s 内结束")
+    ev_b = _events(buf_b)
+    search_b = [g for g in page_b.gets if "/web/geek/job" in g]
+    check(len(search_b) == 1, f"达到上限后不再浏览其他城市：{search_b}")
+    short_first = "city=101210100" in search_b[0]
+    scrolls_b = [p.get("scrolls") for p in ev_b if p["type"] == "progress" and p.get("scrolls") is not None]
+    check(scrolls_b == [0], f"达到上限后不再滚动：{scrolls_b}")
+    ids_b = [i["boss_job_id"] for e in ev_b if e["type"] == "jobs_batch" for i in e["items"]]
+    # 杭州（5 条全新）先到：首屏即满，上海不再浏览；上海（1 条已入库 + 7 条新）先到：已入库的不占名额，收满 5 条新岗位即止
+    expect_ids = ["eid20", "eid21", "eid22", "eid23", "eid24"] if short_first else ["eid1", "eid2", "eid3", "eid4", "eid5", "eid6"]
+    expect_stats = {"collected": 5 if short_first else 6, "added": 5, "detail_fetched": 5, "stopped": False}
+    check(ids_b == expect_ids and ev_b[-1]["stats"] == expect_stats, f"上限只计新岗位，已入库的不占名额：{ids_b} / {ev_b[-1].get('stats')}")
+    check(any(e["type"] == "log" and "新增上限 5 条" in e["message"] for e in ev_b), "日志说明达到新增上限")
+
+    # 单组合目标 + 批次切分：首屏超过 new_job_target 即不滚动；30 条详情按 25 一批、每批 ≤20 条切分
+    work_c = Path(tmp) / "p3"
+    page_c = FakePage({("Rust", "101020100"): [[_card(i) for i in range(1, 31)]]})
+    buf_c = io.StringIO()
+    w_c = Worker(buf_c, backend=_real_backend(page_c))
+    w_c.handle(_collect_cmd(str(work_c), id="c11", existing_job_ids=[], limits={"new_job_target": 10, "max_jobs": 100, "max_scrolls": 30}))
+    check(w_c.wait(5), "目标剧本应在 5 s 内结束")
+    ev_c = _events(buf_c)
+    check([p.get("scrolls") for p in ev_c if p["type"] == "progress"] == [0, None, None], "首屏已超过 new_job_target → 不滚动（只有组合开始与两个详情批次的 progress）")
+    sizes = [len(e["items"]) for e in ev_c if e["type"] == "jobs_batch"]
+    check(sizes == [20, 5, 5], f"jobs_batch 切分：{sizes}")
+    check(ev_c[-1]["stats"] == {"collected": 30, "added": 30, "detail_fetched": 30, "stopped": False} and "partial_file" not in ev_c[-1], f"无待补详情 → 不带 partial_file：{ev_c[-1]}")
+    check([e["message"] for e in ev_c if e["type"] == "log" and e["message"].startswith("详情 ")] == ["详情 25/30：已取 25，待补 0", "详情 30/30：已取 30，待补 0"], "详情批次日志")
+
+    # 登录态失效 → COOKIE_EXPIRED（不导出 cookie、不开搜索页）；搜索页命中验证 → VERIFY_PAGE（带 url，不绕过）
+    work_d = Path(tmp) / "p4"
+    page_d = FakePage({}, logged_in=False)
+    buf_d = io.StringIO()
+    w_d = Worker(buf_d, backend=_real_backend(page_d))
+    w_d.handle(_collect_cmd(str(work_d), id="c12"))
+    check(w_d.wait(5), "失效剧本应在 5 s 内结束")
+    ev_d = _events(buf_d)
+    check(ev_d[-1]["type"] == "error" and ev_d[-1]["id"] == "c12" and ev_d[-1]["code"] == "COOKIE_EXPIRED", f"探针失败 → COOKIE_EXPIRED：{ev_d[-1]}")
+    check(not [e for e in ev_d if e["type"] in ("cookies", "jobs_batch")] and page_d.gets == [], "失效时不导出 cookie、不打开搜索页")
+    page_e = FakePage({}, verify=True)
+    buf_e = io.StringIO()
+    w_e = Worker(buf_e, backend=_real_backend(page_e))
+    w_e.handle(_collect_cmd(str(work_d), id="c13"))
+    check(w_e.wait(5), "验证页剧本应在 5 s 内结束")
+    ev_e = _events(buf_e)
+    check(
+        ev_e[-1]["type"] == "error" and ev_e[-1]["code"] == "VERIFY_PAGE" and ev_e[-1]["detail"] == {"url": "https://www.zhipin.com/web/geek/job?query=Rust&city=101020100&salary=405"},
+        f"搜索页命中验证 → VERIFY_PAGE：{ev_e[-1]}",
+    )
+    check(not page_e.listen.listening and w_e.active is None, "失败后监听已停、没有在途任务")
+
+    # 11. 采集中途 stop：详情阶段立即收尾，已补全但未发出的岗位写入断点快照；done{stopped:true} 后下一命令可受理
+    work11 = Path(tmp) / "p5"
+    reached = threading.Event()
+    release = threading.Event()
+
+    def on_get11(url: str) -> None:
+        if url.endswith("/eid4.html"):
+            reached.set()
+            release.wait(5)
+
+    page11 = FakePage({("Rust", "101020100"): [[_card(i) for i in range(1, 7)]]}, on_get=on_get11)
+    page11.details["eid4"] = None
+    backend11 = _real_backend(page11)
+    buf11 = io.StringIO()
+    w11 = Worker(buf11, backend=backend11)
+    w11.handle(_collect_cmd(str(work11), id="c14"))
+    check(reached.wait(2), "应已进入详情阶段")
+    w11.handle(_collect_cmd(str(work11), id="c15"))
+    ev11 = _events(buf11)
+    check(ev11[-1]["type"] == "error" and ev11[-1]["id"] == "c15" and "busy" in ev11[-1]["message"], "采集进行中重复下发 → busy")
+    t11 = time.monotonic()
+    w11.handle({"type": "stop"})
+    release.set()
+    check(w11.wait(2), "stop 后任务应尽快结束")
+    check(time.monotonic() - t11 < 1.0, "stop 必须在 1 s 内让采集收尾")
+    ev11 = _events(buf11)
+    check(not [e for e in ev11 if e["type"] == "jobs_batch"], "停止时不发 jobs_batch（改走断点快照）")
+    done11 = ev11[-1]
+    check(done11["type"] == "done" and done11["id"] == "c14" and done11["stats"] == {"collected": 6, "added": 5, "detail_fetched": 2, "stopped": True}, f"停止后的 stats：{done11}")
+    check(done11["partial_file"] == str(work11 / PARTIAL_FILE_NAME), "停止 → done.partial_file")
+    saved11 = json.loads((work11 / PARTIAL_FILE_NAME).read_text(encoding="utf-8"))
+    check(saved11["stopped"] is True and saved11["count"] == 3 and [j["boss_job_id"] for j in saved11["jobs"]] == ["eid1", "eid2", "eid3"] and saved11["pending_details"] == [], f"快照含已补全但未发出的岗位（含 FAST 刷新项）：{saved11['count']}")
+    check(w11.active is None, "停止后没有在途任务")
+    w11.handle({"type": "ping", "id": "p11"})
+    check(_events(buf11)[-1]["id"] == "p11", "stop 之后 ping 立即应答")
+    w11.handle(_collect_cmd(str(work11), id="c16", existing_job_ids=[]))
+    check(w11.wait(5), "停止后的新采集应正常完成")
+    ev11 = _events(buf11)
+    check(ev11[-1]["type"] == "done" and ev11[-1]["id"] == "c16" and ev11[-1]["stats"]["stopped"] is False and ev11[-1]["stats"]["detail_fetched"] == 5, "新采集不受上一次停止影响（eid4 仍待补详情）")
+
+    # 12. 慢速 fake collect 中 stop：1 s 内 done{stopped:true}，request_stop 被调用，下一命令可受理
+    started12 = threading.Event()
+
+    def block12(emit: Emitter, stop: StopToken) -> None:
+        emit.log("info", "慢速采集开始")
+        emit.progress(keyword="Rust", keyword_index=1, keyword_total=1, city="上海", city_index=1, city_total=1, collected=3, added=3)
+        started12.set()
+        stop.wait(30)
+
+    backend12 = FakeBackend(collect_steps=[block12])
+    buf12 = io.StringIO()
+    w12 = Worker(buf12, backend=backend12)
+    w12.handle(_collect_cmd("<HOME>/projects/p_1", id="c17"))
+    check(started12.wait(2), "慢速采集应已开始")
+    t12 = time.monotonic()
+    w12.handle({"type": "stop", "id": "c17"})
+    check(w12.wait(2), "stop 后采集应尽快结束")
+    check(time.monotonic() - t12 < 1.0, "stop 必须在 1 s 内让采集收尾")
+    ev12 = _events(buf12)
+    check([e["type"] for e in ev12] == ["log", "progress", "done"] and ev12[-1]["stats"]["stopped"] is True and "partial_file" not in ev12[-1], f"停止后只回一次 done{{stopped:true}}：{[e['type'] for e in ev12]}")
+    check(backend12.stop_requests == 1, "stop 应调用 backend.request_stop 一次")
+    w12.handle({"type": "ping", "id": "p12"})
+    check(_events(buf12)[-1]["id"] == "p12", "stop 之后 ping 立即应答")
+
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # 13. 整个 self-test 不得导入 DrissionPage（D3：懒导入）
     check("DrissionPage" not in sys.modules, "self-test 不得导入 DrissionPage")
 
     if failures:
