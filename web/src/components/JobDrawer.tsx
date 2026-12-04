@@ -58,10 +58,10 @@ export function JobDrawer({ jobId, projectId, onClose, onViewed }: JobDrawerProp
     };
   }, [jobId, projectId]);
 
-  // Esc 关闭
+  // Esc 关闭（对话框打开时让给它处理，避免一次 Esc 同时关两层）
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') callbacks.current.onClose();
+      if (event.key === 'Escape' && !document.querySelector('[aria-modal="true"]')) callbacks.current.onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

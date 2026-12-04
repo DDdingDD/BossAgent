@@ -113,6 +113,8 @@ export const api = {
     switch: (id: number) => request<Project>(`/api/projects/${id}/switch`, { method: 'POST' }),
     rename: (id: number, name: string) => request<Project>(`/api/projects/${id}`, { ...json({ name }), method: 'PATCH' }),
     remove: (id: number) => request<{ id: number; was_current: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+    /** PATCH 语义：请求体里没出现的键沿用已保存值；400 `VALIDATION` 的 `details.errors = [{field,message}]`。 */
+    updateConfig: (id: number, patch: Record<string, unknown>) => request<Project>(`/api/projects/${id}/config`, { ...json(patch), method: 'PUT' }),
   },
 
   settings: {
@@ -158,12 +160,22 @@ export const api = {
   // 任务（ARCH §9.2「任务」）；WS `/ws/tasks` 见 hooks/useTaskStream.ts
   tasks: {
     current: () => request<TaskCurrentResponse>('/api/tasks/current'),
+    /** 历史任务（id 倒序）；`limit` 服务端上限 100。 */
+    list: (projectId?: number, limit = 20) =>
+      request<{ items: TaskView[] }>(`/api/tasks${buildQuery({ project_id: projectId, limit })}`).then((r) => r.items),
     get: (id: number) => request<TaskView>(`/api/tasks/${id}`),
     events: (since: number) => request<TaskEventsResponse>(`/api/tasks/events${buildQuery({ since })}`),
     /** `limit` 服务端上限 2000（环形缓冲大小）。 */
     logs: (id: number, since = 0, limit = 2000) => request<TaskLogsResponse>(`/api/tasks/${id}/logs${buildQuery({ since, limit })}`),
     /** 终态幂等 200；指定 id 不存在 404；运行中的是别的任务 409 `TASK_RUNNING`。 */
     stop: (id: number) => request<StopOutcome>(`/api/tasks/${id}/stop`, { method: 'POST' }),
+    /** 启动登录（PRD F-02-01）：`project_id` 缺省 / null → 当前方向。409 `TASK_RUNNING` · 409 `BROWSER_BUSY` · 409 `CDP_PORT_IN_USE` · 503 `SIDECAR_UNAVAILABLE`。 */
+    startLogin: (projectId?: number) => request<TaskView>('/api/tasks/login', json({ project_id: projectId ?? null })),
+    /** 按已保存配置启动采集（PRD F-02-03）：400 `VALIDATION`（关键词 / 城市为空）· 409 `LOGIN_REQUIRED`，其余同登录。 */
+    startCollection: (projectId?: number) => request<TaskView>('/api/tasks/collection', json({ project_id: projectId ?? null })),
+    /** 断点续采（PRD F-02-05）：`file` 为上次 `stats.partial_file`，缺省用方向工作区的 crawl_partial.json；没有快照 404。 */
+    processPartial: (file?: string | null, projectId?: number) =>
+      request<TaskView>('/api/tasks/collection/process-partial', json({ file: file ?? null, project_id: projectId ?? null })),
   },
 
   /** 方向登录状态；未选择方向 404。 */

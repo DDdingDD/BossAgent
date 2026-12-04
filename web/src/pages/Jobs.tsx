@@ -1,15 +1,21 @@
 // 岗位库页面（PRD F-06-01）：筛选栏 + 列表（游标翻页）+ 详情抽屉（JobDrawer）。
 // 数据：GET /api/jobs（筛选 / 排序 / cursor）；`/ws/agent` 的 jobs.updated 在采集每批入库后到达——
 // 节流刷新首页并校准已加载列表（mergeFresh），顶栏显示最近入库统计（ARCH §5「UI 以 jobs.updated 提示评分已更新」）。
-// 「登录」「启动采集」「继续处理未入库岗位」入口在 S8.3 接入；「分析新增」预填消息属于 M2。
+// 顶栏入口（F-02-01/03/05）：登录态徽章 → LoginDialog；「采集配置」→ CollectionConfigForm；「启动采集」；
+// 最近一次采集留下断点快照时出现「继续处理未入库岗位」。「分析新增」预填消息属于 M2。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { LoaderCircle, RefreshCw, RotateCcw, Search } from 'lucide-react';
-import { api, errorMessage } from '../api';
+import { ListRestart, LoaderCircle, Play, RefreshCw, RotateCcw, Search, SlidersHorizontal, UserRoundCheck, X } from 'lucide-react';
+import { ApiError, api, errorMessage } from '../api';
+import { CollectionConfigForm } from '../components/CollectionConfigForm';
 import { JobDrawer } from '../components/JobDrawer';
+import { LoginDialog } from '../components/LoginDialog';
 import { PageHeader } from '../components/PageHeader';
+import { LoginStatusBadge } from '../components/StatusBadge';
 import type { useAgentStream } from '../hooks/useAgentStream';
+import type { useProjects } from '../hooks/useProjects';
+import { isTerminal, type TaskStream } from '../hooks/useTaskStream';
 import { brandText, formatScore, locationText, scoreTone } from '../jobs/display';
 import {
   buildQuery,
@@ -25,12 +31,17 @@ import {
   SORT_OPTIONS,
 } from '../jobs/jobsQuery';
 import type { JobsFilter } from '../jobs/jobsQuery';
-import type { JobCard, JobsFilterMeta } from '../types';
+import { findPartialFile, startErrorKey } from '../collection/configForm';
+import type { JobCard, JobsFilterMeta, TaskView } from '../types';
 import { formatTime } from '../util';
 
 interface JobsProps {
-  projectId: number | null;
+  projects: ReturnType<typeof useProjects>;
   stream: ReturnType<typeof useAgentStream>;
+  /** 全局任务流：登录态徽章、运行中禁用再次启动、终态后刷新可续采的快照。 */
+  tasks: TaskStream;
+  onNotice: (message: string) => void;
+  onOpenSettings: () => void;
 }
 
 /** 筛选变化后防抖，避免关键词每敲一键发一次请求。 */
@@ -42,9 +53,12 @@ const INPUT = 'rounded-md border border-border bg-canvas px-2 py-1.5 text-sm tex
 const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1.5 text-ink';
 const CHIP = 'rounded-full border border-border bg-canvas px-1.5 py-0 text-xs text-ink-3';
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
+const PRIMARY = 'inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-50';
 
-export function Jobs({ projectId, stream }: JobsProps) {
+export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings }: JobsProps) {
   const { t } = useTranslation();
+  const projectId = projects.projectId;
+  const current = projects.current;
   const [filter, setFilter] = useState<JobsFilter>(DEFAULT_FILTER);
   const [applied, setApplied] = useState<JobsFilter>(DEFAULT_FILTER);
   const [meta, setMeta] = useState<JobsFilterMeta | null>(null);
@@ -55,6 +69,11 @@ export function Jobs({ projectId, stream }: JobsProps) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [starting, setStarting] = useState<'' | 'collect' | 'resume'>('');
+  const [actionError, setActionError] = useState<{ text: string; toSettings: boolean } | null>(null);
+  const [partial, setPartial] = useState<{ file: string; pending: number } | null>(null);
   // 换筛选 / 方向后迟到的翻页 / 刷新响应不得混入新列表
   const listGenerationRef = useRef(0);
   const projectIdRef = useRef(projectId);
@@ -67,20 +86,40 @@ export function Jobs({ projectId, stream }: JobsProps) {
 
   const liveError = buildQuery(filter).error;
   const jobsUpdated = stream.jobsUpdated;
+  const loginState = tasks.loginState;
+  const running = tasks.task !== null && !isTerminal(tasks.task.status);
 
-  // 筛选项元数据只取城市列表（其余下拉用固定 BOSS 标签）；拉取失败时城市退化为文本框
-  useEffect(() => {
-    let cancelled = false;
+  // 筛选项元数据：筛选栏只取城市列表（其余下拉用固定 BOSS 标签），采集配置表单用城市码与筛选项；
+  // 拉取失败时城市退化为文本框，配置表单可重试
+  const loadMeta = useCallback(() => {
     api.jobs
       .filtersMeta()
-      .then((value) => {
-        if (!cancelled) setMeta(value);
+      .then(setMeta)
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    loadMeta();
+  }, [loadMeta]);
+
+  // 可续采的断点快照：进入页面 / 切方向 / 任务终结后读历史任务（服务端 404 为准）
+  const terminalTaskId = tasks.task && isTerminal(tasks.task.status) ? tasks.task.id : 0;
+  useEffect(() => {
+    if (projectId === null) {
+      setPartial(null);
+      return undefined;
+    }
+    let cancelled = false;
+    api.tasks
+      .list(projectId)
+      .then((history: TaskView[]) => {
+        if (!cancelled) setPartial(findPartialFile(history));
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [projectId, terminalTaskId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setApplied(filter), FILTER_DEBOUNCE_MS);
@@ -180,6 +219,54 @@ export function Jobs({ projectId, stream }: JobsProps) {
   const update = (patch: Partial<JobsFilter>) => setFilter((previous) => ({ ...previous, ...patch }));
   const refetch = () => setApplied((previous) => ({ ...previous }));
 
+  /** 启动类失败的文案：已知码本地化并附服务端说明，其余直接显示 message。 */
+  const failureText = (e: unknown): string => {
+    const key = e instanceof ApiError ? startErrorKey(e.code) : null;
+    return key ? t(key, { message: errorMessage(e) }) : errorMessage(e);
+  };
+
+  /** 启动类失败：已知码本地化并附服务端说明；配置不完整 → 打开配置表单，登录态缺失 → 打开登录对话框，端口被占 → 提供设置入口。 */
+  const handleStartError = (e: unknown) => {
+    const code = e instanceof ApiError ? e.code : '';
+    setActionError({ text: failureText(e), toSettings: code === 'CDP_PORT_IN_USE' });
+    if (code === 'VALIDATION') setConfigOpen(true);
+    else if (code === 'LOGIN_REQUIRED') setLoginOpen(true);
+  };
+
+  const startCollection = async () => {
+    if (projectId === null || running || starting) return;
+    setStarting('collect');
+    setActionError(null);
+    try {
+      await api.tasks.startCollection(projectId);
+      onNotice(t('collection.started'));
+    } catch (e) {
+      handleStartError(e);
+    } finally {
+      setStarting('');
+    }
+  };
+
+  const resumePartial = async () => {
+    if (projectId === null || partial === null || running || starting) return;
+    setStarting('resume');
+    setActionError(null);
+    try {
+      await api.tasks.processPartial(partial.file, projectId);
+      onNotice(t('collection.resumeStarted'));
+    } catch (e) {
+      // 快照已被删除（别处续采完 / 手工清理）：不再提示可续采
+      if (e instanceof ApiError && e.code === 'NOT_FOUND') {
+        setPartial(null);
+        onNotice(failureText(e));
+      } else {
+        handleStartError(e);
+      }
+    } finally {
+      setStarting('');
+    }
+  };
+
   if (projectId === null) {
     return (
       <div className="flex h-full flex-col">
@@ -188,6 +275,9 @@ export function Jobs({ projectId, stream }: JobsProps) {
       </div>
     );
   }
+
+  const loginStatus = loginState?.status ?? null;
+  const startBusy = running || starting !== '';
 
   return (
     <div className="flex h-full flex-col">
@@ -203,7 +293,56 @@ export function Jobs({ projectId, stream }: JobsProps) {
         <button type="button" onClick={refetch} disabled={loading} className={BUTTON} title={t('jobs.filter.refresh')}>
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
         </button>
+        {loginStatus ? (
+          <button type="button" onClick={() => setLoginOpen(true)} className="rounded-full disabled:cursor-default disabled:opacity-50" disabled={running} title={t('login.title')}>
+            <LoginStatusBadge status={loginStatus} label={t(`settings.login.status.${loginStatus}`, { defaultValue: loginStatus })} />
+          </button>
+        ) : (
+          <button type="button" onClick={() => setLoginOpen(true)} disabled={running} className={BUTTON}>
+            <UserRoundCheck className="h-3.5 w-3.5" />
+            {t('collection.login')}
+          </button>
+        )}
+        <button type="button" onClick={() => setConfigOpen(true)} className={BUTTON}>
+          <SlidersHorizontal className="h-3.5 w-3.5" />
+          {t('collection.config')}
+        </button>
+        {partial ? (
+          <button
+            type="button"
+            onClick={() => void resumePartial()}
+            disabled={startBusy}
+            className={`${BUTTON} border-warn/40 text-warn hover:bg-warn-soft hover:text-warn`}
+            title={t('collection.resumeHint', { n: partial.pending })}
+          >
+            {starting === 'resume' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ListRestart className="h-3.5 w-3.5" />}
+            {t('collection.resume')}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => void startCollection()}
+          disabled={startBusy}
+          className={PRIMARY}
+          title={running ? t('collection.busy') : t('collection.startHint')}
+        >
+          {starting === 'collect' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+          {t('collection.start')}
+        </button>
       </PageHeader>
+      {actionError ? (
+        <div className="mx-4 mt-2 flex items-start gap-2 rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">
+          <span className="flex-1 break-words">{actionError.text}</span>
+          {actionError.toSettings ? (
+            <button type="button" onClick={onOpenSettings} className="shrink-0 underline underline-offset-2 hover:text-ink">
+              {t('chat.goToSettings')}
+            </button>
+          ) : null}
+          <button type="button" onClick={() => setActionError(null)} className="p-0.5 hover:text-ink" title={t('common.close')}>
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      ) : null}
       <FilterBar filter={filter} meta={meta} onChange={update} />
       {liveError ? <div className="border-b border-bad/40 bg-bad-soft px-4 py-1.5 text-xs text-bad">{t(`jobs.queryError.${liveError}`)}</div> : null}
       {error ? (
@@ -225,6 +364,30 @@ export function Jobs({ projectId, stream }: JobsProps) {
         </div>
         {selectedId !== null ? <JobDrawer jobId={selectedId} projectId={projectId} onClose={() => setSelectedId(null)} onViewed={markViewed} /> : null}
       </div>
+      {loginOpen ? (
+        <LoginDialog
+          projectId={projectId}
+          loginState={loginState}
+          onClose={() => setLoginOpen(false)}
+          onStarted={() => {
+            setLoginOpen(false);
+            onNotice(t('login.started'));
+          }}
+        />
+      ) : null}
+      {configOpen && current ? (
+        <CollectionConfigForm
+          project={current}
+          meta={meta}
+          onRetryMeta={loadMeta}
+          onClose={() => setConfigOpen(false)}
+          onSaved={() => {
+            setConfigOpen(false);
+            onNotice(t('collectConfig.saved'));
+            void projects.reload();
+          }}
+        />
+      ) : null}
     </div>
   );
 }

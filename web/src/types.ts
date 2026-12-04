@@ -177,6 +177,26 @@ export interface Project {
   agents_md?: string;
 }
 
+/** 方向采集配置（PRD F-02-02）：新建方向为 `{}`，缺省键由表单补默认值。 */
+export interface CollectionConfig {
+  keywords?: string[];
+  /** 城市名 → BOSS 城市码。 */
+  cities?: Record<string, number>;
+  /** 键为 `position / jobType / salary / experience / degree / industry / scale / stage`，值为代码串（空串 = 不限）。 */
+  filters?: Record<string, unknown>;
+  limits?: { new_job_target?: number; max_jobs?: number; max_scrolls?: number };
+  /** 最低月薪（K）；null / 0 = 不限。 */
+  min_salary?: number | null;
+  blacklist?: { keywords?: string[]; companies?: string[] };
+  [key: string]: unknown;
+}
+
+/** 字段级校验错误（400 `VALIDATION` 的 `details.errors`）；`field` 为点路径，如 `keywords[2]`、`limits.max_jobs`。 */
+export interface FieldError {
+  field: string;
+  message: string;
+}
+
 export interface AgentSessionItem {
   id: number;
   project_id: number;
