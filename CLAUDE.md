@@ -1,0 +1,111 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project context
+
+BossAgent is a local-first Windows desktop workspace for BOSS 直聘 job collection, job analysis, resume tailoring, mock interviews, and supervised HR communication. The backend contains no LLM integration: generative work belongs to the Pi agent, while Rust owns data, rules, process lifecycles, and safety checks.
+
+The repository has four separately built components:
+
+- `backend/`: Rust 2024 / Axum / rmcp / SQLite backend (minimum Rust 1.94).
+- `web/`: React 18 + TypeScript + Vite 6 + Tailwind 4 renderer, with Vitest tests.
+- `desktop/`: Electron main/preload processes and Windows packaging.
+- `crawler/`: Python JSONL sidecar; DrissionPage is loaded lazily only for real browser work.
+- `resources/`: Pi extension and bundled skills loaded by the backend-managed Pi process.
+
+`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M1 code implements 11 MCP tools, not the planned final set of 31, so verify implementation in `backend/src` rather than treating every documented module as present.
+
+## Setup and development
+
+Prerequisites: Node.js >= 22.19, Rust >= 1.94, Python >= 3.10, Chrome, and a global `@earendil-works/pi-coding-agent` 1.6.x installation. Real browser collection additionally needs `crawler/requirements.txt`; the sidecar self-test does not.
+
+Run commands from the repository root unless noted otherwise.
+
+```bash
+npm install --prefix web
+npm install --prefix desktop
+python -m pip install -r crawler/requirements.txt  # only needed for real browser work
+npm run check:pi                                   # verify the global Pi version
+
+npm run dev                                        # cargo build -> Vite + proxy -> Electron
+npm run build                                      # production web build + release Rust binary
+npm --prefix desktop run dist:dir                  # unpacked Windows application
+npm --prefix desktop run dist:win                  # NSIS installer
+```
+
+Use `npm run dev` rather than standalone Vite for application development: the script selects ports, configures `/api` and `/ws` proxies, and starts Electron with the development Origin allowlist. `BOSSAGENT_HOME`, `BOSSAGENT_BACKEND_PORT`, and `BOSSAGENT_VITE_PORT` can override development defaults.
+
+## Checks and tests
+
+```bash
+cargo fmt --manifest-path backend/Cargo.toml -- --check
+CARGO_INCREMENTAL=0 cargo clippy --manifest-path backend/Cargo.toml --all-targets -j 3 -- -D warnings
+CARGO_INCREMENTAL=0 cargo test --manifest-path backend/Cargo.toml -j 3 --no-fail-fast
+
+npm --prefix web run typecheck
+npm --prefix web test
+npm --prefix web run build
+
+python crawler/worker.py --self-test
+```
+
+The non-incremental, three-job Rust settings limit disk pressure in this Windows workspace. Keep formatting-only cleanup separate from behavioral changes.
+
+Run individual tests with a name filter or a specific frontend test file:
+
+```bash
+cargo test --manifest-path backend/Cargo.toml --lib test_name
+cargo test --manifest-path backend/Cargo.toml --test task_collection test_name
+npm --prefix web test -- src/hooks/useTaskStream.test.ts
+npm --prefix web test -- -t "snapshot"
+```
+
+Two integration tests are intentionally ignored by the normal suite:
+
+```bash
+cargo test --manifest-path backend/Cargo.toml --test pi_smoke -- --ignored
+cargo test --manifest-path backend/Cargo.toml --test mqtt_spike -- --ignored --nocapture
+```
+
+`pi_smoke` requires a real local Pi 1.6.x installation. The MQTT spike uses a real BOSS login and can send a real message when its send environment variables are set; do not run it without explicit user approval. Follow `docs/spikes/MQTT-SPIKE.md`: its cookie file must be outside the repository and is deleted after reading.
+
+## Architecture and data flow
+
+### Desktop and renderer boundary
+
+`desktop/main.mjs` allocates a loopback port and runtime token, spawns Rust, waits for health, and injects `X-BossAgent-Token` into approved requests with Electron `webRequest`. The renderer never receives that token. In development, Vite serves React and proxies API/WebSocket traffic; in production, Rust serves `web/dist` so pages, REST, assets, and WebSockets are same-origin. `web/src/api.ts` therefore uses relative URLs and contains no token handling.
+
+React page switching lives in `App.tsx` without a router. Agent events use the project-scoped `/ws/agent` stream (`useAgentStream`); task progress uses the independent global `/ws/tasks` stream (`useTaskStream`) so tasks continue across project switches. Task-stream sequence numbers and Agent-stream sequence numbers are different domains. Preserve the strict `PiAgentEvent` discriminated union—adding a catch-all string event member prevents TypeScript narrowing.
+
+### Rust backend
+
+`main.rs` performs environment parsing, migrations, startup reconciliation, `AppState` construction, loopback listening, and graceful shutdown. `lib.rs` exposes modules for integration tests. `AppState` shares the SQLite handle, event buses, task queue, browser lock, Pi manager, confirmation store, project-scoped cookies, and process registries.
+
+Axum serves REST and WebSockets; rmcp serves Streamable HTTP at `/mcp`. REST and MCP are entry layers: they call services and must not contain SQL. SQLite access goes through `storage::repos`, with project scope carried into repository operations. REST and MCP job searches deliberately share `JobFilter` and query logic so their results agree.
+
+All Agent-initiated business writes use the server-enforced confirmation flow: tool preview creates a `pending` ticket, the UI approves or rejects through REST, and approval is followed by an Agent replay with identical parameters plus `confirmation_id`. The server validates scope, parameter fingerprint, expiry, and `pending -> approved -> consumed` / `pending -> rejected`; UI approval alone does not perform the business write. MCP project scope comes from the Bearer token, not from a caller-supplied `project_id`.
+
+### Pi integration
+
+The backend starts Pi directly with `node <Pi package>/dist/bundle/cli.js --mode rpc`, using JSONL over stdin/stdout and a project workspace as cwd. Each project has its own session directory, MCP configuration, scoped Agent token, and selected model. Session lists are derived by scanning Pi JSONL files; cross-project switches restart Pi rather than merely calling `switch_session`.
+
+Pi uses `PI_CODING_AGENT_DIR=<BOSSAGENT_HOME>/agent/pi`, including for model provider configuration. Only direct `mcp__bossagent__*` tools are enabled, not Pi's file or shell tools. `resources/pi-extensions/bossagent.ts` discovers bundled skills and inlines their `SKILL.md` bodies through `before_agent_start`, because Pi 1.6 otherwise surfaces skills only when `read` or `bash` is selected. The Electron runtime token must never enter Pi, Python, ChromeDriver, or Chrome subprocess environments.
+
+### Collection, tasks, and browser ownership
+
+Login and collection use a single-slot serial task queue. Rust communicates with `crawler/worker.py` over newline-delimited JSON on stdin/stdout. The Python main thread remains available for commands while one daemon worker executes browser work; DrissionPage is imported only inside that worker. Collection items flow from sidecar `jobs_batch` events through Rust validation/normalization and deterministic coarse scoring into SQLite, then to REST/MCP and the UI. Partial snapshots are written by Python but deleted only by Rust after all pending work completes.
+
+Browser login, collection, and page actions share the global browser lock. Acquisition is always non-blocking `try_acquire`, returning 409 when busy. Rust performs CDP port preflight before delegating to Python and only closes Chrome instances registered as application-owned.
+
+## Change and testing invariants
+
+- Reserve the task slot before acquiring the browser lock; any concurrent task start returns `TASK_RUNNING` rather than waiting.
+- Keep `tasks::service::dispatch_sidecar`'s `tokio::select!` biased with the outbound-request branch first. Stop/login/collect commands must not be overtaken by a continuously ready event stream.
+- Python handles `stop` on its main thread without waiting for the browser worker. Collection stop completion is reported by the task's own `done` event with `stats.stopped`.
+- Task progress belongs on `/ws/tasks`, not `/ws/agent`. Stopping the current task is distinct from `POST /api/system/shutdown`.
+- Never pass the runtime token to subprocesses, renderer JavaScript, URLs, or logs. Cookies remain project-scoped and in memory; do not add cross-project fallback.
+- Backend integration fixtures live in `backend/tests/common/`: use the fake sidecar, BOSS mock, mock Pi, and a bound free CDP port. Inject fixture state before `serve()` so background startup cannot overwrite it.
+- Tests must never launch or kill the user's real Chrome or arbitrary real processes. Use a fake closer for CDP lifecycle tests and a profile path under a regular file to exercise launch failure.
+- rmcp argument-validation failures are `is_error` text results without `structuredContent`; do not use the normal structured-envelope helper when testing those failures.
+- Update the PRD/architecture and relevant contract tests when changing external behavior, tool schemas, event envelopes, task states, or sidecar protocol messages.
