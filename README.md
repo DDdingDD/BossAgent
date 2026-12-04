@@ -1,0 +1,170 @@
+# BossAgent
+
+BossAgent 是一个**本地优先、以 Pi Agent 对话为操作中心**的 Windows 求职工作台，面向 BOSS 直聘岗位采集、岗位分析、简历定制、模拟面试和受监督的 HR 沟通。
+
+项目采用 Electron + React 桌面界面、Rust 后端和 Python 采集 sidecar。Rust 负责数据、规则、进程生命周期与安全检查，不集成 LLM；简历分析、岗位推荐等生成式工作由用户配置的 Pi Agent 和模型提供商完成。
+
+> **开发状态**：截至 2026-12-04，M0「脚手架打通」和 M1「采集与岗位库」代码已落地。真实 Chrome、真实模型端到端流程及 MQTT spike 实跑仍待人工验收，尚不属于正式发布版本。完整需求与验收状态见[需求文档](docs/PRD.md)和[架构文档](docs/ARCHITECTURE.md)。
+
+## 当前功能
+
+- **求职方向管理**：每个方向拥有独立的工作区、岗位库、配置和 Pi 会话。
+- **Pi 对话**：流式消息、模型配置、会话管理，以及由 MCP 提供的 BossAgent 工具。
+- **受确认的写操作**：Agent 发起业务写入时生成预览，由用户批准或拒绝；批准后以后端校验和参数重放完成写入。
+- **BOSS 登录与采集**：统一账号绑定、可见 Chrome 登录、串行任务、实时进度、停止任务和断点续采。
+- **本地岗位库**：岗位清洗与标准化、确定性粗评分、列表筛选、详情与相似岗位查询。
+- **任务与审计**：独立的任务事件流、任务日志、启动时孤儿任务对账和 Agent 审计记录。
+- **岗位搜索技能**：随包提供 `job-search` skill；当前实现 11 个 MCP 工具，最终规划的 31 个工具将随后续里程碑逐步加入。
+
+以下能力仍属于后续里程碑，**当前尚未实现**：
+
+| 里程碑 | 规划能力 |
+| --- | --- |
+| M2 | 简历上传与解析、档案确认、求职画像、匹配分析与候选管理 |
+| M3 | 简历改进建议、证据绑定与定制简历 |
+| M4 | 单目标 HR 沟通、逐条确认的消息发送与换微信 |
+| M5 | 多轮模拟面试与面试报告 |
+| M6 | 设置与审计界面完善、发布打磨和完整安装验收 |
+
+## 技术栈与目录
+
+| 目录 | 职责 | 技术 |
+| --- | --- | --- |
+| `backend/` | REST、WebSocket、MCP、SQLite、任务与进程管理 | Rust 2024、Axum、rmcp、rusqlite |
+| `web/` | 桌面应用的渲染界面 | React 18、TypeScript、Vite 6、Tailwind 4 |
+| `desktop/` | Electron 主进程、预加载脚本和 Windows 打包 | Electron 37、electron-builder |
+| `crawler/` | BOSS 登录与岗位采集 sidecar | Python、DrissionPage（仅真实浏览器工作时装载） |
+| `resources/` | Pi 扩展与随包 skills | TypeScript、Markdown |
+| `docs/` | 产品需求、架构设计、ADR 和验证记录 | Markdown |
+
+核心调用关系：
+
+```text
+React 渲染进程 ←→ Electron 主进程 ←→ Rust 后端 ←→ SQLite
+                                      ├─ JSONL RPC ←→ Pi Agent
+                                      └─ JSONL     ←→ Python sidecar ←→ Chrome
+```
+
+开发模式下，Vite 提供页面并代理 `/api` 和 `/ws`；生产构建中，Rust 同源托管 `web/dist`。后端仅监听回环地址，Electron 主进程向获准请求注入运行时令牌，渲染进程不接触该令牌。
+
+## 环境要求
+
+- Windows 10/11
+- Node.js **>= 22.19**
+- Rust **>= 1.94**（含 Cargo）
+- Python **>= 3.10**
+- Chrome
+- 全局安装 `@earendil-works/pi-coding-agent` **1.6.x**
+
+安装 Pi 并检查版本：
+
+```bash
+npm install -g @earendil-works/pi-coding-agent@1.6
+npm run check:pi
+```
+
+真实浏览器采集还需要安装 Python 依赖；仅运行 sidecar 自检时不需要：
+
+```bash
+python -m pip install -r crawler/requirements.txt
+```
+
+Node、Pi、Chrome 和 Python 不随应用分发。当前阶段直接使用本机 Python 运行 sidecar，PyInstaller 打包计划在 M6 完成。
+
+## 本地启动
+
+以下命令均从仓库根目录执行。
+
+```bash
+npm install --prefix web
+npm install --prefix desktop
+npm run check:pi
+npm run dev
+```
+
+`npm run dev` 会依次构建 Rust 后端、选择可用端口、启动带 API/WebSocket 代理的 Vite，并启动 Electron。请使用此入口进行应用开发，不要只启动独立的 Vite 服务。
+
+首次使用：
+
+1. 在设置页检查环境，创建求职方向。
+2. 配置模型提供商、API Key 和模型，并显式选择该方向的默认模型；保存模型配置会重启 Pi。
+3. 登录 BOSS 直聘。登录与采集共用单任务槽和浏览器锁，冲突时立即返回忙状态，不排队等待。
+4. 配置关键词、城市、筛选条件与采集上限，启动采集；可在任务面板查看进度、日志或停止任务。
+5. 在岗位库筛选和查看结果，或在对话中通过 `job-search` 技能查询岗位。Agent 发起采集等写操作时，需要先在确认卡片中批准。
+
+### 开发环境变量
+
+| 变量 | 用途 | 默认值 |
+| --- | --- | --- |
+| `BOSSAGENT_HOME` | 本地数据与工作区根目录 | `文档/BossAgent` |
+| `BOSSAGENT_BACKEND_PORT` | 开发模式后端端口 | 自动选择空闲端口 |
+| `BOSSAGENT_VITE_PORT` | 开发模式 Vite 端口 | 自动选择空闲端口 |
+
+## 检查与测试
+
+```bash
+# Rust：格式、静态检查与测试
+cargo fmt --manifest-path backend/Cargo.toml -- --check
+CARGO_INCREMENTAL=0 cargo clippy --manifest-path backend/Cargo.toml --all-targets -j 3 -- -D warnings
+CARGO_INCREMENTAL=0 cargo test --manifest-path backend/Cargo.toml -j 3 --no-fail-fast
+
+# Web：类型检查、单元测试与生产构建
+npm --prefix web run typecheck
+npm --prefix web test
+npm --prefix web run build
+
+# Python sidecar：无需真实浏览器的自检
+python crawler/worker.py --self-test
+```
+
+上面的 `CARGO_INCREMENTAL=0 ...` 写法适用于 Git Bash；在其他 Windows 终端中需按对应 shell 设置环境变量。非增量、三并发任务的设置用于降低本工作区构建时的磁盘压力。
+
+运行单个测试：
+
+```bash
+cargo test --manifest-path backend/Cargo.toml --lib test_name
+cargo test --manifest-path backend/Cargo.toml --test task_collection test_name
+npm --prefix web test -- src/hooks/useTaskStream.test.ts
+npm --prefix web test -- -t "snapshot"
+```
+
+真实 Pi 协议冒烟测试默认被忽略，需要本机可用的 Pi 1.6.x：
+
+```bash
+cargo test --manifest-path backend/Cargo.toml --test pi_smoke -- --ignored
+```
+
+MQTT spike 同样默认被忽略。它会使用真实 BOSS 登录态，设置发送变量后还可能发送真实消息；**不要在未明确确认测试目的和参数的情况下运行**。如需执行，先阅读 [MQTT spike 说明](docs/spikes/MQTT-SPIKE.md)，Cookie 文件必须放在仓库外。
+
+## 构建与打包
+
+```bash
+# Web 生产构建 + Rust release 二进制
+npm run build
+
+# 未打包目录版 Windows 应用
+npm --prefix desktop run dist:dir
+
+# NSIS 安装包
+npm --prefix desktop run dist:win
+```
+
+构建产物位于 `web/dist`、`backend/target/release` 和 `desktop/release`。构建脚本已经提供，但面向干净机器的完整发布验收属于 M6，当前不应视为已完成发布验证。
+
+## 数据、隐私与安全边界
+
+- 默认业务数据位于 `BOSSAGENT_HOME`，包括 SQLite 数据库、方向工作区、Pi 会话和日志。备份前请关闭应用并整体复制该目录；其中可能含有简历、岗位和对话等敏感信息。
+- **本地存储不等于本地推理**。档案、JD 和对话等内容可能随用户发起的任务发送给所配置的模型提供商，请根据隐私要求选择模型。
+- Cookie 按求职方向隔离并仅驻留内存，不提供跨方向回退；运行时令牌不会传给渲染进程、子进程、URL 或日志。
+- 所有 Agent 发起的业务写入都经过服务端确认状态机，UI 批准本身不会直接完成业务写入。
+- 项目不绕过验证码或安全验证，不进行高频采集、批量打招呼、群发或自动回复。平台自动化仅限用户自己的账号，并应遵守适用平台规则；遇到验证或限流信号会停止相关操作。
+- 自动化测试使用假 sidecar、BOSS mock、mock Pi 和受控浏览器夹具，不应启动或结束用户的真实 Chrome 或任意真实进程。
+
+## 文档
+
+- [产品需求文档（PRD）](docs/PRD.md)：产品范围、功能需求、优先级与验收标准。
+- [软件架构文档](docs/ARCHITECTURE.md)：进程拓扑、接口契约、数据设计、安全模型、ADR 和验证记录。
+- [MQTT spike 说明](docs/spikes/MQTT-SPIKE.md)：真实平台消息通道的限时可行性验证。
+- [CLAUDE.md](CLAUDE.md)：面向 AI 编程助手的开发命令、架构约束与测试规则。
+
+需求与实现文档冲突时，需求以 PRD 为准，实现以架构文档为准；架构决策变化需要同步更新 ADR。
