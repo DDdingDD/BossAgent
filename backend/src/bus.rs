@@ -21,6 +21,8 @@ pub const KIND_CONFIRMATION_RESOLVED: &str = "confirmation.resolved";
 pub const KIND_TASK_EVENT: &str = "task.event";
 /// 方向级：岗位库有新增 / 更新（采集入库、断点续采），供前端刷新列表。
 pub const KIND_JOBS_UPDATED: &str = "jobs.updated";
+/// 方向级：档案项有新增 / 编辑 / 确认 / 拒绝 / 合并 / 拆分，或已确认档案触发了岗位重评，供前端刷新档案页。
+pub const KIND_PROFILE_UPDATED: &str = "profile.updated";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Envelope {
