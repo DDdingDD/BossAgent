@@ -2,10 +2,11 @@
 // 数据钩子在此提升：方向决定 Agent WS 绑定（?project_id=），设置决定主题与语言；
 // 任务流 `/ws/tasks` 是全局通道，切方向不重连（AC-02-10）。
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Briefcase, CalendarDays, FileText, FolderOpen, MessageSquare, Settings as SettingsIcon, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { api, errorMessage } from './api';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SessionList } from './components/SessionList';
 import { TaskPanel } from './components/TaskPanel';
@@ -18,6 +19,8 @@ import { Interviews } from './pages/Interviews';
 import { Jobs } from './pages/Jobs';
 import { Resume } from './pages/Resume';
 import { SettingsPage } from './pages/Settings';
+import { RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted, type PendingParse } from './profile/autoParse';
+import type { ResumeView } from './types';
 
 type Page = 'chat' | 'settings' | 'jobs' | 'resume' | 'interviews';
 
@@ -42,8 +45,50 @@ export function App() {
   const settings = useSettings();
   const stream = useAgentStream(projects.projectId);
   const tasks = useTaskStream(projects.projectId);
+  // 简历上传后的自动解析（F-03-02）：待解析状态放在 App 级，切页不丢；Pi 就绪后自动发送一次，
+  // 未受理 / 失败则保留，由档案页「开始解析」兜底
+  const [pendingParse, setPendingParse] = useState<PendingParse | null>(null);
+  const [parseSending, setParseSending] = useState(false);
+  const autoAttemptRef = useRef<number | null>(null);
 
   const onNotice = useCallback((text: string) => setNotice({ id: Date.now(), text }), []);
+
+  const status = stream.snapshot?.status ?? 'idle';
+
+  const sendParse = useCallback(async () => {
+    if (!pendingParse || parseSending) return;
+    if (autoSendBlocker(pendingParse, { projectId: projects.projectId, status: stream.snapshot?.status ?? null, connection: stream.connection }) !== 'none') return;
+    setParseSending(true);
+    try {
+      const { disposition } = await api.agent.prompt(RESUME_MATCH_PROMPT);
+      if (dispositionAccepted(disposition)) {
+        setPendingParse(null);
+        onNotice(t('resume.parse.sent', { version: pendingParse.version }));
+      } else {
+        onNotice(t('resume.parse.unaccepted', { disposition, version: pendingParse.version }));
+      }
+    } catch (e) {
+      onNotice(t('resume.parse.failed', { message: errorMessage(e) }));
+    } finally {
+      setParseSending(false);
+    }
+  }, [pendingParse, parseSending, projects.projectId, stream.snapshot?.status, stream.connection, onNotice, t]);
+
+  // 自动发送只尝试一次（失败后不重试，避免网络异常时循环请求）
+  const parseBlocker = autoSendBlocker(pendingParse, { projectId: projects.projectId, status: stream.snapshot?.status ?? null, connection: stream.connection });
+  useEffect(() => {
+    if (parseBlocker !== 'none' || parseSending || !pendingParse || autoAttemptRef.current === pendingParse.resumeId) return;
+    autoAttemptRef.current = pendingParse.resumeId;
+    void sendParse();
+  }, [parseBlocker, parseSending, pendingParse, sendParse]);
+
+  const requestParse = useCallback(
+    (resume: ResumeView) => {
+      if (projects.projectId === null) return;
+      setPendingParse({ projectId: projects.projectId, resumeId: resume.id, version: resume.version });
+    },
+    [projects.projectId],
+  );
 
   // 全局提示 4 秒后自动消失
   useEffect(() => {
@@ -56,7 +101,6 @@ export function App() {
     window.bossagentDesktop?.openPath('logs').catch((e) => setNotice({ id: Date.now(), text: String(e) }));
   };
 
-  const status = stream.snapshot?.status ?? 'idle';
   const sessionKey = stream.snapshot?.session?.id ?? null;
 
   // 快照携带的 project_id 与本地方向不一致（别处创建 / 切换了方向）→ 重新拉取方向列表
@@ -113,7 +157,17 @@ export function App() {
           {page === 'chat' ? <Chat stream={stream} projects={projects} onOpenSettings={() => setPage('settings')} onNotice={onNotice} /> : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
           {page === 'jobs' ? <Jobs projects={projects} stream={stream} tasks={tasks} onNotice={onNotice} onOpenSettings={() => setPage('settings')} /> : null}
-          {page === 'resume' ? <Resume projects={projects} stream={stream} onNotice={onNotice} /> : null}
+          {page === 'resume' ? (
+            <Resume
+              projects={projects}
+              stream={stream}
+              onNotice={onNotice}
+              pendingParse={pendingParse}
+              parseSending={parseSending}
+              onParseRequested={requestParse}
+              onParseNow={() => void sendParse()}
+            />
+          ) : null}
           {page === 'interviews' ? <Interviews /> : null}
         </div>
         <TaskPanel stream={tasks} projectId={projects.projectId} />

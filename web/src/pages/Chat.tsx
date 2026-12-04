@@ -5,9 +5,10 @@ import { useTranslation } from 'react-i18next';
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
+import { readyFailureReason, waitForReady, type ReadyWaitFailure } from '../agent/ready';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
-import type { PiStatus, Ticket } from '../types';
+import type { Ticket } from '../types';
 import { ChatInput } from '../components/ChatInput';
 import { ConfirmationCard } from '../components/ConfirmationCard';
 import { MessageList } from '../components/MessageList';
@@ -19,12 +20,6 @@ interface ChatProps {
   onOpenSettings: () => void;
   onNotice: (message: string) => void;
 }
-
-const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
-const WAITABLE_STATUSES: PiStatus[] = ['spawning', 'streaming', 'stopping', 'switching'];
-
-type ReadyWaitFailure = { ok: false; reason: 'timeout' | 'unavailable'; detail?: string };
-type ReadyWaitResult = { ok: true } | ReadyWaitFailure;
 
 export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) {
   const { t } = useTranslation();
@@ -99,32 +94,16 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
           ? t('chat.placeholderNotReady')
           : t('chat.placeholder');
 
-  /** 只在 Pi 明确 Ready 后允许通知；超时、异常与不可恢复状态都必须阻断 prompt。 */
-  const waitForReady = async (): Promise<ReadyWaitResult> => {
-    for (let i = 0; i < 20; i += 1) {
-      try {
-        const snap = await api.agent.state();
-        if (snap.status === 'ready') return { ok: true };
-        if (!WAITABLE_STATUSES.includes(snap.status)) return { ok: false, reason: 'unavailable', detail: t(`status.${snap.status}`) };
-      } catch (e) {
-        return { ok: false, reason: 'unavailable', detail: errorMessage(e) };
-      }
-      await sleep(300);
-    }
-    return { ok: false, reason: 'timeout' };
-  };
-
-  const readyFailureReason = (result: ReadyWaitFailure) =>
-    result.reason === 'timeout'
-      ? t('chat.readyWaitTimeout')
-      : t('chat.readyWaitUnavailable', { detail: result.detail ?? t('chat.placeholderNotReady') });
+  /** 只在 Pi 明确 Ready 后允许通知；超时、异常与不可恢复状态都必须阻断 prompt（逻辑在 agent/ready.ts）。 */
+  const waitReady = () => waitForReady({ translate: (key, options) => t(key, options) });
+  const readyFailure = (result: ReadyWaitFailure) => readyFailureReason(result, (key, options) => t(key, options));
 
   /** approved 票据只补发通知，不再次 approve；失败保留票据状态并允许用户手动重试。 */
   const notifyApproved = async (ticket: Ticket) => {
     onNotice(t('chat.waitingReady'));
-    const waited = await waitForReady();
+    const waited = await waitReady();
     if (!waited.ok) {
-      setError(t('chat.approvedWaitFailed', { reason: readyFailureReason(waited) }));
+      setError(t('chat.approvedWaitFailed', { reason: readyFailure(waited) }));
       return;
     }
     try {
@@ -167,9 +146,9 @@ export function Chat({ stream, projects, onOpenSettings, onNotice }: ChatProps) 
     setError(null);
     try {
       await api.confirmations.reject(ticket.id, 'user_rejected');
-      const waited = await waitForReady();
+      const waited = await waitReady();
       if (!waited.ok) {
-        setError(t('chat.rejectedWaitFailed', { reason: readyFailureReason(waited) }));
+        setError(t('chat.rejectedWaitFailed', { reason: readyFailure(waited) }));
         return;
       }
       try {

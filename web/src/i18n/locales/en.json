@@ -263,6 +263,18 @@
   "resume": {
     "title": "Resume & profile",
     "noProject": "Select or create a track on the left first.",
+    "parse": {
+      "start": "Parse resume",
+      "startHint": "Send /skill:resume-match to the Agent to parse the latest resume",
+      "waiting": "Resume v{{version}} is waiting to be parsed: it is sent automatically once the Agent is ready (now: {{status}}).",
+      "sent": "Asked the Agent to parse resume v{{version}}; review and confirm in the chat page",
+      "unaccepted": "The Agent did not accept the parse request ({{disposition}}); send /skill:resume-match in the chat page",
+      "failed": "Parse request failed: {{message}}",
+      "profile": "Generate job profile",
+      "profileHint": "Suggests keywords / cities / salary from confirmed items (writing the collection config needs confirmation in the chat page)",
+      "profileSent": "Asked the Agent to generate a job profile; see the chat page",
+      "profileUnaccepted": "The Agent did not accept the request ({{disposition}}); send it in the chat page"
+    },
     "upload": {
       "title": "Version history",
       "drop": "Drop a resume here, or click to choose a file",

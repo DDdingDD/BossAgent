@@ -1,9 +1,11 @@
 // 简历与档案页（PRD F-03 / F-05 入口）：左栏上传 + 版本历史（F-03-05）；右栏求职画像摘要（F-03-07）+ 档案项列表（F-03-04 / F-03-06）。
 // 列表数据走 useProfile（状态 Tab + 类型筛选 + 游标翻页，`profile.updated` 到达时重拉）；写操作全部走 REST，结果经全局提示反馈。
+// 解析触发（F-03-02）：上传成功 → 登记到 App 级待解析，Pi 就绪后 App 自动发送 /skill:resume-match；
+// 未自动发出时这里显示「开始解析」；「生成求职画像」发送同一技能的流程 B。
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FileText, LoaderCircle, Plus, RefreshCw } from 'lucide-react';
+import { FileText, LoaderCircle, Plus, RefreshCw, Sparkles } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { Modal } from '../components/Modal';
 import { PageHeader } from '../components/PageHeader';
@@ -14,6 +16,7 @@ import { ResumeUploader } from '../components/profile/ResumeUploader';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import { useProfile } from '../hooks/useProfile';
 import type { useProjects } from '../hooks/useProjects';
+import { PROFILE_PROMPT, dispositionAccepted, type PendingParse } from '../profile/autoParse';
 import { IDS_MAX, chunk, collectIds } from '../profile/batch';
 import { BUTTON, CHIP, HINT, PRIMARY, SECTION } from '../profile/styles';
 import type { ProfileItem, ProfileStatus, ProfileSummaryView, ResumeView } from '../types';
@@ -23,15 +26,25 @@ interface ResumeProps {
   projects: ReturnType<typeof useProjects>;
   stream: ReturnType<typeof useAgentStream>;
   onNotice: (message: string) => void;
+  /** 待解析的上传（App 级，切页不丢）；Pi 就绪后 App 自动发送。 */
+  pendingParse: PendingParse | null;
+  parseSending: boolean;
+  /** 上传成功 → 登记待解析（App 决定何时发送）。 */
+  onParseRequested: (resume: ResumeView) => void;
+  /** 「开始解析」：立即向 Agent 发送解析命令。 */
+  onParseNow: () => void;
 }
 
 function yearsText(years: number): string {
   return Number.isInteger(years) ? String(years) : years.toFixed(1);
 }
 
-export function Resume({ projects, stream, onNotice }: ResumeProps) {
+export function Resume({ projects, stream, onNotice, pendingParse, parseSending, onParseRequested, onParseNow }: ResumeProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
+  const agentStatus = stream.snapshot?.status ?? 'idle';
+  const canSend = agentStatus === 'ready' && stream.connection === 'open';
+  const [profileSending, setProfileSending] = useState(false);
   const [tab, setTab] = useState<ProfileStatus>('pending');
   const [kind, setKind] = useState('');
   const [selected, setSelected] = useState<number[]>([]);
@@ -193,11 +206,27 @@ export function Resume({ projects, stream, onNotice }: ResumeProps) {
 
   const onUploaded = (resume: ResumeView) => {
     reloadResumes();
+    // 无文本层（扫描件）不触发解析
+    if (!resume.needs_ocr) onParseRequested(resume);
     onNotice(
       resume.needs_ocr
         ? t('resume.upload.uploadedNeedsOcr', { version: resume.version })
         : t('resume.upload.uploaded', { name: resume.file_name, version: resume.version }),
     );
+  };
+
+  /** 「生成求职画像」：技能流程 B（读取已确认档案 → 建议关键词 / 城市 / 薪资 → 需确认写入配置）。 */
+  const sendProfilePrompt = async () => {
+    if (!canSend || profileSending) return;
+    setProfileSending(true);
+    try {
+      const { disposition } = await api.agent.prompt(PROFILE_PROMPT);
+      onNotice(dispositionAccepted(disposition) ? t('resume.parse.profileSent') : t('resume.parse.profileUnaccepted', { disposition }));
+    } catch (e) {
+      onNotice(t('resume.parse.failed', { message: errorMessage(e) }));
+    } finally {
+      setProfileSending(false);
+    }
   };
 
   const onSaved = (message: string) => {
@@ -221,11 +250,38 @@ export function Resume({ projects, stream, onNotice }: ResumeProps) {
   return (
     <div className="flex h-full flex-col">
       <PageHeader title={t('resume.title')}>
+        {pendingParse ? (
+          <button
+            type="button"
+            disabled={!canSend || parseSending}
+            onClick={onParseNow}
+            className={PRIMARY}
+            title={canSend ? t('resume.parse.startHint') : t('chat.placeholderNotReady')}
+          >
+            {parseSending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            {t('resume.parse.start')}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          disabled={!canSend || profileSending}
+          onClick={() => void sendProfilePrompt()}
+          className={BUTTON}
+          title={canSend ? t('resume.parse.profileHint') : t('chat.placeholderNotReady')}
+        >
+          {profileSending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+          {t('resume.parse.profile')}
+        </button>
         <button type="button" onClick={() => setEditor({ mode: 'create' })} className={BUTTON}>
           <Plus className="h-3.5 w-3.5" />
           {t('resume.actions.create')}
         </button>
       </PageHeader>
+      {pendingParse && !canSend ? (
+        <div className="mx-4 mt-2 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn">
+          {t('resume.parse.waiting', { version: pendingParse.version, status: t(`status.${agentStatus}`) })}
+        </div>
+      ) : null}
       <div className="flex min-h-0 flex-1">
         <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-r border-border">
           <div className="border-b border-border p-4">

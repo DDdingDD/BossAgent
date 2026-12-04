@@ -263,6 +263,18 @@
   "resume": {
     "title": "简历与档案",
     "noProject": "请先在左侧选择或创建方向。",
+    "parse": {
+      "start": "开始解析",
+      "startHint": "向 Agent 发送 /skill:resume-match 解析最新简历",
+      "waiting": "简历 v{{version}} 待解析：Agent 就绪后自动发送（当前：{{status}}）。",
+      "sent": "已请 Agent 解析简历 v{{version}}，请到对话页查看并确认",
+      "unaccepted": "Agent 未受理解析请求（{{disposition}}），可到对话页手动发送 /skill:resume-match",
+      "failed": "解析请求失败：{{message}}",
+      "profile": "生成求职画像",
+      "profileHint": "按已确认档案给出关键词 / 城市 / 薪资建议（写入采集配置需在对话页确认）",
+      "profileSent": "已请 Agent 生成求职画像，请到对话页查看",
+      "profileUnaccepted": "Agent 未受理该请求（{{disposition}}），可到对话页手动发送"
+    },
     "upload": {
       "title": "版本历史",
       "drop": "拖拽简历到这里，或点击选择文件",
