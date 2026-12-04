@@ -1,10 +1,11 @@
-//! `collection` 工具组（PRD §4.2、F-02-02、ARCH §9.4）：
-//! `update_project_config`（写，两阶段确认）、`request_login`（写，两阶段确认）、`get_login_state`（读）。
+//! `collection` 工具组（PRD §4.2、F-02-01..04、F-09-03、ARCH §9.4）：
+//! `update_project_config` / `request_login` / `start_collection`（写，两阶段确认）、`stop_collection`（写，无需确认）、
+//! `get_login_state` / `get_task_status`（读）。
 //!
 //! 配置更新复用 REST 的领域函数 `rest::update_project_config`（PATCH 合并 + 字段级校验 + 同步 AGENTS.md）。
 //! 面向 Agent 的参数比 REST 更友好：城市可直接给城市名、筛选项可直接给中文标签，工具内解析成代码，
-//! 解析结果既是票据参数（指纹）也是领域函数的输入。登录工具同样只复用 `tasks::login` 的领域函数，
-//! 与 REST `POST /api/tasks/login` / `GET /api/login-state` 同一套行为。采集工具在后续提交加入本组。
+//! 解析结果既是票据参数（指纹）也是领域函数的输入。登录 / 采集 / 停止同样只复用 `tasks` 的领域函数，
+//! 与 REST `POST /api/tasks/login` / `POST /api/tasks/collection` / `POST /api/tasks/current/stop` 同一套行为。
 
 use std::collections::BTreeMap;
 
@@ -20,15 +21,26 @@ use super::preview_action;
 use crate::api::rest::projects::{self as rest, ProjectView};
 use crate::browser::cdp;
 use crate::error::{AppError, ErrorCode};
-use crate::jobs::config::{self, FieldError};
+use crate::jobs::config::{self, CollectionConfig, FieldError};
 use crate::mcp::envelope;
 use crate::mcp::{announce_resolved, AUDIT_CONSUME};
+use crate::state::AppState;
+use crate::storage::repos::jobs::JobRepo;
+use crate::storage::repos::projects::Project;
+use crate::tasks::collection;
 use crate::tasks::login;
+use crate::tasks::queue::TaskKind;
+use crate::tasks::service;
 use crate::zhipin::cookies::LoginStatus;
 use crate::zhipin::{cities, filters};
 
 pub const ACTION_UPDATE_PROJECT_CONFIG: &str = "update_project_config";
 pub const ACTION_REQUEST_LOGIN: &str = "request_login";
+pub const ACTION_START_COLLECTION: &str = "start_collection";
+
+/// `get_task_status` 随附日志行数：默认 20，上限 200（PRD：Agent 批量 ≤50；轮询只需看尾部）。
+pub const STATUS_LINES_DEFAULT: u64 = 20;
+pub const STATUS_LINES_MAX: u64 = 200;
 
 /// `update_project_config` 参数：只传需要修改的字段，其余沿用已保存值。
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -132,6 +144,26 @@ pub struct RequestLoginParams {
     pub confirmation_id: String,
 }
 
+/// `start_collection` 参数：按方向已保存的采集配置启动（没有业务参数），方向由令牌作用域决定。
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct StartCollectionParams {
+    /// 首次调用留空以获取预览；用户在 UI 批准后，携带返回的 confirmation_id 重放才会启动采集任务
+    pub confirmation_id: String,
+}
+
+/// `get_task_status` 参数。
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct GetTaskStatusParams {
+    /// 仅外部只读 token 可显式指定方向；方向 token 必须留空
+    pub project_id: Option<i64>,
+    /// 任务 id；缺省为当前运行中的任务（须属于当前方向）
+    pub task_id: Option<i64>,
+    /// 随附的最近日志行数（1–200，默认 20）
+    pub lines: Option<u64>,
+}
+
 /// `get_login_state` 参数。
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -231,6 +263,113 @@ impl super::BossAgentMcp {
         let view = login::login_state_view(&self.state, project_id).await.map_err(|e| envelope::err(&e))?;
         envelope::ok_view(view)
     }
+
+    #[tool(
+        name = "start_collection",
+        description = "按当前方向已保存的采集配置（关键词 × 城市、筛选、数量上限）启动岗位采集任务：打开或复用本方向的 Chrome 逐条读取 JD，岗位逐批入库；需已登录 BOSS 直聘（未登录 / 已失效先 request_login）。两阶段确认：首次调用返回 requiresConfirmation 预览；用户在 UI 批准后，携带 confirmation_id 重放才会启动任务并返回任务视图；预览后配置被改过则重放被拒，需重新预览。启动后用 get_task_status 轮询进度，可随时 stop_collection。",
+        annotations(title = "启动岗位采集", read_only_hint = false, destructive_hint = false)
+    )]
+    async fn start_collection(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<StartCollectionParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let scope = self.scope(&ctx)?;
+        let project_id = scope.resolve_write().map_err(|e| envelope::err(&e))?;
+        let project = match self.state.require_project(project_id).await {
+            Ok(p) => p,
+            Err(e) => return Ok(envelope::err(&e)),
+        };
+        // 票据参数 = 已保存配置的规范化形态，预览与重放各算一次：批准前配置被改过 → 指纹不符，不会按用户没见过的口径启动
+        let cfg = config::parse_lenient_json(&project.config_json);
+        let params = config::to_value(&cfg);
+
+        if p.confirmation_id.trim().is_empty() {
+            return Ok(self.preview_start_collection(&project, &cfg, &params).await);
+        }
+
+        let id: Uuid = p.confirmation_id.trim().parse().map_err(|_| {
+            envelope::err(&AppError::confirmation(ErrorCode::ConfirmationGone, "confirmation_id 不是合法的票据 id"))
+        })?;
+        let ticket = self
+            .state
+            .confirm
+            .consume(id, &scope, ACTION_START_COLLECTION, project_id, None, &params)
+            .map_err(|e| envelope::err(&e))?;
+        announce_resolved(&self.state, AUDIT_CONSUME, &ticket, "consumed", "ok", json!({})).await;
+
+        let view = collection::start_collection(&self.state, project_id).await.map_err(|e| envelope::err(&e))?;
+        envelope::ok_view(view)
+    }
+
+    #[tool(
+        name = "get_task_status",
+        description = "读取任务状态：当前运行中的任务（或指定的历史任务）的视图——状态、进度、入库统计、错误码，以及最近若干行任务日志（lines 1–200，默认 20）。没有运行中的任务且未指定 task_id 时 task 为 null。任务须属于当前方向。",
+        annotations(title = "任务状态", read_only_hint = true)
+    )]
+    async fn get_task_status(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<GetTaskStatusParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let scope = self.scope(&ctx)?;
+        let project_id = scope.resolve_read(p.project_id).map_err(|e| envelope::err(&e))?;
+        // 与 REST 一致：方向不存在 → 404（外部 token 可指向任意 id）
+        self.state.require_project(project_id).await.map_err(|e| envelope::err(&e))?;
+        let lines = match p.lines {
+            None => STATUS_LINES_DEFAULT as usize,
+            Some(n) if (1..=STATUS_LINES_MAX).contains(&n) => n as usize,
+            Some(_) => return Ok(envelope::err(&AppError::validation(format!("lines 必须是 1–{STATUS_LINES_MAX} 的整数")))),
+        };
+        let data = task_status(&self.state, project_id, p.task_id, lines).await.map_err(|e| envelope::err(&e))?;
+        Ok(envelope::ok(data))
+    }
+
+    #[tool(
+        name = "stop_collection",
+        description = "停止当前方向正在运行的采集任务（无需用户确认）：已入库的岗位保留，sidecar 落盘的断点文件可供续采。返回是否已发出停止请求、任务视图与说明；没有本方向的采集任务在运行时 stopped 为 false。",
+        annotations(title = "停止岗位采集", read_only_hint = false, destructive_hint = false)
+    )]
+    async fn stop_collection(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, CallToolResult> {
+        let scope = self.scope(&ctx)?;
+        let project_id = scope.resolve_write().map_err(|e| envelope::err(&e))?;
+        // 只停本方向的采集任务：别的方向的进程或登录任务不归这个工具管（误停登录会让用户重来）
+        let current = self
+            .state
+            .tasks
+            .current()
+            .filter(|info| info.kind == TaskKind::Collection && info.project_id == project_id);
+        let (stopped, task, message) = match current {
+            Some(info) => match service::stop(&self.state, Some(info.id)).await {
+                Ok(outcome) => {
+                    let message = if outcome.stopping { "已请求停止采集，已入库的岗位会保留" } else { "采集任务已结束，无需停止" };
+                    (outcome.stopping, outcome.task, message)
+                }
+                Err(e) => return Ok(envelope::err(&e)),
+            },
+            None => (false, None, "当前没有正在运行的采集任务"),
+        };
+        Ok(envelope::ok(json!({ "stopped": stopped, "task": task, "message": message })))
+    }
+}
+
+/// `get_task_status` 的数据 `{task, lines}`：指定 `task_id` → 该任务（须属于本方向，否则 404，不泄漏存在性）；
+/// 缺省 → 当前运行中的任务，且只认本方向的（别的方向在跑不返回，不泄漏配置与日志）。
+async fn task_status(state: &AppState, project_id: i64, task_id: Option<i64>, lines: usize) -> Result<Value, AppError> {
+    let view = match task_id {
+        Some(id) => {
+            let view = service::view_of(state, id).await?;
+            if view.project_id != project_id {
+                return Err(AppError::not_found(format!("任务 {id} 不存在")));
+            }
+            Some(view)
+        }
+        None => service::current_view(state).await?.filter(|v| v.project_id == project_id),
+    };
+    let Some(view) = view else { return Ok(json!({ "task": null, "lines": [] })) };
+    let file = view.log_path.as_ref().map(|rel| state.paths.home.join(rel));
+    let lines = state.task_logs.tail_last(view.id, file.as_deref(), lines);
+    Ok(json!({ "task": view, "lines": lines }))
 }
 
 impl super::BossAgentMcp {
@@ -303,6 +442,48 @@ impl super::BossAgentMcp {
             "warnings": warnings,
         });
         preview_action(&self.state, ACTION_REQUEST_LOGIN, project_id, None, params, preview).await
+    }
+
+    /// 预览阶段：配置不足以启动、登录态缺失或失效直接报错（不签发注定失败的票据——批准不能让它们变好，
+    /// 只能引导先 `update_project_config` / `request_login`）；即将到期、有任务在跑只作提示，重放由
+    /// `start_collection` 兜底校验。口径复用 AGENTS.md 采集方向段的要点，让用户在卡片上一眼看到将采什么。
+    async fn preview_start_collection(&self, project: &Project, cfg: &CollectionConfig, params: &Value) -> CallToolResult {
+        if let Err(errors) = config::validate_for_start(cfg) {
+            return envelope::err(&AppError::field_errors(errors));
+        }
+        // 登录态门禁与重放同一口径（AC-09-3）
+        let snapshot = login::login_snapshot(&self.state, project.id).await;
+        if !snapshot.can_collect {
+            return envelope::err(&AppError::login_required(snapshot.status));
+        }
+        let port = cdp::cdp_port(&self.state).await;
+        let project_id = project.id;
+        let existing = self.state.db.with_conn(move |c| JobRepo::count(c, project_id)).await.unwrap_or(0);
+        let mut warnings = Vec::new();
+        if snapshot.status == LoginStatus::RefreshRecommended {
+            let when = snapshot.expires_at.as_deref().map(|e| format!("（{e} 前后）")).unwrap_or_default();
+            warnings.push(format!("BOSS 登录态即将到期{when}，本次采集仍可进行，建议之后 request_login 刷新"));
+        }
+        if let Some(current) = self.state.tasks.current() {
+            warnings.push(format!("「{}」任务正在运行，批准后采集任务可能因占用而无法启动", current.kind.label()));
+        }
+        let section = config::agents_md_section(cfg);
+        let bullets: Vec<&str> = section.lines().filter_map(|l| l.strip_prefix("- ")).collect();
+        let scope = if bullets.is_empty() { String::new() } else { format!("{}。", bullets.join("；")) };
+        let existing_note = if existing > 0 { format!("库中已有 {existing} 条岗位，已入库的只刷新列表字段；") } else { String::new() };
+        let (keywords, cities) = (cfg.keywords.len(), cfg.cities.len());
+        let preview = json!({
+            "action": ACTION_START_COLLECTION,
+            "title": "启动岗位采集",
+            "target": { "project_id": project.id, "name": project.name },
+            "params": params,
+            "impact": format!(
+                "将按「{}」已保存的采集配置启动岗位采集：{keywords} 个关键词 × {cities} 个城市。{scope}Chrome（CDP 端口 {port}，1440×900）复用本方向已打开的实例或新开一个，{existing_note}岗位逐批入库，可随时用 stop_collection 停止；登录态失效会判失败，遇到安全验证页会暂停并提示，不会绕过。",
+                project.name
+            ),
+            "warnings": warnings,
+        });
+        preview_action(&self.state, ACTION_START_COLLECTION, project.id, None, params, preview).await
     }
 }
 

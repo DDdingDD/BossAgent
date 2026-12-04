@@ -1,10 +1,10 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 8（读 / 写注解、`confirmation_id` 可选、岗位读工具的参数 schema）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 11（读 / 写注解、`confirmation_id` 可选、岗位读工具与任务状态工具的参数 schema）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
-//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` 的闭环见 `mcp_collection.rs`，
-//! `search_jobs` / `get_job` 与 REST 的对照见 `mcp_jobs.rs`。
+//! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` / `start_collection` /
+//! `get_task_status` / `stop_collection` 的闭环见 `mcp_collection.rs`，`search_jobs` / `get_job` 与 REST 的对照见 `mcp_jobs.rs`。
 
 mod common;
 
@@ -47,7 +47,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 8);
+    assert_eq!(listed.tools.len(), 11);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -157,6 +157,40 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
     assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
 
+    // 写工具 `start_collection`：按已保存配置启动，只有可选 confirmation_id；非破坏性（只读平台数据，入库本地）
+    let start_collection = by_name("start_collection");
+    let annotations = start_collection.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("启动岗位采集"));
+    assert!(start_collection.description.as_deref().unwrap().contains("confirmation_id"));
+    let schema = &start_collection.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 1, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+
+    // 读工具 `get_task_status`：task_id / lines 可选；外部 token 可指定 project_id
+    let get_task_status = by_name("get_task_status");
+    let annotations = get_task_status.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("任务状态"));
+    let schema = &get_task_status.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["task_id"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["lines"]["type"], json!(["integer", "null"]));
+
+    // 写工具 `stop_collection`：免确认、没有参数；非破坏性（已入库岗位保留）
+    let stop_collection = by_name("stop_collection");
+    let annotations = stop_collection.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("停止岗位采集"));
+    assert!(stop_collection.description.as_deref().unwrap().contains("无需"));
+    assert_eq!(stop_collection.input_schema["properties"], json!({}));
+    assert!(stop_collection.input_schema.get("required").is_none());
+
     // 成功信封：structuredContent 与 content[0].text 相同
     let (is_error, env, text) = call(&client, "list_projects", json!({})).await;
     assert_eq!(is_error, Some(false));
@@ -206,6 +240,27 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!((is_error, env["data"]["status"].clone()), (Some(false), json!("missing")));
     let (is_error, env, _) = call(&client, "get_login_state", json!({ "project_id": 1 })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
+
+    // 写工具 `start_collection` / `stop_collection` 同样对外部 token 关闭；`get_task_status` 遵守读规则：
+    // 外部 token 必须显式 project_id；Pi 方向 token 缺省任务 → task null；lines 越界 → VALIDATION
+    for tool in ["start_collection", "stop_collection"] {
+        let (is_error, env, _) = call(&ext, tool, json!({})).await;
+        assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")), "{tool}");
+    }
+    let (is_error, env, _) = call(&ext, "get_task_status", json!({})).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
+    let (is_error, env, _) = call(&ext, "get_task_status", json!({ "project_id": 1 })).await;
+    assert_eq!((is_error, env["data"].clone()), (Some(false), json!({ "task": null, "lines": [] })));
+    let (is_error, env, _) = call(&ext, "get_task_status", json!({ "project_id": 999 })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("NOT_FOUND")));
+    let (is_error, env, _) = call(&client, "get_task_status", json!({})).await;
+    assert_eq!((is_error, env["data"].clone()), (Some(false), json!({ "task": null, "lines": [] })));
+    for bad in [0, 201] {
+        let (is_error, env, _) = call(&client, "get_task_status", json!({ "lines": bad })).await;
+        assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")), "lines {bad}");
+    }
+    let (is_error, env, _) = call(&client, "get_task_status", json!({ "task_id": 999 })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("NOT_FOUND")));
 
     let (is_error, env, _) = call(&ext, "list_projects", json!({})).await;
     assert_eq!((is_error, env["ok"].clone()), (Some(false), json!(true)));

@@ -116,6 +116,28 @@ impl TaskLogs {
         (lines, eof)
     }
 
+    /// 最近 `limit` 行（按行号升序），供 Agent 轮询任务状态时看日志尾部。环形缓冲优先；环内不足 `limit` 且更早的行
+    /// 只在文件里（环已释放 / 进程重启后为空）时用文件尾部补齐。
+    pub fn tail_last(&self, task_id: i64, file: Option<&Path>, limit: usize) -> Vec<LogLine> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut rings = self.rings.lock().expect("task log rings poisoned");
+        let ring = rings.entry(task_id).or_insert_with(|| Ring::open(file));
+        let mut lines: Vec<LogLine> = ring.lines.iter().rev().take(limit).cloned().collect();
+        lines.reverse();
+        if lines.len() < limit && ring.first_n() > 1 && let Some(file) = file {
+            // 环内最早的行之前还有行只在文件里：取文件尾部补齐
+            let oldest = lines.first().map_or(u64::MAX, |l| l.n);
+            let need = limit - lines.len();
+            let mut older: Vec<LogLine> = read_tail(file).into_iter().filter(|l| l.n < oldest).collect();
+            older.drain(..older.len().saturating_sub(need));
+            older.extend(lines);
+            lines = older;
+        }
+        lines
+    }
+
     /// 释放内存环形缓冲（任务终态后调用；历史行仍可从文件读取）。
     pub fn forget(&self, task_id: i64) {
         self.rings.lock().expect("task log rings poisoned").remove(&task_id);
@@ -231,6 +253,41 @@ mod tests {
         after.forget(1);
         let (lines, eof) = after.tail(1, Some(&file), 2500, 10);
         assert_eq!((lines.len(), lines[0].n, eof), (5, 2501, true));
+    }
+
+    #[test]
+    fn tail_last_returns_latest_lines_and_falls_back_to_file() {
+        let dir = dir();
+        let file = dir.path().join("1.log");
+        let logs = TaskLogs::new();
+        for i in 1..=2500 {
+            logs.append(1, Some(&file), "info", &format!("line {i}"), None, None);
+        }
+        // 环已滚动（2000 行）：直接取环尾
+        let lines = logs.tail_last(1, Some(&file), 3);
+        assert_eq!((lines.len(), lines[0].n, lines[2].n), (3, 2498, 2500));
+
+        // 环内不足且更早的行只在文件里（释放后又有新行）：用文件尾部补齐
+        logs.forget(1);
+        for i in 2501..=2503 {
+            logs.append(1, Some(&file), "warn", &format!("line {i}"), None, None);
+        }
+        let lines = logs.tail_last(1, Some(&file), 5);
+        let ns: Vec<u64> = lines.iter().map(|l| l.n).collect();
+        assert_eq!(ns, [2499, 2500, 2501, 2502, 2503]);
+        assert_eq!(lines[4].level, "warn");
+
+        // 重启后环为空：全部来自文件
+        let after = TaskLogs::new();
+        let lines = after.tail_last(1, Some(&file), 2);
+        assert_eq!((lines[0].n, lines[1].n), (2502, 2503));
+
+        // 没有文件 / 行数不足 / limit 0 / 未知任务
+        let logs = TaskLogs::new();
+        logs.append(9, None, "info", "only", None, None);
+        assert_eq!(logs.tail_last(9, None, 10)[0].message, "only");
+        assert!(logs.tail_last(9, None, 0).is_empty());
+        assert!(logs.tail_last(4, None, 10).is_empty());
     }
 
     #[test]
