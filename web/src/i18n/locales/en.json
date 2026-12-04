@@ -58,6 +58,48 @@
     "deleteConfirm": "Confirm delete",
     "created": "New session created"
   },
+  "task": {
+    "kind": { "login": "Log in to BOSS Zhipin", "collection": "Collect jobs", "processPartial": "Resume partial collection" },
+    "status": { "queued": "Queued", "running": "Running", "stopping": "Stopping", "stopped": "Stopped", "done": "Done", "failed": "Failed" },
+    "belongsTo": "Task belongs to: {{name}}",
+    "queued": "Waiting for the browser lock…",
+    "login": {
+      "waiting": "Finish logging in in the Chrome window (valid for 10 minutes)",
+      "stopped": "Login cancelled",
+      "done": "Logged in; cookie expires {{expires}}"
+    },
+    "collect": {
+      "preparing": "Opening BOSS Zhipin…",
+      "progress": "Keyword {{keyword}} · City {{city}} · Collected {{collected}} · New {{added}}",
+      "done": "Collection finished: collected {{collected}} · new {{added}} · inserted {{inserted}} · updated {{updated}} · rejected {{rejected}}",
+      "stopped": "Stopped: collected {{collected}} · new {{added}} · inserted {{inserted}} · updated {{updated}} · rejected {{rejected}}"
+    },
+    "partial": {
+      "running": "Processing jobs left out of the library last time; {{pending}} awaiting details",
+      "done": "Resume finished: re-sent {{collected}} · new {{added}} · inserted {{inserted}} · updated {{updated}}",
+      "doneWithRemaining": "Re-sent {{collected}} · new {{added}} · inserted {{inserted}}; {{remaining}} jobs still lack details and can be resumed again",
+      "stopped": "Stopped: re-sent {{collected}} · new {{added}} · inserted {{inserted}}"
+    },
+    "error": {
+      "TASK_ORPHANED": "The app was restarted; the task was terminated",
+      "LOGIN_TIMEOUT": "Login did not complete within 10 minutes",
+      "COOKIE_EXPIRED": "Login expired; please log in to BOSS Zhipin again",
+      "VERIFY_PAGE": "Security verification triggered; the task was paused. Complete it in the browser and retry",
+      "CHROME_LAUNCH_FAILED": "Chrome failed to start",
+      "PARSE_ERROR": "Page parsing failed",
+      "NETWORK": "Network error",
+      "TIMEOUT": "Operation timed out",
+      "INTERNAL": "Internal error",
+      "SIDECAR_EXITED": "The crawler process exited",
+      "BOSS_ACCOUNT_MISMATCH": "The logged-in account differs from the one bound to this direction",
+      "STOP_TIMEOUT": "Stop timed out; the crawler process was forcibly terminated"
+    },
+    "stop": "Stop",
+    "stopHint": "Stop the current task (jobs already stored are kept)",
+    "stopFailed": "Stop failed: {{message}}",
+    "logs": "Logs {{n}}",
+    "noLogs": "No log output yet"
+  },
   "chat": {
     "placeholder": "Type a message. Enter to send, Shift+Enter for a new line",
     "placeholderNoModel": "No model configured yet — finish setup in Settings first",

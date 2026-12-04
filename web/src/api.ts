@@ -17,7 +17,13 @@ import type {
   Project,
   ProviderUpsertBody,
   ProviderView,
+  TaskCurrentResponse,
+  TaskEventsResponse,
+  TaskLogsResponse,
+  TaskView,
   Ticket,
+  StopOutcome,
+  LoginStateView,
 } from './types';
 
 export class ApiError extends Error {
@@ -144,4 +150,18 @@ export const api = {
   audit: {
     list: (limit = 100) => request<{ items: AuditItem[] }>(`/api/audit${buildQuery({ limit })}`).then((r) => r.items),
   },
+
+  // 任务（ARCH §9.2「任务」）；WS `/ws/tasks` 见 hooks/useTaskStream.ts
+  tasks: {
+    current: () => request<TaskCurrentResponse>('/api/tasks/current'),
+    get: (id: number) => request<TaskView>(`/api/tasks/${id}`),
+    events: (since: number) => request<TaskEventsResponse>(`/api/tasks/events${buildQuery({ since })}`),
+    /** `limit` 服务端上限 2000（环形缓冲大小）。 */
+    logs: (id: number, since = 0, limit = 2000) => request<TaskLogsResponse>(`/api/tasks/${id}/logs${buildQuery({ since, limit })}`),
+    /** 终态幂等 200；指定 id 不存在 404；运行中的是别的任务 409 `TASK_RUNNING`。 */
+    stop: (id: number) => request<StopOutcome>(`/api/tasks/${id}/stop`, { method: 'POST' }),
+  },
+
+  /** 方向登录状态；未选择方向 404。 */
+  loginState: (projectId?: number) => request<LoginStateView>(`/api/login-state${buildQuery({ project_id: projectId })}`),
 };

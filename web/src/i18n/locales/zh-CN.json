@@ -58,6 +58,48 @@
     "deleteConfirm": "确认删除",
     "created": "已新建会话"
   },
+  "task": {
+    "kind": { "login": "登录 BOSS 直聘", "collection": "采集岗位", "processPartial": "断点续采" },
+    "status": { "queued": "排队中", "running": "运行中", "stopping": "停止中", "stopped": "已停止", "done": "已完成", "failed": "失败" },
+    "belongsTo": "任务属于：{{name}}",
+    "queued": "等待浏览器锁…",
+    "login": {
+      "waiting": "请在弹出的 Chrome 中完成登录（10 分钟内有效）",
+      "stopped": "登录已取消",
+      "done": "登录成功，Cookie 到期 {{expires}}"
+    },
+    "collect": {
+      "preparing": "正在打开 BOSS 直聘…",
+      "progress": "关键词 {{keyword}} · 城市 {{city}} · 已采集 {{collected}} · 新增 {{added}}",
+      "done": "采集完成：已采集 {{collected}} · 新增 {{added}} · 入库 {{inserted}} · 更新 {{updated}} · 拒绝 {{rejected}}",
+      "stopped": "已停止：已采集 {{collected}} · 新增 {{added}} · 入库 {{inserted}} · 更新 {{updated}} · 拒绝 {{rejected}}"
+    },
+    "partial": {
+      "running": "正在处理上次未入库的岗位，待补详情 {{pending}} 个",
+      "done": "断点续采完成：回传 {{collected}} · 新增 {{added}} · 入库 {{inserted}} · 更新 {{updated}}",
+      "doneWithRemaining": "本次回传 {{collected}} · 新增 {{added}} · 入库 {{inserted}}；仍有 {{remaining}} 个岗位待补详情，可再次续采",
+      "stopped": "已停止：回传 {{collected}} · 新增 {{added}} · 入库 {{inserted}}"
+    },
+    "error": {
+      "TASK_ORPHANED": "应用重启，任务已终止",
+      "LOGIN_TIMEOUT": "10 分钟内未完成登录",
+      "COOKIE_EXPIRED": "登录已失效，请重新登录 BOSS 直聘",
+      "VERIFY_PAGE": "触发安全验证，任务已暂停；请在浏览器中手动完成验证后重试",
+      "CHROME_LAUNCH_FAILED": "Chrome 启动失败",
+      "PARSE_ERROR": "页面解析失败",
+      "NETWORK": "网络错误",
+      "TIMEOUT": "操作超时",
+      "INTERNAL": "内部错误",
+      "SIDECAR_EXITED": "采集进程已退出",
+      "BOSS_ACCOUNT_MISMATCH": "登录账号与该方向已绑定的账号不一致",
+      "STOP_TIMEOUT": "停止超时，已强制结束采集进程"
+    },
+    "stop": "停止",
+    "stopHint": "停止当前任务（已入库的岗位保留）",
+    "stopFailed": "停止失败：{{message}}",
+    "logs": "日志 {{n}}",
+    "noLogs": "暂无日志"
+  },
   "chat": {
     "placeholder": "输入消息，Enter 发送，Shift+Enter 换行",
     "placeholderNoModel": "尚未配置模型，请先到设置页完成配置",

@@ -1,5 +1,6 @@
-// 应用外壳：侧栏（品牌 / 导航 / 方向切换 / 会话列表 / 日志入口）+ 页面区域 + 全局提示。
-// 数据钩子在此提升：方向决定 WS 绑定（?project_id=），设置决定主题与语言。
+// 应用外壳：侧栏（品牌 / 导航 / 方向切换 / 会话列表 / 日志入口）+ 页面区域 + 任务面板 + 全局提示。
+// 数据钩子在此提升：方向决定 Agent WS 绑定（?project_id=），设置决定主题与语言；
+// 任务流 `/ws/tasks` 是全局通道，切方向不重连（AC-02-10）。
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -7,9 +8,11 @@ import { Briefcase, CalendarDays, FileText, FolderOpen, MessageSquare, Settings 
 import type { LucideIcon } from 'lucide-react';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SessionList } from './components/SessionList';
+import { TaskPanel } from './components/TaskPanel';
 import { useAgentStream } from './hooks/useAgentStream';
 import { useProjects } from './hooks/useProjects';
 import { useSettings } from './hooks/useSettings';
+import { useTaskStream } from './hooks/useTaskStream';
 import { Chat } from './pages/Chat';
 import { Interviews } from './pages/Interviews';
 import { Jobs } from './pages/Jobs';
@@ -38,6 +41,7 @@ export function App() {
   const projects = useProjects();
   const settings = useSettings();
   const stream = useAgentStream(projects.projectId);
+  const tasks = useTaskStream(projects.projectId);
 
   const onNotice = useCallback((text: string) => setNotice({ id: Date.now(), text }), []);
 
@@ -112,6 +116,7 @@ export function App() {
           {page === 'resume' ? <Resume /> : null}
           {page === 'interviews' ? <Interviews /> : null}
         </div>
+        <TaskPanel stream={tasks} projectId={projects.projectId} />
       </main>
 
       {notice ? (

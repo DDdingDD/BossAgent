@@ -286,6 +286,154 @@ export interface AgentDiagnostics {
   raw_state?: Record<string, unknown>;
 }
 
+/* ---------- 任务（登录 / 采集 / 断点续采）：ARCH §8.2、§9.2「任务」、§9.3 `/ws/tasks` ---------- */
+
+export type TaskKind = 'login' | 'collection' | string;
+export type TaskStatus = 'queued' | 'running' | 'stopping' | 'stopped' | 'done' | 'failed';
+
+/** 采集进度（登录任务全为 0）：`collected / added` 沿用 sidecar 口径，`inserted / updated / rejected` 为入库结果。 */
+export interface TaskProgress {
+  keyword_index: number;
+  keyword_total: number;
+  city_index: number;
+  city_total: number;
+  collected: number;
+  added: number;
+  inserted: number;
+  updated: number;
+  rejected: number;
+  scrolls: number;
+}
+
+/** 采集 / 断点续采任务的 `params`（`mode: "process_partial"` 为断点续采）；登录任务只有 `port / reuse_instance`。 */
+export interface TaskParams {
+  mode?: string;
+  port?: number;
+  reuse_instance?: boolean;
+  keywords?: string[];
+  cities?: string[];
+  filters?: Record<string, unknown>;
+  limits?: { new_job_target?: number; max_jobs?: number; max_scrolls?: number };
+  existing_jobs?: number;
+  file?: string;
+  pending_details?: number;
+  [key: string]: unknown;
+}
+
+/** 终态统计：采集含 `stopped / ingest`，断点续采另有 `partial_file / pending_details`，登录只有账号与 Cookie 到期（无 Cookie 值）。 */
+export interface TaskStats {
+  collected?: number;
+  added?: number;
+  detail_fetched?: number;
+  stopped?: boolean;
+  ingest?: { received?: number; accepted?: number; rejected?: number; inserted?: number; updated?: number; refreshed?: number };
+  partial_file?: string | null;
+  pending_details?: number | null;
+  account_id?: number | null;
+  cookie_names?: string[];
+  cookie_expires_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface TaskView {
+  id: number;
+  project_id: number;
+  project_name: string;
+  kind: TaskKind;
+  status: TaskStatus;
+  params: TaskParams;
+  progress: TaskProgress;
+  stats: TaskStats | null;
+  /** 终态失败码：`TASK_ORPHANED · LOGIN_TIMEOUT · COOKIE_EXPIRED · VERIFY_PAGE · … · STOP_TIMEOUT`。 */
+  error_code: string | null;
+  error_message: string | null;
+  /** 相对 HOME 的日志文件路径。 */
+  log_path: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface LogLine {
+  /** 行号，任务内从 1 递增；补偿与 REST 增量都按它去重 / 续读。 */
+  n: number;
+  ts: string;
+  level: string;
+  message: string;
+  keyword?: string | null;
+  city?: string | null;
+}
+
+/** `/ws/tasks` 信封：`seq` 为全局任务序号（不与 Agent seq 混用）；全局事件（快照 / 锁释放）的 `task_id / project_id` 可为 null。 */
+export interface TaskEnvelope {
+  seq: number;
+  task_id: number | null;
+  project_id: number | null;
+  kind: 'task.snapshot' | 'task.update' | 'task.log' | 'browser_lock.released' | string;
+  status: TaskStatus | null;
+  ts: string;
+  payload: unknown;
+}
+
+/** 首帧 / `Lagged` 时的快照；信封 `seq` = `latest_seq`。空闲时 `current` 为 null。 */
+export interface TaskSnapshot {
+  current: TaskView | null;
+  latest_seq: number;
+  /** 服务端当前方向的登录状态；未选择方向为 null。 */
+  login_state: LoginStateView | null;
+  /** 订阅方落后时附带：丢弃的事件数与 `hint: "resync"`。 */
+  lagged?: number;
+  hint?: string;
+}
+
+/** 本应用登记的 Chrome 实例（不含任何 Cookie）。 */
+export interface BrowserView {
+  port: number;
+  pid: number;
+  project_id: number;
+  running: boolean;
+}
+
+export type LoginStatus = 'available' | 'refresh_recommended' | 'expired' | 'missing' | string;
+
+/** 方向登录状态（PRD F-09-03）。 */
+export interface LoginStateView {
+  project_id: number;
+  status: LoginStatus;
+  account_id: number | null;
+  account_bound: boolean;
+  cookie_expires_at: string | null;
+  cookie_in_memory: boolean;
+  can_collect: boolean;
+  message: string;
+  browser: BrowserView | null;
+}
+
+export interface TaskCurrentResponse {
+  task: TaskView | null;
+  latest_seq: number;
+  login_state: LoginStateView | null;
+}
+
+/** `events_complete=false`：更早事件已淘汰，须以 `current` + 日志接口校准（ARCH §9.3）。 */
+export interface TaskEventsResponse {
+  since: number;
+  latest_seq: number;
+  events: TaskEnvelope[];
+  events_complete: boolean;
+}
+
+export interface TaskLogsResponse {
+  task_id: number;
+  lines: LogLine[];
+  next_since: number;
+  eof: boolean;
+}
+
+export interface StopOutcome {
+  stopping: boolean;
+  task: TaskView | null;
+}
+
 /* ---------- 桌面桥接（preload.cjs） ---------- */
 
 export interface DesktopSettings {
