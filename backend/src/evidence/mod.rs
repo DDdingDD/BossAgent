@@ -279,7 +279,8 @@ fn binding_error(ids: &[i64], rows: &[EvidenceItem]) -> Option<AppError> {
             json!({ "profile_item_ids": missing, "reason": "other_project" }),
         ));
     }
-    let unconfirmed: Vec<i64> = rows.iter().filter(|r| r.status != CONFIRMED).map(|r| r.id).collect();
+    // `rows` 是整份简历所有绑定的并集：只看这一块（这一条建议）自己引用的档案项
+    let unconfirmed: Vec<i64> = ids.iter().filter(|id| rows.iter().any(|r| r.id == **id && r.status != CONFIRMED)).copied().collect();
     if !unconfirmed.is_empty() {
         return Some(evidence(
             ErrorCode::EvidenceNotConfirmed,
@@ -1149,6 +1150,11 @@ mod tests {
         assert_eq!((code(&err), err.details["reason"].as_str()), (ErrorCode::EvidenceNotConfirmed, Some("not_confirmed")));
         assert_eq!(code(&validate_content_blocks(&[block("exp", "experience", "在某公司任职", &[8], None)], &confirmed(&[]), &ctx, None).unwrap_err()), ErrorCode::EvidenceCrossProject);
         validate_content_blocks(&[block("exp", "experience", "在某公司任职", &[7], None)], &confirmed(&[7]), &ctx, None).unwrap();
+        // 未确认的档案项只归咎于引用它的那一块：绑定已确认项的块不被别的块牵连，错误里也只列出该块自己的绑定
+        let mixed = vec![block("a", "skill", "熟悉 Rust", &[7], None), block("b", "skill", "熟悉 Kafka", &[9], None)];
+        let lookup = MapLookup(vec![item(7, "confirmed"), item(9, "pending")]);
+        let err = validate_content_blocks(&mixed, &lookup, &ctx, None).unwrap_err();
+        assert_eq!((code(&err), err.details["block_id"].as_str(), err.details["profile_item_ids"].clone()), (ErrorCode::EvidenceNotConfirmed, Some("b"), json!([9])));
 
         // 形状：空列表、重复 / 非法 block_id、未知类型、空文本、控制字符
         let lookup = confirmed(&[7]);
