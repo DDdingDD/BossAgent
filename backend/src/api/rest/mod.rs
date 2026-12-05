@@ -12,7 +12,9 @@ pub mod projects;
 pub mod resumes;
 pub mod sessions;
 pub mod settings;
+pub mod suggestions;
 pub mod system;
+pub mod tailored;
 pub mod tasks;
 
 use axum::extract::rejection::JsonRejection;
@@ -35,6 +37,8 @@ pub fn router() -> Router<AppState> {
         .merge(candidates::router())
         .merge(resumes::router())
         .merge(profile::router())
+        .merge(suggestions::router())
+        .merge(tailored::router())
         .merge(audit::router())
         .merge(settings::router())
         .merge(confirmations::router())
@@ -108,7 +112,7 @@ pub fn query_project_id(q: &Value) -> Result<Option<i64>, AppError> {
 }
 
 /// `?project_id=`：缺省 → 当前方向（未选择方向 → 404）；给了则必须是正整数且方向存在。
-/// 方向级 REST（岗位 / 候选 / 简历 / 档案）共用，范围永远由此决定而非请求体。
+/// 方向级 REST（岗位 / 候选 / 简历 / 建议 / 定制简历 / 档案）共用，范围永远由此决定而非请求体。
 pub async fn scope_project(state: &AppState, q: &Value) -> Result<Project, AppError> {
     match query_project_id(q)? {
         Some(id) => state.require_project(id).await,
@@ -131,5 +135,48 @@ impl<S: Send + Sync> FromRequestParts<S> for Id {
             Ok(_) => Err(AppError::validation("id 必须是正整数").into_response()),
             Err(e) => Err(AppError::validation(e.body_text()).into_response()),
         }
+    }
+}
+
+/// 路径里的两个正整数 `(id, item_id)`（如 `/suggestions/{id}/items/{item_id}/rebind`）。axum 的 `Path` 一次取走全部
+/// 路径段，所以两个参数必须由同一个提取器解析；`item_id` 须在 `i32` 范围内。非法值 → 400 VALIDATION。
+pub struct ItemPath(pub i64, pub i32);
+
+impl<S: Send + Sync> FromRequestParts<S> for ItemPath {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match AxumPath::<(i64, i64)>::from_request_parts(parts, state).await {
+            Ok(AxumPath((id, _))) if id <= 0 => Err(AppError::validation("id 必须是正整数").into_response()),
+            Ok(AxumPath((id, item_id))) if item_id > 0 && item_id <= i32::MAX as i64 => Ok(Self(id, item_id as i32)),
+            Ok(_) => Err(AppError::validation("item_id 必须是正整数").into_response()),
+            Err(e) => Err(AppError::validation(e.body_text()).into_response()),
+        }
+    }
+}
+
+/// `?job_id=` / 其他可选的正整数过滤参数：缺省不过滤；给了则必须是正整数（否则 400 VALIDATION）。
+pub fn optional_positive_query(q: &Value, key: &str) -> Result<Option<i64>, AppError> {
+    match q.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => query_i64(v)
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| AppError::validation(format!("{key} 必须是正整数"))),
+    }
+}
+
+/// 请求体里的正整数 `revision`（数字或数字字符串；写接口的乐观并发版本号）；缺失 / 非法 → 400 VALIDATION。
+pub fn body_revision(body: &Value) -> Result<i32, AppError> {
+    let invalid = || AppError::validation("revision 必须是正整数").with_details(json!({ "field": "revision", "reason": "invalid" }));
+    match body.get("revision") {
+        Some(v) => query_i64(v)
+            .filter(|n| *n > 0)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(invalid),
+        None => Err(invalid()),
     }
 }

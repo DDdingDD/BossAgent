@@ -177,13 +177,17 @@ pub fn parse_save_input(params: &Value) -> Result<SaveInput, AppError> {
     let suggestion_revision = i32::try_from(positive_param(obj, "suggestion_revision")?)
         .map_err(|_| param_error("suggestion_revision", "suggestion_revision 必须是正整数"))?;
     let expected_revision = optional_positive_param(obj, "expected_revision")?;
-    let blocks = obj
-        .get("content_blocks")
+    let blocks = parse_content_blocks(obj.get("content_blocks"))?;
+    Ok(SaveInput { job_id, suggestion_id, suggestion_revision, blocks, expected_revision })
+}
+
+/// 解析 `content_blocks` 参数（MCP 保存与 REST `PUT /tailored/:id` 共用）；格式问题在此报错，证据是否充分由保存时把关。
+pub fn parse_content_blocks(v: Option<&Value>) -> Result<Vec<ContentBlock>, AppError> {
+    let blocks = v
         .filter(|v| !v.is_null())
         .and_then(Value::as_array)
         .ok_or_else(|| AppError::validation("content_blocks 必须是数组").with_details(json!({ "field": "content_blocks", "reason": "invalid" })))?;
-    let blocks = blocks.iter().map(ContentBlock::from_json).collect::<Result<Vec<_>, _>>()?;
-    Ok(SaveInput { job_id, suggestion_id, suggestion_revision, blocks, expected_revision })
+    blocks.iter().map(ContentBlock::from_json).collect()
 }
 
 /// 保存预览：全部校验通过后的样子（不写库、不写文件）。

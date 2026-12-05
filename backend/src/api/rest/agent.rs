@@ -1,5 +1,5 @@
-//! Agent REST（ARCH §9.2、§9.3；F-04-04 / 06 / 07 / 08 / 11）：状态快照（含 `since` 补偿）、prompt / abort / restart、
-//! 消息与斜杠命令、模型选择、provider 配置（设置页表单需要，ARCH 未定义——M0 收尾回写 §9.2）。
+//! Agent REST（ARCH §9.2、§9.3；F-04-04 / 06 / 07 / 08 / 11）：状态快照（含 `since` 补偿）、prompt / abort / restart
+//! （`pinned_job_id` 固定岗位：须属于 Agent 当前方向）、消息与斜杠命令、模型选择、provider 配置（设置页表单需要，ARCH 未定义——M0 收尾回写 §9.2）。
 //!
 //! 全部位于运行时令牌层之下；响应绝不包含 API Key（provider 只回 `api_key_set` 与掩码，ADR-021）。
 
@@ -13,6 +13,7 @@ use super::{ok, query_project_id, query_u64, JsonBody};
 use crate::agent::{models, PiManager};
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::storage::repos::jobs::JobRepo;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -56,18 +57,29 @@ async fn get_state(State(state): State<AppState>, Query(q): Query<Value>) -> Res
 struct PromptBody {
     #[serde(default)]
     message: String,
-    /// F-04-08：固定到某个岗位；M0 仅记录，不改变行为。
+    /// F-04-08：把这一轮对话固定到某个岗位。岗位必须属于 Agent 当前方向，否则 404 且不下发。
     #[serde(default)]
     pinned_job_id: Option<i64>,
 }
 
 async fn prompt(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
     let body: PromptBody = serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
-    let disposition = state.pi.prompt(&state, &body.message).await?;
-    if body.pinned_job_id.is_some() {
-        tracing::debug!(job = ?body.pinned_job_id, "pinned_job_id accepted (no-op in M0)");
+    if let Some(job_id) = body.pinned_job_id {
+        check_pinned_job(&state, job_id).await?;
     }
+    let disposition = state.pi.prompt(&state, &body.message).await?;
     Ok(ok(json!({ "disposition": disposition })))
+}
+
+/// 固定岗位须属于 Agent 当前方向（`JobRepo::get` 不按方向过滤，这里显式比对 `project_id`）；
+/// 他方向的岗位与不存在的岗位同样报 404，不区分。
+async fn check_pinned_job(state: &AppState, job_id: i64) -> Result<(), AppError> {
+    let project_id = state.pi.snapshot().project_id;
+    state
+        .db
+        .with_conn(move |c| Ok(JobRepo::get(c, job_id)?.filter(|job| Some(job.project_id) == project_id).map(|_| ())))
+        .await?
+        .ok_or_else(|| AppError::not_found("岗位不存在"))
 }
 
 async fn abort(State(state): State<AppState>) -> Result<Json<Value>, AppError> {

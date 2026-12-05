@@ -1,8 +1,8 @@
 //! Agent / 会话 / 停止 REST 与 health（ARCH §9.2、§9.3、§12.2；验证项 #10）：用 mock Pi 走真实进程。
 //!
 //! 覆盖：状态快照 + `since` 补偿、NoModel 门控（400 + 指引）、模型清单 / 选择、provider 配置（脱敏、写 models.json、
-//! 重启生效）、消息 / 斜杠命令、abort / restart、会话列表 / 新建 / 重命名 / 删除 / 切换。
-//! 应用关闭端点见 `tests/shutdown.rs`。
+//! 重启生效）、消息 / 斜杠命令、abort / restart、prompt 固定岗位的方向校验（F-04-08）、
+//! 会话列表 / 新建 / 重命名 / 删除 / 切换。应用关闭端点见 `tests/shutdown.rs`。
 
 mod common;
 
@@ -10,7 +10,12 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use bossagent_backend::agent::{models, PiStatus};
+use bossagent_backend::jobs::normalize::normalize;
+use bossagent_backend::state::AppState;
+use bossagent_backend::storage::repos::jobs::JobRepo;
+use bossagent_backend::tasks::sidecar::{Brand, Hr, JobItem, LiveStatus};
 use bossagent_backend::test_support::{app, body_json, headers, json_request, oneshot, request};
+use bossagent_backend::util::now_iso;
 use common::*;
 use serde_json::{json, Value};
 
@@ -72,6 +77,39 @@ async fn wait_started(state: &bossagent_backend::state::AppState, before: i64) {
     // 审计在状态发布之后写入；NoModel 也是本轮启动成功的终态。
     let snap = state.pi.snapshot();
     assert!(matches!(snap.status, PiStatus::Ready | PiStatus::NoModel), "启动后状态应为 Ready/NoModel：{:?}，error={:?}", snap.status, snap.error);
+}
+
+/// 入库一条最简合法岗位（真实 normalize），返回行 id。
+async fn seed_job(state: &AppState, project_id: i64, boss_id: &str, title: &str) -> i64 {
+    let item = JobItem {
+        boss_job_id: boss_id.into(),
+        encrypt_job_id: format!("e-{boss_id}"),
+        title: title.into(),
+        company: "某公司".into(),
+        city: "上海".into(),
+        district: "浦东新区".into(),
+        salary: "15-25K".into(),
+        exp: "3-5年".into(),
+        edu: "本科".into(),
+        desc: "岗".repeat(120),
+        url: format!("https://www.zhipin.com/job_detail/e-{boss_id}.html"),
+        security_id: format!("s-{boss_id}"),
+        skills: vec!["Rust".into()],
+        welfare: vec![],
+        brand: Brand { industry: "互联网".into(), scale: "100-499人".into(), stage: "不需要融资".into() },
+        hr: Hr { name: "王女士".into(), title: "HR".into() },
+        live_status: LiveStatus::Open,
+        raw: json!({}),
+    };
+    let job = normalize(&item, &Default::default(), None).unwrap();
+    state.db.with_conn(move |c| JobRepo::upsert_batch(c, project_id, &[job], &now_iso())).await.unwrap();
+    let boss_id = boss_id.to_owned();
+    state.db.with_conn(move |c| JobRepo::get_by_boss_id(c, project_id, &boss_id)).await.unwrap().unwrap().id
+}
+
+async fn message_count(state: &AppState) -> usize {
+    let (_, body) = get(state, "/api/agent/messages").await;
+    body["data"]["messages"].as_array().map(|m| m.len()).unwrap_or(0)
 }
 
 #[tokio::test]
@@ -236,7 +274,7 @@ async fn no_model_gate_models_and_provider_configuration() {
         let state = state.clone();
         async move { collect_until_settled(&state).await }
     });
-    let (status, body) = call(&state, Method::POST, "/api/agent/prompt", Some(&json!({ "message": "hello", "pinned_job_id": 7 }))).await;
+    let (status, body) = call(&state, Method::POST, "/api/agent/prompt", Some(&json!({ "message": "hello" }))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["disposition"], json!("started"));
     collector.await.expect("collector");
@@ -269,6 +307,44 @@ async fn no_model_gate_models_and_provider_configuration() {
     assert_eq!(status, StatusCode::OK);
     assert!(models::read_raw(&state.paths).unwrap()["providers"].get("my-proxy").is_none());
     wait_started(&state, n4).await;
+}
+
+#[tokio::test]
+async fn pinned_job_must_belong_to_agent_project() {
+    if skip_without_node() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = mock_state(dir.path(), "ready").await;
+    let a = project(&state, "方向A").await;
+    let b = project(&state, "方向B").await;
+    state.pi.start_current(&state).await.unwrap();
+    wait_status(&state, PiStatus::Ready).await;
+    let (job_a, job_b) = (seed_job(&state, a.id, "j-1", "Rust 开发").await, seed_job(&state, b.id, "j-2", "前端开发").await);
+    assert_eq!(state.pi.snapshot().project_id, Some(a.id));
+
+    // 他方向的岗位 / 不存在的岗位 → 同样 404（不区分），且不下发；非整数 → 400
+    for pinned in [job_b, 99999, 0] {
+        let (status, body) = call(&state, Method::POST, "/api/agent/prompt", Some(&json!({ "message": "hello", "pinned_job_id": pinned }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "pinned_job_id={pinned}: {body}");
+        assert_eq!(body["code"], json!("NOT_FOUND"));
+    }
+    for body in [json!({ "message": "hello", "pinned_job_id": "abc" }), json!({ "message": "hello", "pinned_job_id": 1.5 })] {
+        let (status, out) = call(&state, Method::POST, "/api/agent/prompt", Some(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {out}");
+    }
+    assert_eq!(message_count(&state).await, 0, "被拒的 prompt 不下发");
+
+    // 本方向的岗位 → 正常下发并完成一轮
+    let collector = tokio::spawn({
+        let state = state.clone();
+        async move { collect_until_settled(&state).await }
+    });
+    let (status, body) = call(&state, Method::POST, "/api/agent/prompt", Some(&json!({ "message": "hello", "pinned_job_id": job_a }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["disposition"], json!("started"));
+    collector.await.expect("collector");
+    assert_eq!(message_count(&state).await, 2);
 }
 
 #[tokio::test]
