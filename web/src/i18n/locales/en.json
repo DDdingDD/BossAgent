@@ -188,7 +188,15 @@
       "welfare": "Benefits",
       "viewOnBoss": "View on BOSS Zhipin",
       "assessment": "Agent assessment",
-      "candidate": "Candidate"
+      "candidate": "Candidate",
+      "agent": "Agent",
+      "discuss": "Discuss with Agent",
+      "tailor": "Tailor resume",
+      "tailorHint": "Pins the job to the chat and pre-fills the tailor-resume command (edit before sending): the Agent first drafts suggestions from the JD; the resume is generated after your review",
+      "tailorPrompt": "Use the tailor-resume skill to draft resume suggestions for this job (flow A); I will generate the tailored resume after reviewing them.",
+      "review": "Review suggestions",
+      "tailored": "Tailored resumes",
+      "tailoredEmpty": "No tailored resume for this job yet"
     },
     "candidate": {
       "add": "Add to candidates",
@@ -304,7 +312,7 @@
   "resume": {
     "title": "Resume & profile",
     "noProject": "Select or create a track on the left first.",
-    "tabs": { "profile": "Profile", "review": "Review suggestions" },
+    "tabs": { "profile": "Profile", "review": "Review suggestions", "tailored": "Tailored resumes" },
     "parse": {
       "start": "Parse resume",
       "startHint": "Send /skill:resume-match to the Agent to parse the latest resume",
@@ -501,6 +509,80 @@
       "generateNoApproved": "Accept at least one suggestion before generating the tailored resume",
       "generateSent": "Asked the Agent to tailor the resume for \"{{job}}\"; review and confirm in the chat page",
       "generateUnaccepted": "The Agent did not accept the request ({{disposition}}); send /skill:tailor-resume in the chat page"
+    },
+    "tailored": {
+      "listTitle": "Tailored resumes",
+      "empty": "No tailored resumes yet",
+      "emptyDetail": "Click \"Tailor resume\" in a job drawer; resumes the Agent generates from accepted suggestions appear here for final edits.",
+      "loadFailed": "Failed to load tailored resumes: {{message}}",
+      "missing": "This tailored resume does not exist (it may have been deleted)",
+      "revisionChanged": "This resume was saved elsewhere; your unsaved changes were discarded",
+      "revision": "Revision {{n}}",
+      "blocks": "{{n}} blocks",
+      "updatedAt": "Updated {{time}}",
+      "backToJob": "Back to job",
+      "backToJobHint": "Open this job in the job library",
+      "openFolder": "Show in folder",
+      "openFolderHint": "Open {{folder}} in the file manager",
+      "openFolderFailed": "Failed to open the folder: {{message}}",
+      "showSuggestions": "View suggestions",
+      "showSuggestionsHint": "Open the suggestion review for this job",
+      "previewTitle": "Preview",
+      "previewHint": "Matches the saved Markdown",
+      "previewEmpty": "No content blocks",
+      "kindLabel": "Block type",
+      "textLabel": "Text",
+      "textCount": "{{n}} / {{max}} characters",
+      "add": "Add block",
+      "remove": "Remove",
+      "moveUp": "Move up",
+      "moveDown": "Move down",
+      "bind": "Bind",
+      "bindTitle": "Bind profile items · {{id}}",
+      "bindHint": "Only confirmed profile items can be bound; factual blocks need at least 1 and at most 20",
+      "bindAction": "Bind {{n}} items",
+      "sourceHint": "From suggestion {{ref}} (accepted with unchanged text; editing the text requires binding profile items instead)",
+      "converted": "The text of a suggestion-sourced block was edited: it is now a profile-bound block, so bind confirmed profile items",
+      "flagged": "The server rejected this block; fix it as hinted and retry",
+      "unbound": "No profile items bound",
+      "noEvidence": "No evidence needed",
+      "dirty": "Unsaved changes",
+      "clean": "Saved",
+      "saved": "Saved revision {{revision}}",
+      "savedNotice": "Tailored resume {{name}} generated for \"{{job}}\"",
+      "saveFailed": "Save failed: {{message}}",
+      "kind": {
+        "experience": "Experience",
+        "project": "Project",
+        "achievement": "Achievement",
+        "skill": "Skills",
+        "education": "Education",
+        "cert": "Certification",
+        "basic_info": "Basic info",
+        "heading": "Heading",
+        "text": "Text",
+        "layout": "Layout"
+      },
+      "issue": {
+        "blocks_empty": "At least one content block is required",
+        "blocks_too_many": "At most 200 content blocks are allowed",
+        "block_id_invalid": "Block ids may contain letters, digits, underscores and hyphens only (max 40 characters)",
+        "block_id_duplicate": "Duplicate block id",
+        "kind_unknown": "Unknown block type",
+        "text_empty": "Text must not be empty",
+        "text_too_long": "Text must not exceed 4000 characters",
+        "text_control_chars": "Text must not contain control characters",
+        "bindings_too_many": "At most 20 profile items per block",
+        "no_binding": "Factual blocks need at least one confirmed profile item"
+      },
+      "error": {
+        "conflict": "The file was modified elsewhere: the latest version has been reloaded, redo your changes on it",
+        "no_binding": "A block lacks evidence: factual blocks must be bound to confirmed profile items",
+        "unknown_item": "The referenced suggestion item does not exist: the suggestions may have been regenerated, read them again",
+        "not_confirmed": "Evidence is not confirmed: bound profile items must be confirmed, and suggestions must be accepted with unchanged text",
+        "stale": "Evidence is stale: the suggestion revision or text changed, read it again before saving",
+        "cross_project": "The evidence does not belong to the current project"
+      }
     }
   },
   "chat": {
@@ -540,7 +622,12 @@
     "approvedNotifyFailed": "Failed to send the approval notification: {{message}}. The ticket remains approved; click “Retry notification” when the agent is ready.",
     "rejectedWaitFailed": "The rejection notification was not sent: {{reason}} The ticket is rejected and will not be retried automatically.",
     "rejectedNotifyFailed": "Failed to send the rejection notification: {{message}}. The ticket is rejected and will not be retried automatically.",
-    "sourceMissing": "The source message cannot be located: its session may have been deleted"
+    "sourceMissing": "The source message cannot be located: its session may have been deleted",
+    "pinnedLabel": "Pinned job",
+    "pinnedHint": "Every message you send ends with this job so the Agent answers in its context",
+    "pinnedTag": "Pinned job: {{label}}",
+    "unpin": "Unpin",
+    "pinnedGone": "The pinned job does not belong to the current project; it was unpinned"
   },
   "tool": {
     "running": "Running",
@@ -552,6 +639,7 @@
     "needsConfirmation": "Runs only after you confirm",
     "truncated": "Content exceeds 20 KB and has been truncated.",
     "openReview": "Review",
+    "openTailored": "Open tailored resume",
     "summary": {
       "upsertDone": "Parse resume → {{n}} profile items filed for review",
       "confirmDone": "Confirm profile items × {{n}}",

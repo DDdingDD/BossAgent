@@ -3,6 +3,7 @@
 // 节流刷新首页并校准已加载列表（mergeFresh），顶栏按原因显示最近一次更新（ARCH §5「UI 以 jobs.updated 提示评分已更新」）。
 // 顶栏入口（F-02-01/03/05）：登录态徽章 → LoginDialog；「采集配置」→ CollectionConfigForm；「启动采集」；
 // 最近一次采集留下断点快照时出现「继续处理未入库岗位」。「分析新增」（F-05-03）把提示预填到对话输入框，由用户发送。
+// 选中岗位提升到 App（M3）：定制简历编辑器「回到岗位」从别的页面打开这里的抽屉；抽屉里的入口交回 App 处理（固定岗位 / 建议审阅 / 定制简历）。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -33,7 +34,7 @@ import {
 } from '../jobs/jobsQuery';
 import type { JobsFilter } from '../jobs/jobsQuery';
 import { findPartialFile, startErrorKey } from '../collection/configForm';
-import type { JobCard, JobsFilterMeta, TaskView } from '../types';
+import type { JobBrief, JobCard, JobsFilterMeta, TaskView } from '../types';
 import { formatTime } from '../util';
 
 interface JobsProps {
@@ -47,6 +48,15 @@ interface JobsProps {
   onOpenChat: (text: string) => void;
   /** 抽屉里点击评估的 `[P-n]` 引用：切到档案页定位。 */
   onProfileRef: (id: number) => void;
+  /** 选中的岗位（App 级，定制简历编辑器「回到岗位」会从别的页面设置）。 */
+  selectedJobId: number | null;
+  onSelect: (id: number | null) => void;
+  /** 抽屉「与 Agent 讨论」/「生成定制简历」：把岗位固定到对话（后者同时预填 tailor-resume 技能命令）。 */
+  onDiscuss: (job: JobBrief, draft?: string) => void;
+  /** 抽屉「建议审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
+  onOpenReview: (jobId: number) => void;
+  /** 抽屉「定制简历」小节：切到「简历 → 定制简历」并选中该份。 */
+  onOpenTailored: (resumeId: number) => void;
 }
 
 /** 筛选变化后防抖，避免关键词每敲一键发一次请求。 */
@@ -76,7 +86,7 @@ const CHIP = 'rounded-full border border-border bg-canvas px-1.5 py-0 text-xs te
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
 const PRIMARY = 'inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-50';
 
-export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpenChat, onProfileRef }: JobsProps) {
+export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpenChat, onProfileRef, selectedJobId, onSelect, onDiscuss, onOpenReview, onOpenTailored }: JobsProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
   const current = projects.current;
@@ -89,7 +99,8 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const selectedId = selectedJobId;
+  const setSelectedId = onSelect;
   const [loginOpen, setLoginOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [starting, setStarting] = useState<'' | 'collect' | 'resume'>('');
@@ -146,11 +157,6 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
     const timer = window.setTimeout(() => setApplied(filter), FILTER_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [filter]);
-
-  // 切方向：关闭上一方向的详情抽屉
-  useEffect(() => {
-    setSelectedId(null);
-  }, [projectId]);
 
   // 首页列表：方向 / 生效筛选变化时重拉；校验失败时保留旧列表，由筛选栏提示
   useEffect(() => {
@@ -403,6 +409,9 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
             onViewed={markViewed}
             onNotice={onNotice}
             onProfileRef={onProfileRef}
+            onDiscuss={onDiscuss}
+            onOpenReview={onOpenReview}
+            onOpenTailored={onOpenTailored}
           />
         ) : null}
       </div>

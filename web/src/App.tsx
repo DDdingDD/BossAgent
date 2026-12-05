@@ -3,13 +3,15 @@
 // 任务流 `/ws/tasks` 是全局通道，切方向不重连（AC-02-10）。
 // 页面间交接状态也在此提升（每次只挂载当前页面）：岗位页「分析新增」→ 对话输入框草稿；
 // 对话 / 岗位抽屉点击 `[P-n]` → 档案页定位项；档案重评结果的全局提示；
-// M3：Agent 保存建议草案 / 工具卡片「去审阅」→ 简历页「建议审阅」选中岗位；档案卡片「查看来源消息」→ 切会话并定位工具卡片。
+// M3：Agent 保存建议草案 / 工具卡片「去审阅」→ 简历页「建议审阅」选中岗位；档案卡片「查看来源消息」→ 切会话并定位工具卡片；
+// 岗位抽屉 → 固定到对话的岗位（F-04-08，每条消息末尾追加引用行）；定制简历编辑器 ↔ 岗位抽屉 / 建议审阅双向入口。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Briefcase, CalendarDays, FileText, FolderOpen, MessageSquare, Settings as SettingsIcon, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { api, errorMessage } from './api';
+import type { PinnedJob } from './chat/pinned';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SessionList } from './components/SessionList';
 import { TaskPanel } from './components/TaskPanel';
@@ -25,7 +27,8 @@ import { Resume, type ResumeTab } from './pages/Resume';
 import { SettingsPage } from './pages/Settings';
 import { RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted, type PendingParse } from './profile/autoParse';
 import { savedSuggestionFromRun, type ConversationSource, type SavedSuggestion } from './resumes/suggestions';
-import type { ResumeView } from './types';
+import { savedTailoredFromRun } from './resumes/tailored';
+import type { JobBrief, ResumeView } from './types';
 
 type Page = 'chat' | 'settings' | 'jobs' | 'resume' | 'interviews';
 
@@ -113,17 +116,43 @@ export function App() {
   }, []);
   const onFocusHandled = useCallback(() => setFocusItemId(null), []);
 
-  // 建议审阅的选中岗位（M3）：工具卡片「去审阅」、Agent 保存草案成功 → 切到「建议审阅」；审阅页取到后即清空
+  // 建议审阅的选中岗位（M3）：工具卡片「去审阅」、Agent 保存草案成功、定制简历编辑器「查看建议」→ 切到「建议审阅」；审阅页取到后即清空
   const [reviewJobId, setReviewJobId] = useState<number | null>(null);
   const onReviewHandled = useCallback(() => setReviewJobId(null), []);
-  const openReview = useCallback((target: SavedSuggestion) => {
+  const openReviewByJob = useCallback((jobId: number) => {
     setResumeTab('review');
-    setReviewJobId(target.jobId);
+    setReviewJobId(jobId);
+    setPage('resume');
+  }, []);
+  const openReview = useCallback((target: SavedSuggestion) => openReviewByJob(target.jobId), [openReviewByJob]);
+
+  // 定制简历的选中目标（M3）：抽屉「定制简历」小节、工具卡片「打开」、Agent 保存成功 → 切到「定制简历」；编辑器取到后即清空
+  const [tailoredResumeId, setTailoredResumeId] = useState<number | null>(null);
+  const onTailoredHandled = useCallback(() => setTailoredResumeId(null), []);
+  const openTailored = useCallback((resumeId: number) => {
+    setResumeTab('tailored');
+    setTailoredResumeId(resumeId);
     setPage('resume');
   }, []);
 
-  // Agent 保存建议草案：只跟踪实时看到的运行（历史消息重放出来的不算）。
-  // 在聊天页 → 直接切到「建议审阅」；在其他页 → 只提示，由工具卡片「去审阅」进入
+  // 固定到对话的岗位（F-04-08）：抽屉「与 Agent 讨论」/「生成定制简历」→ 切到对话页；切方向即取消
+  const [pinnedJob, setPinnedJob] = useState<PinnedJob | null>(null);
+  const onUnpin = useCallback(() => setPinnedJob(null), []);
+  const pinJob = useCallback((job: JobBrief, draft?: string) => {
+    setPinnedJob(job);
+    setPage('chat');
+    if (draft !== undefined) setDraft(draft);
+  }, []);
+
+  // 岗位页选中的岗位提升到 App：定制简历编辑器「回到岗位」要能从别的页面打开该岗位的抽屉
+  const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
+  const backToJob = useCallback((jobId: number) => {
+    setSelectedJobId(jobId);
+    setPage('jobs');
+  }, []);
+
+  // Agent 保存建议草案 / 定制简历：只跟踪实时看到的运行（历史消息重放出来的不算）。
+  // 在聊天页 → 直接切到对应标签；在其他页 → 只提示，由工具卡片进入
   const toolRuns = stream.toolRuns;
   const liveRunsRef = useRef(new Set<string>());
   useEffect(() => {
@@ -133,15 +162,25 @@ export function App() {
         continue;
       }
       if (!liveRunsRef.current.delete(toolCallId)) continue;
-      const saved = savedSuggestionFromRun(run);
-      if (!saved) continue;
-      if (page === 'chat') {
-        openReview(saved);
-      } else {
-        onNotice(t('resume.review.savedNotice', { job: saved.job ? `${saved.job.title} · ${saved.job.company}` : `#${saved.jobId}` }));
+      const savedSuggestion = savedSuggestionFromRun(run);
+      if (savedSuggestion) {
+        if (page === 'chat') {
+          openReview(savedSuggestion);
+        } else {
+          onNotice(t('resume.review.savedNotice', { job: savedSuggestion.job ? `${savedSuggestion.job.title} · ${savedSuggestion.job.company}` : `#${savedSuggestion.jobId}` }));
+        }
+        continue;
+      }
+      const savedTailored = savedTailoredFromRun(run);
+      if (savedTailored) {
+        if (page === 'chat') {
+          openTailored(savedTailored.resumeId);
+        } else {
+          onNotice(t('resume.tailored.savedNotice', { job: savedTailored.job ? `${savedTailored.job.title} · ${savedTailored.job.company}` : `#${savedTailored.jobId}`, name: savedTailored.fileName }));
+        }
       }
     }
-  }, [toolRuns, page, openReview, onNotice, t]);
+  }, [toolRuns, page, openReview, openTailored, onNotice, t]);
 
   // 对话来源档案项的「查看来源消息」：先切到保存该建议的会话，再由对话页滚动并高亮对应工具卡片
   const [sourceJump, setSourceJump] = useState<ConversationSource | null>(null);
@@ -174,9 +213,12 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [sourceJump, onNotice, t]);
 
-  // 换方向：审阅目标与来源消息定位只对旧方向有意义
+  // 换方向：固定岗位 / 选中的岗位 / 审阅与编辑目标 / 来源消息定位都只对旧方向有意义
   useEffect(() => {
+    setPinnedJob(null);
+    setSelectedJobId(null);
     setReviewJobId(null);
+    setTailoredResumeId(null);
     setSourceJump(null);
   }, [projects.projectId]);
 
@@ -263,13 +305,29 @@ export function App() {
               onDraftConsumed={onDraftConsumed}
               onProfileRef={focusProfileItemId}
               onOpenReview={openReview}
+              onOpenTailored={openTailored}
+              pinnedJob={pinnedJob}
+              onUnpin={onUnpin}
               focusToolCallId={sourceJump?.toolCallId ?? null}
               onFocusHandled={onSourceHandled}
             />
           ) : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
           {page === 'jobs' ? (
-            <Jobs projects={projects} stream={stream} tasks={tasks} onNotice={onNotice} onOpenSettings={() => setPage('settings')} onOpenChat={openChatWith} onProfileRef={focusProfileItemId} />
+            <Jobs
+              projects={projects}
+              stream={stream}
+              tasks={tasks}
+              onNotice={onNotice}
+              onOpenSettings={() => setPage('settings')}
+              onOpenChat={openChatWith}
+              onProfileRef={focusProfileItemId}
+              selectedJobId={selectedJobId}
+              onSelect={setSelectedJobId}
+              onDiscuss={(job) => pinJob(job)}
+              onOpenReview={openReviewByJob}
+              onOpenTailored={openTailored}
+            />
           ) : null}
           {page === 'resume' ? (
             <Resume
@@ -286,6 +344,10 @@ export function App() {
               onFocusHandled={onFocusHandled}
               reviewJobId={reviewJobId}
               onReviewHandled={onReviewHandled}
+              tailoredResumeId={tailoredResumeId}
+              onTailoredHandled={onTailoredHandled}
+              onBackToJob={backToJob}
+              onOpenReview={openReviewByJob}
               onShowSourceMessage={(source) => void showSourceMessage(source)}
               onProfileRef={focusProfileItemId}
             />

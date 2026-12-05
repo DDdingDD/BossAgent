@@ -1,6 +1,6 @@
 // 工具调用卡片：tool_execution_* 驱动的状态 + BossAgent MCP 信封结果（含"需要确认"提示）。
-// 标题行下的一行摘要来自 agent/toolSummary.ts（M2 / M3 的简历 / 档案 / 候选 / 建议工具；其余工具不显示）。
-// `data-tool-call-id` 是「查看来源消息」的跳转锚点；保存建议草案成功后提供「去审阅」。
+// 标题行下的一行摘要来自 agent/toolSummary.ts（M2 / M3 的简历 / 档案 / 候选 / 建议 / 定制简历工具；其余工具不显示）。
+// `data-tool-call-id` 是「查看来源消息」的跳转锚点；保存建议草案成功后提供「去审阅」，保存定制简历成功后提供「打开定制简历」。
 
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -8,6 +8,7 @@ import { ArrowRight, Check, ChevronDown, LoaderCircle, ShieldAlert, X } from 'lu
 import { displayToolName, toolSummary } from '../agent/toolSummary';
 import type { ToolRun } from '../hooks/useAgentStream';
 import { savedSuggestionFromRun, type SavedSuggestion } from '../resumes/suggestions';
+import { savedTailoredFromRun } from '../resumes/tailored';
 import { prettyJson } from '../util';
 
 const DISPLAY_LIMIT_BYTES = 20 * 1024;
@@ -31,9 +32,11 @@ interface ToolCardProps {
   highlighted?: boolean;
   /** 保存建议草案成功 →「去审阅」。 */
   onOpenReview?: (target: SavedSuggestion) => void;
+  /** 保存定制简历成功 →「打开定制简历」。 */
+  onOpenTailored?: (resumeId: number) => void;
 }
 
-export function ToolCard({ run, name, args, highlighted, onOpenReview }: ToolCardProps) {
+export function ToolCard({ run, name, args, highlighted, onOpenReview, onOpenTailored }: ToolCardProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const rawName = run?.toolName ?? name ?? '';
@@ -48,6 +51,7 @@ export function ToolCard({ run, name, args, highlighted, onOpenReview }: ToolCar
   const resultDisplay = truncateForDisplay(resultText);
   const argsDisplay = truncateForDisplay(prettyJson(run?.args ?? args));
   const saved = onOpenReview ? savedSuggestionFromRun(run) : null;
+  const tailored = onOpenTailored ? savedTailoredFromRun(run) : null;
 
   const tone = isError && !needsConfirmation ? 'border-bad/40 bg-bad-soft/40' : needsConfirmation ? 'border-warn/40 bg-warn-soft/50' : 'border-border bg-raised/60';
 
@@ -69,16 +73,28 @@ export function ToolCard({ run, name, args, highlighted, onOpenReview }: ToolCar
           {summary ? <span className="mt-0.5 block truncate text-xs text-ink-2">{summary}</span> : null}
         </span>
       </button>
-      {saved ? (
+      {saved || tailored ? (
         <div className="flex justify-end px-3 pb-2">
-          <button
-            type="button"
-            onClick={() => onOpenReview?.(saved)}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2 py-1 text-xs text-accent hover:bg-accent-soft app-no-drag"
-          >
-            {t('tool.openReview')}
-            <ArrowRight className="h-3 w-3" />
-          </button>
+          {tailored ? (
+            <button
+              type="button"
+              onClick={() => onOpenTailored?.(tailored.resumeId)}
+              className="inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2 py-1 text-xs text-accent hover:bg-accent-soft app-no-drag"
+            >
+              {t('tool.openTailored')}
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          ) : null}
+          {saved ? (
+            <button
+              type="button"
+              onClick={() => onOpenReview?.(saved)}
+              className={`inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2 py-1 text-xs text-accent hover:bg-accent-soft app-no-drag ${tailored ? 'ml-1.5' : ''}`}
+            >
+              {t('tool.openReview')}
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          ) : null}
         </div>
       ) : null}
       {open && (

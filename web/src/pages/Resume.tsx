@@ -1,5 +1,6 @@
 // 简历与档案页（PRD F-03 / F-05 入口）：「档案」标签 = 左栏上传 + 版本历史（F-03-05）；右栏求职画像摘要（F-03-07）+ 档案项列表（F-03-04 / F-03-06）。
-// 「建议审阅」标签 = components/resumes/ReviewPanel（M3，F-07-02 … F-07-04）。标签与选中目标提升到 App 级，便于聊天 / 抽屉深链。
+// 「建议审阅」标签 = components/resumes/ReviewPanel（M3，F-07-02 … F-07-04）；「定制简历」标签 = components/resumes/TailoredPanel（M3，F-07-04 / F-07-05）。
+// 标签与选中目标提升到 App 级，便于聊天 / 抽屉 / 编辑器深链。
 // 列表数据走 useProfile（状态 Tab + 类型筛选 + 游标翻页，`profile.updated` 到达时重拉）；写操作全部走 REST，结果经全局提示反馈。
 // 解析触发（F-03-02）：上传成功 → 登记到 App 级待解析，Pi 就绪后 App 自动发送 /skill:resume-match；
 // 未自动发出时这里显示「开始解析」；「生成求职画像」发送同一技能的流程 B。
@@ -17,6 +18,7 @@ import { ProfileItemModal, type EditorState } from '../components/profile/Profil
 import { ResumeTextDrawer } from '../components/profile/ResumeTextDrawer';
 import { ResumeUploader } from '../components/profile/ResumeUploader';
 import { ReviewPanel } from '../components/resumes/ReviewPanel';
+import { TailoredPanel } from '../components/resumes/TailoredPanel';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import { useProfile } from '../hooks/useProfile';
 import type { useProjects } from '../hooks/useProjects';
@@ -27,9 +29,9 @@ import { conversationSourceOf, type ConversationSource } from '../resumes/sugges
 import type { ProfileItem, ProfileStatus, ProfileSummaryView, ResumeView } from '../types';
 import { formatTime } from '../util';
 
-export type ResumeTab = 'profile' | 'review';
+export type ResumeTab = 'profile' | 'review' | 'tailored';
 
-const RESUME_TABS: ResumeTab[] = ['profile', 'review'];
+const RESUME_TABS: ResumeTab[] = ['profile', 'review', 'tailored'];
 
 interface ResumeProps {
   projects: ReturnType<typeof useProjects>;
@@ -50,6 +52,13 @@ interface ResumeProps {
   /** 建议审阅要选中的岗位（工具卡片「去审阅」/ Agent 保存草案后）；处理完经 onReviewHandled 清除。 */
   reviewJobId: number | null;
   onReviewHandled: () => void;
+  /** 定制简历要选中的简历 id（抽屉「定制简历」小节 / 工具卡片「打开」/ Agent 保存成功后）；处理完经 onTailoredHandled 清除。 */
+  tailoredResumeId: number | null;
+  onTailoredHandled: () => void;
+  /** 定制简历编辑器「回到岗位」：切到岗位页并打开该岗位的抽屉。 */
+  onBackToJob: (jobId: number) => void;
+  /** 定制简历编辑器「查看建议」：切到「建议审阅」并选中该岗位。 */
+  onOpenReview: (jobId: number) => void;
   /** 对话来源档案项的「查看来源消息」：切到对话页定位工具卡片。 */
   onShowSourceMessage: (source: ConversationSource) => void;
   /** 点击绑定芯片 `[P-n]`：切到档案标签定位。 */
@@ -74,6 +83,10 @@ export function Resume({
   onFocusHandled,
   reviewJobId,
   onReviewHandled,
+  tailoredResumeId,
+  onTailoredHandled,
+  onBackToJob,
+  onOpenReview,
   onShowSourceMessage,
   onProfileRef,
 }: ResumeProps) {
@@ -392,6 +405,17 @@ export function Resume({
       ) : null}
       {tab === 'review' ? (
         <ReviewPanel projectId={projectId} stream={stream} onNotice={onNotice} reviewJobId={reviewJobId} onReviewHandled={onReviewHandled} onProfileRef={onProfileRef} />
+      ) : tab === 'tailored' ? (
+        <TailoredPanel
+          projectId={projectId}
+          stream={stream}
+          onNotice={onNotice}
+          tailoredResumeId={tailoredResumeId}
+          onTailoredHandled={onTailoredHandled}
+          onProfileRef={onProfileRef}
+          onBackToJob={onBackToJob}
+          onOpenReview={onOpenReview}
+        />
       ) : (
         <div className="flex min-h-0 flex-1">
           <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-r border-border">

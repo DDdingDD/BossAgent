@@ -188,7 +188,15 @@
       "welfare": "福利",
       "viewOnBoss": "在 BOSS 直聘查看",
       "assessment": "Agent 评估",
-      "candidate": "候选"
+      "candidate": "候选",
+      "agent": "Agent",
+      "discuss": "与 Agent 讨论",
+      "tailor": "生成定制简历",
+      "tailorHint": "把岗位固定到对话并预填 tailor-resume 命令（发送前可修改）：Agent 先拆解 JD 给出建议草案，审阅后再生成简历",
+      "tailorPrompt": "按 tailor-resume 技能为这个岗位生成简历修改建议草案（流程 A），我审阅后再生成定制简历。",
+      "review": "建议审阅",
+      "tailored": "定制简历",
+      "tailoredEmpty": "还没有为这个岗位生成定制简历"
     },
     "candidate": {
       "add": "加入候选",
@@ -304,7 +312,7 @@
   "resume": {
     "title": "简历与档案",
     "noProject": "请先在左侧选择或创建方向。",
-    "tabs": { "profile": "档案", "review": "建议审阅" },
+    "tabs": { "profile": "档案", "review": "建议审阅", "tailored": "定制简历" },
     "parse": {
       "start": "开始解析",
       "startHint": "向 Agent 发送 /skill:resume-match 解析最新简历",
@@ -501,6 +509,80 @@
       "generateNoApproved": "至少接受一条建议后才能生成定制简历",
       "generateSent": "已请 Agent 为「{{job}}」生成定制简历，请到对话页查看并确认",
       "generateUnaccepted": "Agent 未受理该请求（{{disposition}}），可到对话页手动发送 /skill:tailor-resume"
+    },
+    "tailored": {
+      "listTitle": "定制简历",
+      "empty": "还没有定制简历",
+      "emptyDetail": "在岗位抽屉点「生成定制简历」，Agent 按已接受的建议生成后会出现在这里，可继续微调保存。",
+      "loadFailed": "定制简历加载失败：{{message}}",
+      "missing": "这份定制简历不存在（可能已被删除）",
+      "revisionChanged": "这份简历已被别处保存，未保存的改动已作废",
+      "revision": "第 {{n}} 版",
+      "blocks": "{{n}} 块",
+      "updatedAt": "更新于 {{time}}",
+      "backToJob": "回到岗位",
+      "backToJobHint": "在岗位库里打开这个岗位",
+      "openFolder": "打开文件位置",
+      "openFolderHint": "在资源管理器中打开 {{folder}}",
+      "openFolderFailed": "打开目录失败：{{message}}",
+      "showSuggestions": "查看建议",
+      "showSuggestionsHint": "切到「建议审阅」查看这个岗位的建议与审阅决定",
+      "previewTitle": "预览",
+      "previewHint": "与保存的 Markdown 一致",
+      "previewEmpty": "没有内容块",
+      "kindLabel": "类型",
+      "textLabel": "内容",
+      "textCount": "{{n}} / {{max}} 字",
+      "add": "添加内容块",
+      "remove": "删除",
+      "moveUp": "上移",
+      "moveDown": "下移",
+      "bind": "绑定",
+      "bindTitle": "绑定档案项 · {{id}}",
+      "bindHint": "只能绑定已确认的档案项；事实型块至少 1 个，最多 20 个",
+      "bindAction": "绑定 {{n}} 项",
+      "sourceHint": "来自建议 {{ref}}（已接受且文本未变；修改文本后需改为绑定档案项）",
+      "converted": "已修改建议来源块的文本：这一块转为档案绑定块，请绑定已确认的档案项",
+      "flagged": "服务端拒绝了这一块，请按提示修改后重试",
+      "unbound": "未绑定档案项",
+      "noEvidence": "无需证据",
+      "dirty": "有未保存的改动",
+      "clean": "已保存",
+      "saved": "已保存第 {{revision}} 版",
+      "savedNotice": "已为「{{job}}」生成定制简历 {{name}}",
+      "saveFailed": "保存失败：{{message}}",
+      "kind": {
+        "experience": "经历",
+        "project": "项目",
+        "achievement": "成果",
+        "skill": "技能",
+        "education": "教育",
+        "cert": "证书",
+        "basic_info": "基本信息",
+        "heading": "标题",
+        "text": "文本",
+        "layout": "排版"
+      },
+      "issue": {
+        "blocks_empty": "至少需要一个内容块",
+        "blocks_too_many": "内容块不能超过 200 个",
+        "block_id_invalid": "块标识只能包含字母、数字、下划线、连字符，且不超过 40 个字符",
+        "block_id_duplicate": "块标识重复",
+        "kind_unknown": "未知的块类型",
+        "text_empty": "内容不能为空",
+        "text_too_long": "内容不能超过 4000 字",
+        "text_control_chars": "内容不能包含控制字符",
+        "bindings_too_many": "每块最多绑定 20 个档案项",
+        "no_binding": "事实型内容块至少绑定 1 个已确认档案项"
+      },
+      "error": {
+        "conflict": "文件已被修改：已重新载入最新版本，请在新版本上重做改动",
+        "no_binding": "有内容块缺少证据：事实型块须绑定已确认的档案项",
+        "unknown_item": "引用的建议条目不存在：建议可能已重新生成，请重新读取",
+        "not_confirmed": "证据未确认：绑定的档案项须已确认，建议须为已接受且文本未变",
+        "stale": "证据已过期：建议版本或文本已变化，请重新读取后再保存",
+        "cross_project": "证据不属于当前方向"
+      }
     }
   },
   "chat": {
@@ -540,7 +622,12 @@
     "approvedNotifyFailed": "批准通知发送失败：{{message}}。票据仍为已批准状态；请在 Agent 就绪后点击“重试通知”。",
     "rejectedWaitFailed": "未发送拒绝通知：{{reason}}票据已处于拒绝终态，不会自动重试。",
     "rejectedNotifyFailed": "拒绝通知发送失败：{{message}}。票据已处于拒绝终态，不会自动重试。",
-    "sourceMissing": "定位不到来源消息：所在会话可能已被删除"
+    "sourceMissing": "定位不到来源消息：所在会话可能已被删除",
+    "pinnedLabel": "已固定岗位",
+    "pinnedHint": "发送的每条消息末尾都会带上这个岗位，Agent 会据此回答",
+    "pinnedTag": "固定岗位：{{label}}",
+    "unpin": "取消固定",
+    "pinnedGone": "固定的岗位不属于当前方向，已取消固定"
   },
   "tool": {
     "running": "执行中",
@@ -552,6 +639,7 @@
     "needsConfirmation": "需要你确认后才会执行",
     "truncated": "内容超过 20 KB，已截断显示。",
     "openReview": "去审阅",
+    "openTailored": "打开定制简历",
     "summary": {
       "upsertDone": "解析简历档案 → 写入 {{n}} 项待确认档案",
       "confirmDone": "确认档案项 × {{n}}",

@@ -521,10 +521,11 @@ export interface JobCard {
   similarity_key: string | null;
 }
 
-/** M2 只有候选人记录可读；简历 / 面试 / 沟通在 M3+ 接入前恒空。 */
+/** M3：候选人记录与定制简历摘要可读；面试 / 沟通在 M5+ 接入前恒空。 */
 export interface JobRelated {
   candidate: CandidateRecord | null;
-  resumes: unknown[];
+  /** 该岗位的定制简历摘要（最近的在前）。 */
+  resumes: TailoredSummary[];
   interviews: unknown[];
   conversation: unknown;
 }
@@ -757,6 +758,58 @@ export interface DecisionInput {
   item_id: number;
   decision: SuggestionDecision;
   edited_text?: string;
+}
+
+/* ---------- 定制简历（PRD F-07-04 / F-07-05；ARCH §9.2、§10.6）：每条事实都能追溯到已确认档案项或已批准建议 ---------- */
+
+/** experience / project / achievement / skill / education / cert / basic_info 为事实型（须绑定已确认档案项）；heading / text / layout 为非事实型。 */
+export type BlockKind = 'experience' | 'project' | 'achievement' | 'skill' | 'education' | 'cert' | 'basic_info' | 'heading' | 'text' | 'layout' | string;
+
+/** `BlockView`：一块内容。档案绑定块带 `profile_refs`，建议来源块带 `suggestion_item_id` 与 `source_ref`（`S<n>`）。 */
+export interface BlockView {
+  /** `^[A-Za-z0-9_-]{1,40}$`，一份简历内唯一；改内容时保持不变（未改动的块保存时不再校验证据）。 */
+  block_id: string;
+  kind: BlockKind;
+  text: string;
+  profile_item_ids: number[];
+  profile_refs: string[];
+  suggestion_item_id: number | null;
+  source_ref: string | null;
+  content_hash: string;
+}
+
+/** `GET /api/tailored` 列表项（不含内容块）；最近的在前。 */
+export interface TailoredSummary {
+  id: number;
+  project_id: number;
+  job_id: number;
+  job: JobBrief;
+  suggestion_id: number;
+  revision: number;
+  block_count: number;
+  file_name: string;
+  updated_at: string;
+}
+
+export interface TailoredView extends TailoredSummary {
+  suggestion_revision: number;
+  blocks: BlockView[];
+  /** 服务端按内容块渲染的 Markdown（与文件内容一致）。 */
+  content_md: string;
+  /** 相对 BOSSAGENT_HOME 的路径（`/` 分隔），形如 `<workspace_dir>/tailored/<file_name>`；文件丢失时为 null。 */
+  file_path: string | null;
+  /** 保存时冻结的证据快照（档案项 / 建议条目 / 块 → 绑定）。 */
+  evidence_snapshot: unknown;
+  created_at: string;
+}
+
+/** `PUT /api/tailored/:id` 的一块：省略 `profile_item_ids` = 没有绑定，省略 `suggestion_item_id` = 档案绑定块 / 非事实型块。 */
+export interface ContentBlockInput {
+  block_id: string;
+  kind: BlockKind;
+  text: string;
+  profile_item_ids?: number[];
+  suggestion_item_id?: number;
 }
 
 /* ---------- 桌面桥接（preload.cjs） ---------- */

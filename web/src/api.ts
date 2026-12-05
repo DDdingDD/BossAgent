@@ -10,6 +10,7 @@ import type {
   AuditItem,
   CandidateCard,
   CandidatePage,
+  ContentBlockInput,
   DecisionInput,
   EnvReport,
   HealthResponse,
@@ -32,6 +33,8 @@ import type {
   ResumeView,
   SuggestionSummary,
   SuggestionView,
+  TailoredSummary,
+  TailoredView,
   TaskCurrentResponse,
   TaskEventsResponse,
   TaskLogsResponse,
@@ -308,5 +311,18 @@ export const api = {
     /** 用已确认档案项重新绑定一条建议：风险重评、决定重置为 pending（保留编辑文本）。 */
     rebind: (id: number, itemId: number, body: { revision: number; profile_item_ids: number[] }, projectId?: number) =>
       request<SuggestionView>(`/api/suggestions/${id}/items/${itemId}/rebind${buildQuery({ project_id: projectId })}`, json(body)),
+  },
+
+  // 定制简历（PRD F-07-04 / F-07-05）：编辑器保存 = PUT 全量内容块；与上一版完全相同的块不再校验证据
+  tailored: {
+    /** 方向内的定制简历摘要（最近更新在前）；给 `jobId` 只取该岗位的。 */
+    list: (projectId?: number, jobId?: number) => request<TailoredSummary[]>(`/api/tailored${buildQuery({ project_id: projectId, job_id: jobId })}`),
+    get: (id: number, projectId?: number) => request<TailoredView>(`/api/tailored/${id}${buildQuery({ project_id: projectId })}`),
+    /**
+     * 保存编辑（全部内容块）：返回最新视图（`revision+1`，文件重写）。
+     * 409 `REV_CONFLICT{expected_revision,current_revision}`（别处已保存）；400 `VALIDATION` / 422 `EVIDENCE_*` 带 `details.block_id`。
+     */
+    update: (id: number, body: { revision: number; content_blocks: ContentBlockInput[] }, projectId?: number) =>
+      request<TailoredView>(`/api/tailored/${id}${buildQuery({ project_id: projectId })}`, { ...json(body), method: 'PUT' }),
   },
 };

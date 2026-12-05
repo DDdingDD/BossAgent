@@ -1,11 +1,14 @@
 // 对话页（F-04-01…08）：消息列表 · 确认卡片 · 输入框；NoModel 门控与崩溃提示。
+// 固定岗位（F-04-08）：输入框上方的固定条；发送时在消息末尾追加岗位引用行并传 pinned_job_id（chat/pinned.ts），
+// 服务端校验岗位属于 Agent 当前方向，404 时提示并取消固定。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Pin, RefreshCw, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
 import { readyFailureReason, waitForReady, type ReadyWaitFailure } from '../agent/ready';
+import { isPinnedRejected, jobLabel, withPinnedLine, type PinnedJob } from '../chat/pinned';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
 import type { SavedSuggestion } from '../resumes/suggestions';
@@ -27,12 +30,31 @@ interface ChatProps {
   onProfileRef: (id: number) => void;
   /** 工具卡片「去审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
   onOpenReview: (target: SavedSuggestion) => void;
+  /** 工具卡片「打开定制简历」：切到「简历 → 定制简历」并选中该份。 */
+  onOpenTailored: (resumeId: number) => void;
+  /** 固定到对话的岗位（F-04-08）；null = 未固定。 */
+  pinnedJob: PinnedJob | null;
+  onUnpin: () => void;
   /** 档案卡片「查看来源消息」：滚动并高亮这张工具卡片；处理完回调清掉。 */
   focusToolCallId: string | null;
   onFocusHandled: () => void;
 }
 
-export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraftConsumed, onProfileRef, onOpenReview, focusToolCallId, onFocusHandled }: ChatProps) {
+export function Chat({
+  stream,
+  projects,
+  onOpenSettings,
+  onNotice,
+  draft,
+  onDraftConsumed,
+  onProfileRef,
+  onOpenReview,
+  onOpenTailored,
+  pinnedJob,
+  onUnpin,
+  focusToolCallId,
+  onFocusHandled,
+}: ChatProps) {
   const { t } = useTranslation();
   const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
   const status = snapshot?.status ?? 'idle';
@@ -68,17 +90,23 @@ export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraf
     }
   }, [confirmations, projects.reload]);
 
+  /** 固定了岗位：正文末尾追加引用行（Agent 据此识别岗位）+ 结构化 `pinned_job_id`（服务端校验方向）。 */
   const send = useCallback(
     async (text: string) => {
       if (!canSend) return;
       setError(null);
       try {
-        await api.agent.prompt(text);
+        await api.agent.prompt(pinnedJob ? withPinnedLine(text, pinnedJob) : text, pinnedJob?.id);
       } catch (e) {
+        if (pinnedJob && isPinnedRejected(e)) {
+          onUnpin();
+          setError(t('chat.pinnedGone'));
+          return;
+        }
         setError(errorMessage(e));
       }
     },
-    [canSend],
+    [canSend, pinnedJob, onUnpin, t],
   );
 
   const restart = async () => {
@@ -235,7 +263,17 @@ export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraf
       ) : null}
 
       <div className="min-h-0 flex-1">
-        <MessageList messages={messages} pendingMessage={pendingMessage} toolRuns={toolRuns} emptyText={t('chat.empty')} onProfileRef={onProfileRef} onOpenReview={onOpenReview} focusToolCallId={focusToolCallId} onFocusHandled={onFocusHandled} />
+        <MessageList
+          messages={messages}
+          pendingMessage={pendingMessage}
+          toolRuns={toolRuns}
+          emptyText={t('chat.empty')}
+          onProfileRef={onProfileRef}
+          onOpenReview={onOpenReview}
+          onOpenTailored={onOpenTailored}
+          focusToolCallId={focusToolCallId}
+          onFocusHandled={onFocusHandled}
+        />
       </div>
 
       {pendingTickets.length > 0 ? (
@@ -255,6 +293,17 @@ export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraf
       ) : null}
 
       <div className="px-6 pb-4">
+        {pinnedJob ? (
+          <div className="mb-2 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft/40 px-3 py-1.5 text-xs">
+            <Pin className="h-3.5 w-3.5 shrink-0 text-accent" />
+            <span className="shrink-0 text-ink-2">{t('chat.pinnedLabel')}</span>
+            <span className="truncate font-medium text-ink">{jobLabel(pinnedJob)}</span>
+            <span className="ml-auto shrink-0 text-ink-3">{t('chat.pinnedHint')}</span>
+            <button type="button" onClick={onUnpin} className="shrink-0 rounded p-0.5 text-ink-3 hover:bg-hover hover:text-ink" title={t('chat.unpin')}>
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : null}
         <ChatInput
           disabled={!canSend}
           placeholder={placeholder}

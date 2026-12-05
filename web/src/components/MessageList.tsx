@@ -1,12 +1,14 @@
 // 消息列表：用户气泡 / 助手 Markdown（thinking 折叠、工具卡片）；流式中的助手消息带光标。
 // 助手正文里的档案项引用 `[P-n]` 由 MarkdownView 改写成应用内链接，这里在容器上委托点击 → onProfileRef（切到档案页定位）。
+// 用户消息末尾的固定岗位引用行（F-04-08，chat/pinned.ts）拆出来显示为气泡下方的小标签。
 // `focusToolCallId`（档案卡片「查看来源消息」）：滚动到对应的工具卡片并高亮几秒，然后回调 onFocusHandled 清掉定位状态。
 
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { User, Bot } from 'lucide-react';
+import { Pin, User, Bot } from 'lucide-react';
 import { profileRefFromHref } from '../agent/profileRefs';
+import { splitTrailingPinned } from '../chat/pinned';
 import type { SavedSuggestion } from '../resumes/suggestions';
 import type { ContentBlock, PiMessage } from '../types';
 import type { ToolRun } from '../hooks/useAgentStream';
@@ -26,6 +28,8 @@ interface MessageListProps {
   onProfileRef?: (id: number) => void;
   /** 工具卡片「去审阅」。 */
   onOpenReview?: (target: SavedSuggestion) => void;
+  /** 工具卡片「打开定制简历」。 */
+  onOpenTailored?: (resumeId: number) => void;
   /** 要滚动并高亮的工具卡片（`toolCallId`）；null = 无定位。 */
   focusToolCallId?: string | null;
   /** 定位完成（或放弃）后清掉 `focusToolCallId`。 */
@@ -51,10 +55,11 @@ interface AssistantContentProps {
   toolRuns: Record<string, ToolRun>;
   streaming: boolean;
   onOpenReview?: (target: SavedSuggestion) => void;
+  onOpenTailored?: (resumeId: number) => void;
   focusToolCallId: string | null;
 }
 
-function AssistantContent({ message, toolRuns, streaming, onOpenReview, focusToolCallId }: AssistantContentProps) {
+function AssistantContent({ message, toolRuns, streaming, onOpenReview, onOpenTailored, focusToolCallId }: AssistantContentProps) {
   const { t } = useTranslation();
   if (typeof message.content === 'string') {
     return <MarkdownView text={message.content} className={streaming ? 'stream-cursor' : ''} />;
@@ -78,7 +83,7 @@ function AssistantContent({ message, toolRuns, streaming, onOpenReview, focusToo
             return <ThinkingBlock key={index} text={String(block.thinking ?? '')} />;
           case 'toolCall': {
             const call = block as { id: string; name: string; arguments?: unknown };
-            return <ToolCard key={index} run={toolRuns[call.id]} name={call.name} args={call.arguments} onOpenReview={onOpenReview} highlighted={focusToolCallId !== null && focusToolCallId === call.id} />;
+            return <ToolCard key={index} run={toolRuns[call.id]} name={call.name} args={call.arguments} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} highlighted={focusToolCallId !== null && focusToolCallId === call.id} />;
           }
           default:
             return null;
@@ -90,7 +95,7 @@ function AssistantContent({ message, toolRuns, streaming, onOpenReview, focusToo
   );
 }
 
-export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onProfileRef, onOpenReview, focusToolCallId, onFocusHandled }: MessageListProps) {
+export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onProfileRef, onOpenReview, onOpenTailored, focusToolCallId, onFocusHandled }: MessageListProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -154,19 +159,14 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
               {messageText(message.content)}
             </div>
           ) : message.role === 'user' ? (
-            <div key={index} className="flex items-start justify-end gap-2">
-              <div className="max-w-[78%] whitespace-pre-wrap rounded-2xl rounded-tr-sm bg-accent px-4 py-2.5 text-sm text-white">{messageText(message.content)}</div>
-              <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-ink-2" title={t('message.you')}>
-                <User className="h-4 w-4" />
-              </div>
-            </div>
+            <UserBubble key={index} text={messageText(message.content)} />
           ) : (
             <div key={index} className="flex items-start gap-2">
               <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent" title={t('message.assistant')}>
                 <Bot className="h-4 w-4" />
               </div>
               <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-border/70 bg-panel px-4 py-3">
-                <AssistantContent message={message} toolRuns={toolRuns} streaming={false} onOpenReview={onOpenReview} focusToolCallId={activeFocus} />
+                <AssistantContent message={message} toolRuns={toolRuns} streaming={false} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} focusToolCallId={activeFocus} />
               </div>
             </div>
           ),
@@ -177,10 +177,32 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
               <Bot className="h-4 w-4" />
             </div>
             <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-border/70 bg-panel px-4 py-3">
-              <AssistantContent message={pendingMessage} toolRuns={toolRuns} streaming onOpenReview={onOpenReview} focusToolCallId={activeFocus} />
+              <AssistantContent message={pendingMessage} toolRuns={toolRuns} streaming onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} focusToolCallId={activeFocus} />
             </div>
           </div>
         ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** 用户气泡；末尾带固定岗位引用行时只显示正文，岗位显示为气泡下方的小标签（F-04-08）。 */
+function UserBubble({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const pinned = splitTrailingPinned(text);
+  return (
+    <div className="flex items-start justify-end gap-2">
+      <div className="max-w-[78%]">
+        <div className="whitespace-pre-wrap rounded-2xl rounded-tr-sm bg-accent px-4 py-2.5 text-sm text-white">{pinned ? pinned.body : text}</div>
+        {pinned ? (
+          <div className="mt-1 flex items-center justify-end gap-1 text-xs text-ink-3" title={t('chat.pinnedHint')}>
+            <Pin className="h-3 w-3 shrink-0" />
+            <span className="truncate">{t('chat.pinnedTag', { label: pinned.label })}</span>
+          </div>
+        ) : null}
+      </div>
+      <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-ink-2" title={t('message.you')}>
+        <User className="h-4 w-4" />
       </div>
     </div>
   );

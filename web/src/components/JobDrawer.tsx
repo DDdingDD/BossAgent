@@ -1,17 +1,18 @@
 // 岗位详情抽屉（PRD F-06-02）：岗位页内右侧面板，读取 GET /api/jobs/:id（读取即清零 is_new）。
 // 展示 JD / 公司 / HR / 粗评分与理由 / 福利 + 「在 BOSS 直聘查看」外链；M2 加入 Agent 评估区（已覆盖的 `[P-n]` 可点击定位）
 // 与候选区（加入候选 / 可达状态下拉 / 备注 / 移出候选，写操作走 REST，成功后就地重拉详情）；
-// 简历、面试、沟通等入口在后续里程碑接入——不放空按钮。
+// M3 加入 Agent 入口（与 Agent 讨论 / 生成定制简历 / 建议审阅）与「定制简历」小节（related.resumes）。
+// 面试、沟通等入口在 M5+ 接入——不放空按钮。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, LoaderCircle, UserPlus, X } from 'lucide-react';
+import { ExternalLink, FileText, LoaderCircle, MessageSquare, Sparkles, UserPlus, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { parseProfileRef } from '../agent/profileRefs';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
 import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
 import type { JobsUpdated } from '../hooks/useAgentStream';
-import type { AgentAssessment, CoarseReasons, JobDetail } from '../types';
+import type { AgentAssessment, CoarseReasons, JobBrief, JobDetail } from '../types';
 import { formatTime } from '../util';
 
 interface JobDrawerProps {
@@ -27,6 +28,12 @@ interface JobDrawerProps {
   onNotice: (message: string) => void;
   /** 点击评估里的 `[P-n]` 引用：切到档案页定位。 */
   onProfileRef?: (id: number) => void;
+  /** 「与 Agent 讨论」/「生成定制简历」：固定到对话（后者带预填的 tailor-resume 命令）。 */
+  onDiscuss: (job: JobBrief, draft?: string) => void;
+  /** 「建议审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
+  onOpenReview: (jobId: number) => void;
+  /** 「定制简历」小节：切到「简历 → 定制简历」并选中该份。 */
+  onOpenTailored: (resumeId: number) => void;
 }
 
 const GATE_TONE = {
@@ -57,7 +64,7 @@ const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
 const REFRESH_THROTTLE_MS = 1000;
 
-export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose, onViewed, onNotice, onProfileRef }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -162,7 +169,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">{t('jobs.drawer.loadFailed', { message: error })}</div> : null}
-        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} /> : null}
+        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} /> : null}
       </div>
     </aside>
   );
@@ -175,9 +182,15 @@ interface DrawerBodyProps {
   onChanged: () => Promise<void>;
   onNotice: (message: string) => void;
   onProfileRef?: (id: number) => void;
+  /** 「与 Agent 讨论」/「生成定制简历」→ 固定到对话。 */
+  onDiscuss: (job: JobBrief, draft?: string) => void;
+  /** 「建议审阅」。 */
+  onOpenReview: (jobId: number) => void;
+  /** 「定制简历」小节里点开一份。 */
+  onOpenTailored: (resumeId: number) => void;
 }
 
-function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef }: DrawerBodyProps) {
+function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored }: DrawerBodyProps) {
   const { t } = useTranslation();
   const reasons = job.coarse_reasons;
   const brand = brandText(job.brand);
@@ -229,6 +242,10 @@ function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef }: Drawe
       </section>
 
       <CandidateSection key={bodyKey} job={job} projectId={projectId} onChanged={onChanged} onNotice={onNotice} />
+
+      <AgentSection job={job} onDiscuss={onDiscuss} onOpenReview={onOpenReview} />
+
+      <TailoredSection job={job} onOpenTailored={onOpenTailored} />
 
       <section>
         <h3 className={SECTION}>{t('jobs.drawer.company')}</h3>
@@ -335,7 +352,7 @@ function AssessmentList({ label, items, tone = 'text-ink-2' }: { label: string; 
 }
 
 /** 候选区（PRD F-05-03）：未加入 → 「加入候选」；已加入 → 可达状态下拉 + 备注 + 「移出候选」；终态只能移出。 */
-function CandidateSection({ job, projectId, onChanged, onNotice }: DrawerBodyProps) {
+function CandidateSection({ job, projectId, onChanged, onNotice }: Pick<DrawerBodyProps, 'job' | 'projectId' | 'onChanged' | 'onNotice'>) {
   const { t } = useTranslation();
   const candidate = job.related.candidate;
   const [busy, setBusy] = useState(false);
@@ -449,6 +466,63 @@ function CandidateSection({ job, projectId, onChanged, onNotice }: DrawerBodyPro
             </button>
           </div>
         </div>
+      )}
+    </section>
+  );
+}
+
+/** Agent 入口（F-04-08 / F-07-01）：固定岗位去对话、预填 tailor-resume 命令、跳到建议审阅；跳转由 App 处理。 */
+function AgentSection({ job, onDiscuss, onOpenReview }: Pick<DrawerBodyProps, 'job' | 'onDiscuss' | 'onOpenReview'>) {
+  const { t } = useTranslation();
+  const brief: JobBrief = { id: job.id, title: job.title, company: job.company, city: job.city, salary_text: job.salary_text };
+  return (
+    <section>
+      <h3 className={SECTION}>{t('jobs.drawer.agent')}</h3>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        <button type="button" onClick={() => onDiscuss(brief)} className={BUTTON}>
+          <MessageSquare className="h-3.5 w-3.5" />
+          {t('jobs.drawer.discuss')}
+        </button>
+        <button type="button" onClick={() => onDiscuss(brief, t('jobs.drawer.tailorPrompt'))} className={BUTTON}>
+          <Sparkles className="h-3.5 w-3.5" />
+          {t('jobs.drawer.tailor')}
+        </button>
+        <button type="button" onClick={() => onOpenReview(job.id)} className={BUTTON}>
+          <FileText className="h-3.5 w-3.5" />
+          {t('jobs.drawer.review')}
+        </button>
+      </div>
+      <p className="mt-1.5 text-xs text-ink-3">{t('jobs.drawer.tailorHint')}</p>
+    </section>
+  );
+}
+
+/** 「定制简历」小节：该岗位已生成的定制简历（最近的在前），点击进入编辑器。 */
+function TailoredSection({ job, onOpenTailored }: Pick<DrawerBodyProps, 'job' | 'onOpenTailored'>) {
+  const { t } = useTranslation();
+  const resumes = job.related.resumes;
+  return (
+    <section>
+      <h3 className={SECTION}>{t('jobs.drawer.tailored')}</h3>
+      {resumes.length === 0 ? (
+        <p className="mt-2 text-sm text-ink-3">{t('jobs.drawer.tailoredEmpty')}</p>
+      ) : (
+        <ul className="mt-2 space-y-1">
+          {resumes.map((resume) => (
+            <li key={resume.id}>
+              <button
+                type="button"
+                onClick={() => onOpenTailored(resume.id)}
+                className="w-full rounded-md border border-border bg-canvas px-2.5 py-1.5 text-left hover:bg-hover app-no-drag"
+              >
+                <span className="block truncate text-xs text-ink">{resume.file_name}</span>
+                <span className="text-xs text-ink-3">
+                  {t('resume.tailored.revision', { n: resume.revision })} · {t('resume.tailored.blocks', { n: resume.block_count })} · {formatTime(resume.updated_at)}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
     </section>
   );
