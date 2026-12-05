@@ -59,7 +59,7 @@ description: 用户上传了简历、要解析简历档案、生成求职画像�
 4. 每条按模板输出：`岗位 · 公司 · 薪资 ｜ 结论 ｜ 理由（≤2 条）｜ 缺口（≤3 条）`。结论只有三种：**推荐** / **可看** / **不建议**；需要用户回答的问题（是否接受出差、薪资预期）单独列为「待确认」。引用档案一律写 `[P-n]`。
 5. 每批结束 `save_job_assessments`（需确认）：每条含 `verdict`（recommend 推荐 / review 可看 / skip 不建议）、`covered`（只能用 `get_profile` 返回的 ref）、`to_confirm`（≤ 10 条）、`gaps`（≤ 3 条）、`risks`（经验 / 学历 / 薪资，≤ 3 条）、`reasons`（1–2 条，必填）。说明「将保存 N 条岗位评估」后停下等待批准，批准后同参重放。`rejected` 里的项如实报告（常见原因：岗位不属于当前方向、引用了未确认的档案项），不要为此反复重试。同一岗位一次会话不要重复保存。
 6. 用户点名「加入候选」或某个状态变化 → `set_candidate_status`（需确认，一次一个岗位）。`status` 取 new / triaging / shortlisted / applied / interviewing / closed / skipped，只能沿 new → triaging → shortlisted → applied → interviewing → closed 前进，或从 triaging 直接到 skipped；closed / skipped 是终态。「我加了哪些候选」→ `list_candidates`。
-7. 汇报末尾列 2–4 个可选的下一步（先确认档案再重新分析、加入候选、生成求职画像、缩小范围再看）。
+7. 汇报末尾列 2–4 个可选的下一步（先确认档案再重新分析、加入候选、生成求职画像、缩小范围再看、为某个岗位定制简历——走 tailor-resume 技能）。
 
 ## 引用格式
 

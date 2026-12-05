@@ -16,7 +16,7 @@ use common::mcp::{connect, create_project_via_rest, pi_token, spawn_server};
 use serde_json::Value;
 
 /// 随包的技能目录，按目录名升序（新增技能时同步；扩展按目录自动内联，无需改动）。
-const SKILLS: [&str; 2] = ["job-search", "resume-match"];
+const SKILLS: [&str; 3] = ["job-search", "resume-match", "tailor-resume"];
 
 /// `resources/skills`（相对 `backend/`）。
 fn skills_dir() -> PathBuf {
@@ -96,7 +96,7 @@ async fn bundled_skills_match_mcp_catalogue() {
     let client = connect(server.port, &pi_token(st, 1)).await.expect("pi client");
     let listed = client.list_tools(None).await.unwrap();
     let catalogue: BTreeSet<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(catalogue.len(), 18, "{catalogue:?}");
+    assert_eq!(catalogue.len(), 23, "{catalogue:?}");
     let tool = |name: &str| listed.tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("tool {name}"));
     let read_only = |name: &str| tool(name).annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
     let needs_confirmation = |name: &str| tool(name).input_schema["properties"].get("confirmation_id").is_some_and(Value::is_object);
@@ -141,4 +141,24 @@ async fn bundled_skills_match_mcp_catalogue() {
     ] {
         assert!(backticked(tools_section(&skills[1].body)).any(|t| t == name), "resume-match 缺少 {name}");
     }
+    // 定制简历技能覆盖 M3 的两段链路：读岗位 / 档案、写草案、重读审阅结果、列出 / 读取 / 保存定制简历
+    let tailor = &skills[2];
+    assert_eq!(tailor.name, "tailor-resume");
+    for name in [
+        "get_job",
+        "get_profile",
+        "save_resume_suggestions",
+        "get_resume_suggestions",
+        "list_tailored_resumes",
+        "get_tailored_resume",
+        "save_tailored_resume",
+    ] {
+        assert!(backticked(tools_section(&tailor.body)).any(|t| t == name), "tailor-resume 缺少 {name}");
+    }
+    // 安全口径（PRD §5.2 / AC-07-5）：JD 引用逐字、保存草案后停下等审阅、生成前重读、只用已接受且文本未变的建议、覆盖带版本号
+    for rule in ["逐字", "建议审阅", "停下", "重新读取", "`effective_text`", "`approved`", "`expected_revision`"] {
+        assert!(tailor.body.contains(rule), "tailor-resume 缺少规则表述：{rule}");
+    }
+    // 两段链路之间的衔接：resume-match 的匹配分析收尾指向 tailor-resume
+    assert!(skills[1].body.contains("tailor-resume"), "resume-match 应指向 tailor-resume 技能");
 }

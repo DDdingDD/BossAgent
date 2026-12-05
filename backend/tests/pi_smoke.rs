@@ -2,7 +2,7 @@
 //!
 //! 覆盖：随包扩展 `resources/pi-extensions/bossagent.ts` 被真实 Pi 以 `-e` 加载（`get_commands` 含 `bossagent:health`，
 //! 无 `extension_error`）；`resources_discover` 贡献的 `resources/skills` 被真实 Pi 识别（`skill:job-search` /
-//! `skill:resume-match` 命令）；`/bossagent:health` → `disposition:"handled"`，`entry_appended` 的 `bossagent.health`
+//! `skill:resume-match` / `skill:tailor-resume` 命令）；`/bossagent:health` → `disposition:"handled"`，`entry_appended` 的 `bossagent.health`
 //! 条目里声明的工具恰为 23 个 `mcp__bossagent__*`，无内置工具与 `tool_search`；`--approve` 是一次性信任决定，前后
 //! `trust.json` 无变化；
 //! 条目里的 `agentDir` 指向自管目录 `<HOME>/agent/pi`，而非 `~/.pi/agent`（ADR-021）。
@@ -138,7 +138,7 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
     assert!(health_cmd["sourceInfo"]["path"].as_str().is_some_and(|p| p.ends_with("bossagent.ts")), "{health_cmd}");
 
     // `resources_discover` → skillPaths：真实 Pi 读到了随包技能（front-matter 合法才会出现在命令表；清单同 `skills.rs`）
-    for skill in ["job-search", "resume-match"] {
+    for skill in ["job-search", "resume-match", "tailor-resume"] {
         let skill_cmd = commands.iter().find(|c| c["name"] == format!("skill:{skill}")).unwrap_or_else(|| panic!("随包技能 {skill} 被 Pi 识别"));
         assert_eq!(skill_cmd["source"], json!("skill"));
         let skill_path = skill_cmd["sourceInfo"]["path"].as_str().expect("skill path");
