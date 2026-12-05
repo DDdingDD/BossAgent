@@ -62,11 +62,18 @@ fn snapshot_envelope(state: &AppState, extra: Option<(u64, &'static str)>) -> En
     Envelope { seq: state.bus.latest_seq(), project_id: snap.project_id, kind: KIND_PI_STATE.to_owned(), ts: now_iso(), payload }
 }
 
-/// `/ws/tasks` 快照帧：`payload = {current, latest_seq, login_state[, lagged, hint]}`。
-/// `login_state` 为当前方向的登录状态视图（未选择方向 / 读取失败 → `null`）。
+/// `/ws/tasks` 快照帧：`payload = {current, latest_seq, login_state, breaker, active_attempt[, lagged, hint]}`。
+/// `login_state` 为当前方向的登录状态视图（未选择方向 / 读取失败 → `null`）；`breaker` 为两个 scope 的熔断快照（重启不自动解除，
+/// 新连接必须能看到）；`active_attempt` 为在途平台写（没有为 `null`）。
 fn task_snapshot(state: &AppState, current: Option<TaskView>, login_state: Option<LoginStateView>, extra: Option<(u64, &'static str)>) -> TaskEnvelope {
     let seq = state.task_events.latest_seq();
-    let mut payload = json!({ "current": current, "latest_seq": seq, "login_state": login_state });
+    let mut payload = json!({
+        "current": current,
+        "latest_seq": seq,
+        "login_state": login_state,
+        "breaker": state.breaker.snapshot(),
+        "active_attempt": state.executor.active(),
+    });
     if let Some((lagged, hint)) = extra {
         payload["lagged"] = json!(lagged);
         payload["hint"] = json!(hint);

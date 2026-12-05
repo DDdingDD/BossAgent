@@ -134,7 +134,7 @@ async fn spawn_mock(replies: Vec<Reply>, timeout: Duration) -> (Arc<Mock>, Zhipi
 async fn get_user_info_sends_fixed_boss_headers_and_parses_account() {
     let (mock, client) = spawn_mock(vec![], Duration::from_secs(5)).await;
     let info = client.get_user_info("wt2=abc; bst=def").await.unwrap();
-    assert_eq!(info, UserInfo { user_id: 42, name: Some("张三".to_owned()) });
+    assert_eq!(info, UserInfo { user_id: 42, name: Some("张三".to_owned()), token: None });
     let hits = mock.hits();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].user_agent, USER_AGENT);

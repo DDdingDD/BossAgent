@@ -124,6 +124,15 @@ impl ConversationRepo {
         conn.query_row("SELECT id FROM conversations WHERE project_id = ?1 AND job_id = ?2", params![project_id, job_id], |r| r.get(0))
     }
 
+    /// 本地补建会话行（发招呼成功但拿不到平台 `boss_remote_id` 时）：已存在则返回现有 id，不动任何列。
+    pub fn ensure_local(conn: &Connection, project_id: i64, job_id: i64) -> rusqlite::Result<i64> {
+        conn.execute(
+            "INSERT INTO conversations (project_id, job_id) VALUES (?1, ?2) ON CONFLICT(project_id, job_id) DO NOTHING",
+            params![project_id, job_id],
+        )?;
+        conn.query_row("SELECT id FROM conversations WHERE project_id = ?1 AND job_id = ?2", params![project_id, job_id], |r| r.get(0))
+    }
+
     /// 招呼已发出（verified / `already_greeted`）：只在还没有时间时写入，返回影响行数。
     pub fn set_greeting_sent(conn: &Connection, id: i64, ts: &str) -> rusqlite::Result<usize> {
         conn.execute("UPDATE conversations SET greeting_sent_at = COALESCE(greeting_sent_at, ?2) WHERE id = ?1", params![id, ts])
@@ -341,8 +350,17 @@ mod tests {
             assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), [id, other]);
             assert_eq!(ConversationRepo::count(c, 1)?, 2);
             assert!(ConversationRepo::get(c, 2, id)?.is_none());
-            let text = format!("{row:?}");
+            // 本地补建：已存在返回同一 id 且不动任何列；新建的行没有 boss_remote_id / 招呼时间
+            c.execute("INSERT INTO jobs(id, project_id, boss_job_id, title) VALUES(12, 1, 'b12', '岗位 12')", [])?;
+            assert_eq!(ConversationRepo::ensure_local(c, 1, 10)?, id);
+            let fresh = ConversationRepo::ensure_local(c, 1, 12)?;
+            let row = ConversationRepo::get(c, 1, fresh)?.unwrap();
+            assert_eq!((&row.boss_remote_id, &row.greeting_sent_at), (&None, &None));
+            assert_eq!(row.wechat_exchange_state, WECHAT_NONE);
+            // Debug 输出只给脱敏后的平台标识
+            let text = format!("{:?}", ConversationRepo::get(c, 1, id)?.unwrap());
             assert!(text.contains("boss_remote_id: Some(\"b***（6 字符）\")"), "Debug 不暴露 boss_remote_id：{text}");
+            assert!(!text.contains("boss-a"), "Debug 不暴露 boss_remote_id：{text}");
             Ok(())
         })
         .unwrap();

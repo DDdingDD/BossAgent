@@ -22,7 +22,7 @@ pub async fn get_health(State(state): State<AppState>) -> Result<Json<Value>, Ap
         "sidecar": state.sidecar.read().await.diagnostics(),
         "chrome": chrome_health(&state).await,
         "chromedriver": null,
-        "breaker": null,
+        "breaker": state.breaker.snapshot(),
         "env": env.summary(),
     })))
 }

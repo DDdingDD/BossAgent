@@ -23,6 +23,9 @@ pub const KIND_TASK_EVENT: &str = "task.event";
 pub const KIND_JOBS_UPDATED: &str = "jobs.updated";
 /// 方向级：档案项有新增 / 编辑 / 确认 / 拒绝 / 合并 / 拆分，或已确认档案触发了岗位重评，供前端刷新档案页。
 pub const KIND_PROFILE_UPDATED: &str = "profile.updated";
+/// 方向级：会话有新增消息或送达 / 换微信状态变化（M4 平台写执行器写入），`payload = {conversation_id, job_id, last_message_at,
+/// last_direction, delivery_state, wechat_exchange_state}`，供前端刷新沟通面板。
+pub const KIND_CONVERSATION_UPDATE: &str = "conversation.update";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Envelope {

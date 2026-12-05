@@ -18,10 +18,16 @@ pub const CAPACITY: usize = 2048;
 pub const KIND_TASK_UPDATE: &str = "task.update";
 /// 任务日志行，`payload` 为 [`super::logs::LogLine`]。
 pub const KIND_TASK_LOG: &str = "task.log";
-/// `/ws/tasks` 首帧与 `Lagged` 后的重同步快照，`payload = {current, latest_seq, login_state}`。
+/// `/ws/tasks` 首帧与 `Lagged` 后的重同步快照，`payload = {current, latest_seq, login_state, breaker, active_attempt}`。
 pub const KIND_TASK_SNAPSHOT: &str = "task.snapshot";
 /// 全局浏览器锁释放（ARCH §8.3），`payload = {kind, task_id, project_id}`。
 pub const KIND_BROWSER_LOCK: &str = "browser_lock.released";
+/// 平台写尝试状态变化（M4），`payload` 为 `WriteAttemptView`，`status` 为尝试状态；全局事件（不按方向过滤）。
+pub const KIND_ATTEMPT_UPDATE: &str = "attempt.update";
+/// 熔断触发（M4），`payload = {scope, reason, tripped_at}`。
+pub const KIND_BREAKER_TRIPPED: &str = "breaker.tripped";
+/// 用户解除熔断（M4），`payload = {scope, was_open}`。
+pub const KIND_BREAKER_RESET: &str = "breaker.reset";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskEnvelope {

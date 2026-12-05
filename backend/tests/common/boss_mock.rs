@@ -57,7 +57,7 @@ impl BossMock {
 /// 该路径的缺省应答：都是「成功但无数据」的形态；没有缺省的路径为 `None`。
 fn default_reply(path: &str) -> Option<Value> {
     match path {
-        USER_INFO_PATH => Some(json!({ "code": 0, "zpData": { "userId": 42, "name": "张三" } })),
+        USER_INFO_PATH => Some(json!({ "code": 0, "zpData": { "userId": 42, "name": "张三", "token": "token-42" } })),
         FRIEND_LIST_PATH => Some(json!({ "code": 0, "zpData": { "result": [], "hasMore": false } })),
         HISTORY_PATH => Some(json!({ "code": 0, "zpData": { "messages": [] } })),
         WT_PATH => Some(json!({ "code": 0, "zpData": { "wt2": "wt2-from-wt" } })),

@@ -1,6 +1,7 @@
 //! REST 目录（ARCH §9.2）。成功响应统一为 `{"ok":true,"data":…}`，错误为 `AppError` 信封。
 
 pub mod agent;
+pub mod attempts;
 pub mod audit;
 pub mod candidates;
 pub mod confirmations;
@@ -8,6 +9,7 @@ pub mod conversations;
 pub mod env;
 pub mod health;
 pub mod jobs;
+pub mod messaging;
 pub mod profile;
 pub mod projects;
 pub mod resumes;
@@ -41,6 +43,8 @@ pub fn router() -> Router<AppState> {
         .merge(suggestions::router())
         .merge(tailored::router())
         .merge(conversations::router())
+        .merge(messaging::router())
+        .merge(attempts::router())
         .merge(audit::router())
         .merge(settings::router())
         .merge(confirmations::router())

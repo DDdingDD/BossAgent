@@ -3,15 +3,18 @@
 //! 服务端维护的键（`boss.account_id`、`throttle.last_send_ts`、`throttle.greeting_count.*`、`breaker.*` 等）
 //! 与经专用端点修改的键（`current_project`、`project.<id>.model`）在 PUT 中拒绝（400 VALIDATION）。
 
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{extract::State, Json, Router};
 use serde_json::{json, Map, Value};
 
 use super::{ok, JsonBody};
 use crate::error::AppError;
+use crate::messaging::AUDIT_BREAKER_RESET;
 use crate::state::AppState;
 use crate::storage::repos::settings::{SettingsRepo, KEY_CDP_PORT, KEY_UI_LOCALE, KEY_UI_THEME};
+use crate::tasks::events::KIND_BREAKER_RESET;
 use crate::util::now_iso;
+use crate::zhipin::breaker::Scope;
 
 pub const DEFAULT_LOCALE: &str = "zh-CN";
 pub const DEFAULT_THEME: &str = "system";
@@ -19,7 +22,9 @@ const LOCALES: &[&str] = &["zh-CN", "en"];
 const THEMES: &[&str] = &["light", "dark", "system"];
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/settings", get(get_settings).put(put_settings))
+    Router::new()
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/settings/breaker/reset", post(reset_breaker))
 }
 
 /// 键的写入策略。
@@ -169,4 +174,21 @@ async fn put_settings(State(state): State<AppState>, JsonBody(body): JsonBody) -
         crate::agent::PiManager::spawn_restart(&state).await;
     }
     Ok(ok(Value::Object(read_settings(&state).await?)))
+}
+
+/// `POST /settings/breaker/reset` body `{scope: "send" | "page_write"}`：解除一个 scope 的熔断（ARCH §8.4）。
+/// 重启不会自动解除，只能经这里；每次调用（含本就未熔断的 scope）都审计 `breaker.reset` 并发全局 `breaker.reset`。
+async fn reset_breaker(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let scope = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .and_then(Scope::parse)
+        .ok_or_else(|| AppError::validation("scope 必须是 send 或 page_write"))?;
+    let was_open = state.breaker.reset(&state.db, scope, &now_iso()).await?;
+    let _ = state
+        .audit
+        .record(AUDIT_BREAKER_RESET, Some(scope.as_str()), None, None, "ok", json!({ "scope": scope, "was_open": was_open }))
+        .await;
+    state.task_events.publish(KIND_BREAKER_RESET, None, None, None, json!({ "scope": scope, "was_open": was_open }));
+    Ok(ok(json!({ "scope": scope, "was_open": was_open, "breaker": state.breaker.snapshot() })))
 }

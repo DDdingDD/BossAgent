@@ -192,7 +192,7 @@ impl ConfirmationStore {
         }
     }
 
-    /// MCP / UI execute 重放：校验方向、动作、指纹与状态，成功则一次性 `consumed`。
+    /// MCP 重放：校验方向（票据 / 令牌 / 参数三者一致）、动作、指纹与状态，成功则一次性 `consumed`。
     pub fn consume(
         &self,
         id: Uuid,
@@ -213,6 +213,27 @@ impl ConfirmationStore {
                 "确认票据不属于当前方向",
             ));
         }
+        Self::consume_locked(t, now, action, project_id, job_id, params)
+    }
+
+    /// UI 发起的平台写（REST execute，ADR-015）：运行时令牌层之下没有 `McpScope`，只校验票据方向、动作、指纹与状态。
+    pub fn consume_ui(&self, id: Uuid, action: &str, project_id: i64, job_id: Option<i64>, params: &Value) -> Result<Ticket, AppError> {
+        let now = OffsetDateTime::now_utc();
+        let mut tickets = self.tickets.lock().expect("confirmation store poisoned");
+        let t = tickets
+            .get_mut(&id)
+            .ok_or_else(|| gone("确认票据不存在或已随重启丢失，请重新发起"))?;
+        if t.project_id != project_id {
+            return Err(AppError::confirmation(
+                ErrorCode::ConfirmationMismatch,
+                "确认票据不属于当前方向",
+            ));
+        }
+        Self::consume_locked(t, now, action, project_id, job_id, params)
+    }
+
+    /// 动作 / 指纹 / 过期 / 状态校验与一次性消费（调用方已持锁并校验过方向归属）。
+    fn consume_locked(t: &mut Ticket, now: OffsetDateTime, action: &str, project_id: i64, job_id: Option<i64>, params: &Value) -> Result<Ticket, AppError> {
         if t.action != action || t.job_id != job_id {
             return Err(AppError::confirmation(
                 ErrorCode::ConfirmationMismatch,
@@ -383,5 +404,26 @@ mod tests {
         assert!(store.is_empty());
         assert!(t.expires_in_seconds(OffsetDateTime::now_utc()) <= 0);
         assert!(!t.expires_at_iso().is_empty());
+    }
+
+    #[test]
+    fn ui_consume_checks_scope_action_params_and_consumes_once() {
+        let store = ConfirmationStore::new();
+        let ticket = store.issue("send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" }), json!({}), Some("hi")).ticket;
+        assert_eq!(store.consume_ui(ticket.id, "send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap_err().code, ErrorCode::ConfirmationNotApproved);
+        store.approve(ticket.id).unwrap();
+        // 方向 / 岗位 / 参数不符都不消费
+        for (project, job, params) in [
+            (2, Some(7), json!({ "job_id": 7, "text": "hi" })),
+            (1, Some(8), json!({ "job_id": 7, "text": "hi" })),
+            (1, Some(7), json!({ "job_id": 7, "text": "changed" })),
+        ] {
+            assert_eq!(store.consume_ui(ticket.id, "send_message", project, job, &params).unwrap_err().code, ErrorCode::ConfirmationMismatch);
+        }
+        assert_eq!(store.consume_ui(ticket.id, "send_greeting", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap_err().code, ErrorCode::ConfirmationMismatch);
+        assert_eq!(store.get(ticket.id).unwrap().status, TicketStatus::Approved);
+        let consumed = store.consume_ui(ticket.id, "send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap();
+        assert_eq!((consumed.status, consumed.text_sha256.as_deref()), (TicketStatus::Consumed, Some(crate::util::sha256_hex(b"hi").as_str())));
+        assert_eq!(store.consume_ui(ticket.id, "send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap_err().code, ErrorCode::ConfirmationGone);
     }
 }

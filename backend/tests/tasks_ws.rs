@@ -56,6 +56,9 @@ async fn stream_starts_with_snapshot_then_forwards_updates_and_logs() {
     // 快照带当前方向的登录状态视图（从未登录 → missing）
     assert_eq!(first["payload"]["login_state"]["status"], json!("missing"));
     assert_eq!(first["payload"]["login_state"]["project_id"], json!(pid));
+    // 快照带两个 scope 的熔断状态与「正在执行」的平台写（空闲时为 null）
+    assert_eq!((first["payload"]["breaker"]["send"]["open"].clone(), first["payload"]["breaker"]["page_write"]["open"].clone()), (json!(false), json!(false)));
+    assert!(first["payload"]["active_attempt"].is_null());
 
     // 2. 入队（queued）→ 启动（running）→ 日志：按序到达，信封带 task_id / project_id / status
     let (_slot, _cancel, row) = launch_fake_task(st, pid, TaskKind::Login).await;

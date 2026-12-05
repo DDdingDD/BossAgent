@@ -376,7 +376,8 @@ pub async fn store_history(state: &AppState, conversation_id: i64, my_uid: i64, 
         .await
 }
 
-async fn require_job(state: &AppState, project_id: i64, job_id: i64) -> Result<JobRow, AppError> {
+/// 岗位存在且属于该方向（`JobRepo::get` 不按方向过滤，这里显式比对）；否则 404。平台写预览 / 执行同样用它。
+pub(crate) async fn require_job(state: &AppState, project_id: i64, job_id: i64) -> Result<JobRow, AppError> {
     state
         .db
         .with_conn(move |c| JobRepo::get(c, job_id))
@@ -389,8 +390,8 @@ async fn local_row(state: &AppState, project_id: i64, job_id: i64) -> Result<Opt
     state.db.with_conn(move |c| ConversationRepo::by_job(c, project_id, job_id)).await
 }
 
-/// 方向 Cookie 桶与请求头：桶不在 → `COOKIE_NOT_READY`（不借用其他方向，ARCH §11.5）。
-fn cookie_header(state: &AppState, project_id: i64) -> Result<(CookieBucket, String), AppError> {
+/// 方向 Cookie 桶与请求头：桶不在 → `COOKIE_NOT_READY`（不借用其他方向，ARCH §11.5）。平台写预览 / 执行同样用它。
+pub(crate) fn cookie_header(state: &AppState, project_id: i64) -> Result<(CookieBucket, String), AppError> {
     let not_ready = || AppError::cookie_not_ready("方向登录态未就绪，请先刷新登录态");
     let bucket = state.cookies.get(project_id).ok_or_else(not_ready)?;
     let header = bucket.header().ok_or_else(not_ready)?;

@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
             SidecarClient::detached()
         }
     };
-    let state = AppState::new(cfg, paths, db, audit, env_report, actual_port, shutdown, sidecar);
+    let mut state = AppState::new(cfg, paths, db, audit, env_report, actual_port, shutdown, sidecar);
     tracing::info!(port = actual_port, home = %state.paths.home.display(), "BossAgent backend listening");
 
     // 启动对账（ARCH §12.5）：上次进程遗留的 queued / running / stopping 判为 failed(TASK_ORPHANED)，不自动续跑
@@ -93,6 +93,17 @@ async fn main() -> anyhow::Result<()> {
         }
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "orphan task reconcile failed"),
+    }
+    // 平台写熔断：从设置读回上次进程留下的打开状态（重启不自动解除，ARCH §8.4）；读不回则保持全部关闭并记日志
+    match bossagent_backend::zhipin::breaker::CircuitBreaker::load(&state.db).await {
+        Ok(breaker) => state.breaker = std::sync::Arc::new(breaker),
+        Err(e) => tracing::error!(error = %e, "breaker state could not be loaded; all scopes start closed"),
+    }
+    // 平台写尝试对账（ARCH §10.7）：遗留的 reserved → released，attempted → 待核对（不自动续跑）
+    match bossagent_backend::messaging::reconcile::startup(&state).await {
+        Ok(count) if count > 0 => tracing::warn!(count, "platform write attempts from previous run reconciled"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "platform write attempt reconcile failed"),
     }
     // 遗留 Chrome（上次进程被强杀）：按命令行归属（--user-data-dir=<HOME>/projects/…）识别并关闭（§4.4 规则 5）
     let legacy = bossagent_backend::browser::cdp::reconcile_startup(&state).await;
