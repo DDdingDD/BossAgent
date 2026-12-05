@@ -247,6 +247,32 @@ impl JobRepo {
         .optional()
     }
 
+    /// 按平台 `encrypt_job_id` 定位岗位（会话好友列表与本地岗位配对）；同值多行时取最近入库的一行。
+    pub fn get_by_encrypt_job_id(conn: &Connection, project_id: i64, encrypt_job_id: &str) -> rusqlite::Result<Option<JobRow>> {
+        conn.query_row(
+            &format!("SELECT {COLS} FROM jobs WHERE project_id = ?1 AND encrypt_job_id = ?2 ORDER BY id DESC LIMIT 1"),
+            params![project_id, encrypt_job_id],
+            row_to_job,
+        )
+        .optional()
+    }
+
+    /// 一批平台 `encrypt_job_id` 对应的完整行（会话全量同步配对用；分块 `IN` 查询，顺序由调用方按 `encrypt_job_id` 重排）。
+    pub fn list_by_encrypt_job_ids(conn: &Connection, project_id: i64, encrypt_job_ids: &[String]) -> rusqlite::Result<Vec<JobRow>> {
+        let mut out = Vec::new();
+        for chunk in encrypt_job_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT {COLS} FROM jobs WHERE project_id = ? AND encrypt_job_id IN ({placeholders}) ORDER BY id");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<&dyn rusqlite::ToSql> = vec![&project_id];
+            values.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
+            for row in stmt.query_map(values.as_slice(), row_to_job)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn count(conn: &Connection, project_id: i64) -> rusqlite::Result<i64> {
         conn.query_row("SELECT COUNT(*) FROM jobs WHERE project_id = ?1", params![project_id], |r| r.get(0))
     }

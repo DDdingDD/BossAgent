@@ -4,6 +4,7 @@ pub mod agent;
 pub mod audit;
 pub mod candidates;
 pub mod confirmations;
+pub mod conversations;
 pub mod env;
 pub mod health;
 pub mod jobs;
@@ -39,6 +40,7 @@ pub fn router() -> Router<AppState> {
         .merge(profile::router())
         .merge(suggestions::router())
         .merge(tailored::router())
+        .merge(conversations::router())
         .merge(audit::router())
         .merge(settings::router())
         .merge(confirmations::router())

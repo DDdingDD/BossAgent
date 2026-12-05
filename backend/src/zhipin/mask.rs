@@ -41,7 +41,8 @@ const TLDS: &[&str] = &[
 ];
 
 /// ✱ 交换卡片的显式标记（顶层或 `body` 下，未经真实历史验证；首次真实同步后固化）。
-const EXCHANGE_MARKERS: &[&str] = &["exchangeCard", "wechatExchange", "wechatExchangeCard", "exchangeWechat", "wechatCard"];
+const EXCHANGE_MARKERS: &[&str] =
+    &["exchangeCard", "isExchangeCard", "wechatExchange", "wechatExchangeCard", "exchangeWechat", "wechatCard"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensitiveKind {

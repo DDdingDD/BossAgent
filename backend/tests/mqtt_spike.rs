@@ -8,10 +8,10 @@
 //!      服务端是否回显 `Sec-WebSocket-Protocol`；
 //!   C. 发一条真实消息后 PUBACK 与 `historyMsg` 能否核验（仅在显式设置 `BOSSAGENT_SPIKE_SEND` 时才发）。
 //!
-//! 传输层已提升为生产代码（ADR-029）：握手 / 帧读写用 `zhipin::ws`，MQTT 与 Protobuf 编解码用 `zhipin::protocol`，
-//! 握手形态与 CONNECT / CONNACK / PUBLISH / PUBACK 用 `zhipin::mqtt`——它们的单元测试（含与 BossKit 逐字节一致的
-//! 向量、与 tungstenite 服务端的互通）都在生产模块里，这里不再重复。spike 本身只保留 HTTPS 读、逐个形态的报告、
-//! 发送后的历史核验，以及不联网的解析 / 输入校验测试。
+//! 传输层与会话读接口已提升为生产代码（ADR-029）：握手 / 帧读写用 `zhipin::ws`，MQTT 与 Protobuf 编解码用 `zhipin::protocol`，
+//! 握手形态与 CONNECT / CONNACK / PUBLISH / PUBACK 用 `zhipin::mqtt`，好友列表 / 历史解析用 `zhipin::history`——它们的单元测试
+//! （含与 BossKit 逐字节一致的向量、与 tungstenite 服务端的互通）都在生产模块里，这里不再重复。spike 本身只保留 HTTPS 读、
+//! 逐个形态的报告、发送后的历史核验，以及不联网的输入校验测试。
 //!
 //! 安全：Cookie 文件必须放在仓库之外，读取后立即删除；报告只打印长度 / 掩码 / 字段名 / 响应码，绝不打印
 //! Cookie、token、wt2 的值（回显的子协议若不是字面量 `mqtt` 也只打掩码）。
@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bossagent_backend::zhipin::cookies::COOKIE_NAMES;
+use bossagent_backend::zhipin::history::{FRIEND_LIST_PATH, Friend, HISTORY_PATH, has_exact_outgoing_text, parse_friend_page, positive_int};
 use bossagent_backend::zhipin::http::{
     check_api_code, ensure_crypto_provider, BASE_URL, CONNECT_TIMEOUT, DEFAULT_MAX_BYTES, REQUEST_TIMEOUT, USER_AGENT,
 };
@@ -44,8 +45,6 @@ const TARGET_INDEX_ENV: &str = "BOSSAGENT_SPIKE_TO_INDEX";
 /// BossKit 求职者侧脚本里的 Referer（浏览器请求头形态）。
 const BROWSER_REFERER: &str = "https://www.zhipin.com/web/geek/jobs?query=AI%20Agent";
 const WT_PATH: &str = "/wapi/zppassport/get/wt";
-const FRIEND_LIST_PATH: &str = "/wapi/zprelation/friend/getGeekFriendList.json";
-const HISTORY_PATH: &str = "/wapi/zpchat/geek/historyMsg";
 
 fn report(line: impl Display) {
     eprintln!("{line}");
@@ -165,71 +164,22 @@ async fn read_step(client: &reqwest::Client, style: HeaderStyle, label: &str, pa
 
 // ---------------------------------------------------------------- 响应解析
 
-/// 会话列表里的一项（只保留 spike 用得到的字段）。
-struct Friend {
-    uid: i64,
-    encrypt_boss_id: String,
-    friend_source: i64,
-    encrypt_job_id: String,
-    brand: Option<String>,
-    job_name: Option<String>,
-}
-
 struct Account {
     user_id: i64,
     token: String,
 }
 
-/// 正整数：JSON 数字或数字串（BOSS 两种形态都有）。
-fn positive_int(value: &Value) -> Option<i64> {
-    let n = match value {
-        Value::Number(n) => n.as_i64()?,
-        Value::String(s) => s.parse().ok()?,
-        _ => return None,
-    };
-    (n > 0).then_some(n)
-}
-
+/// 非空字符串字段（spike 自己读 `getUserInfo` / `get/wt` 用；好友列表与历史的解析在生产 `zhipin::history`）。
 fn non_empty(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// BossKit `friend_job_id`：`encryptJobId` 直挂或在 `jobInfo` / `jobBaseInfo` 下。
-fn friend_job_id(item: &Value) -> Option<&str> {
-    ["/encryptJobId", "/jobInfo/encryptJobId", "/jobBaseInfo/encryptJobId"]
-        .iter()
-        .find_map(|path| item.pointer(path))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
+/// 生产 `parse_friend_page` 的首项字段清单（报告用）。
+fn first_friend_keys(body: &Value) -> Vec<String> {
+    body["zpData"]["result"][0].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
 }
 
-fn friend_from(item: &Value) -> Option<Friend> {
-    Some(Friend {
-        uid: positive_int(&item["uid"])?,
-        encrypt_boss_id: non_empty(&item["encryptBossId"])?,
-        friend_source: positive_int(&item["friendSource"]).unwrap_or(0),
-        encrypt_job_id: friend_job_id(item)?.to_owned(),
-        brand: non_empty(&item["brandName"]),
-        job_name: non_empty(&item["jobName"]),
-    })
-}
-
-fn parse_friends(body: &Value) -> Vec<Friend> {
-    body["zpData"]["result"].as_array().map(|items| items.iter().filter_map(friend_from).collect()).unwrap_or_default()
-}
-
-fn message_text(item: &Value) -> Option<&str> {
-    item["text"].as_str().or_else(|| item["body"]["text"].as_str()).filter(|t| !t.is_empty())
-}
-
-/// BossKit `has_exact_outgoing_text`：from = 本人、to = 目标、文本完全相同。
-fn has_exact_outgoing_text(messages: &[Value], user_id: i64, target_uid: i64, text: &str) -> bool {
-    messages.iter().any(|m| {
-        positive_int(&m["from"]["uid"]) == Some(user_id) && positive_int(&m["to"]["uid"]) == Some(target_uid) && message_text(m) == Some(text)
-    })
-}
-
-/// 百分号编码（RFC 3986 非保留字符除外），用于查询串。
+/// 百分号编码（RFC 3986 非保留字符除外），用于 spike 自己拼的查询串（生产客户端用 reqwest 的 `.query()`）。
 fn query_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -279,10 +229,9 @@ async fn read_round(http: &reqwest::Client, style: HeaderStyle, cookie: &str, co
             (cookie_wt2.to_owned(), false)
         }
     };
-    let friends = if friends_step.ok { parse_friends(&friends_step.data) } else { Vec::new() };
+    let friends = if friends_step.ok { parse_friend_page(&friends_step.data).0 } else { Vec::new() };
     if friends_step.ok {
-        let keys: Vec<String> = friends_step.data["zpData"]["result"][0].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-        report(format!("SPIKE[{tag}] 会话列表 {} 项；首项字段 {keys:?}", friends.len()));
+        report(format!("SPIKE[{tag}] 会话列表 {} 项；首项字段 {:?}", friends.len(), first_friend_keys(&friends_step.data)));
         for (i, friend) in friends.iter().enumerate() {
             report(format!(
                 "SPIKE[{tag}] {}. {} · {} · encryptJobId {} · uid {} 位数字 · friendSource {}",
@@ -569,6 +518,7 @@ async fn geek_side_mqtt_viability() {
 
 #[test]
 fn history_and_friend_list_parsing() {
+    // spike 经生产 `zhipin::history` 解析好友列表与历史：这里只钉住 spike 用到的入口与字段形态
     let messages = vec![
         json!({"from": {"uid": "100"}, "to": {"uid": 200}, "body": {"text": "您好"}}),
         json!({"from": {"uid": 999}, "to": {"uid": 200}, "text": "您好"}),
@@ -576,16 +526,20 @@ fn history_and_friend_list_parsing() {
     assert!(has_exact_outgoing_text(&messages, 100, 200, "您好"));
     assert!(!has_exact_outgoing_text(&messages, 999, 200, "您好呀"), "文本必须完全相同");
     assert!(!has_exact_outgoing_text(&messages, 100, 201, "您好"), "收件人必须相同");
-    let friends = parse_friends(&json!({"zpData": {"result": [
+    let body = json!({"zpData": {"hasMore": false, "result": [
         {"uid": 7, "encryptBossId": "B1", "friendSource": 1, "brandName": "甲公司", "jobName": "后端", "jobInfo": {"encryptJobId": "J1"}},
         {"uid": "8", "encryptBossId": "B2", "encryptJobId": "J2"},
         {"uid": 0, "encryptBossId": "B3", "encryptJobId": "J3"},
         {"encryptBossId": "B4", "encryptJobId": "J4"}
-    ]}}));
+    ]}});
+    let (friends, has_more) = parse_friend_page(&body);
+    assert!(!has_more);
     assert_eq!(friends.len(), 2, "uid 为 0 或缺失的项丢弃");
     assert_eq!((friends[0].uid, friends[0].encrypt_job_id.as_str(), friends[0].brand.as_deref()), (7, "J1", Some("甲公司")));
     assert_eq!((friends[1].uid, friends[1].encrypt_job_id.as_str(), friends[1].friend_source), (8, "J2", 0));
-    assert!(parse_friends(&json!({"code": 0})).is_empty());
+    assert_eq!(first_friend_keys(&body).len(), 6, "报告用的首项字段清单");
+    let friends: Vec<Friend> = parse_friend_page(&json!({"code": 0})).0;
+    assert!(friends.is_empty());
     assert_eq!(positive_int(&json!(12)), Some(12));
     assert_eq!(positive_int(&json!("0")), None);
     assert_eq!(positive_int(&json!("x")), None);

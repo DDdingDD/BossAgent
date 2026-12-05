@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod candidates;
+pub mod conversations;
 pub mod jobs;
 pub mod profile;
 pub mod projects;
