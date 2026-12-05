@@ -14,7 +14,7 @@ The repository has four separately built components:
 - `crawler/`: Python JSONL sidecar; real mode preloads DrissionPage on the main thread before the stdin loop, while the self-test stays dependency-free.
 - `resources/`: Pi extension and bundled skills loaded by the backend-managed Pi process.
 
-`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M3 code implements 23 MCP tools (12 read + 11 write; M1 had 11, M2 18), not the planned final set of 32 (16 read + 16 write), so verify implementation in `backend/src` rather than treating every documented module as present.
+`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M4 code implements 28 MCP tools (14 read + 14 write; M1 had 11, M2 18, M3 23), not the planned final set of 32 (16 read + 16 write), so verify implementation in `backend/src` rather than treating every documented module as present.
 
 ## Setup and development
 

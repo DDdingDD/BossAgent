@@ -2,8 +2,8 @@
 //!
 //! 覆盖：随包扩展 `resources/pi-extensions/bossagent.ts` 被真实 Pi 以 `-e` 加载（`get_commands` 含 `bossagent:health`，
 //! 无 `extension_error`）；`resources_discover` 贡献的 `resources/skills` 被真实 Pi 识别（`skill:job-search` /
-//! `skill:resume-match` / `skill:tailor-resume` 命令）；`/bossagent:health` → `disposition:"handled"`，`entry_appended` 的 `bossagent.health`
-//! 条目里声明的工具恰为 23 个 `mcp__bossagent__*`，无内置工具与 `tool_search`；`--approve` 是一次性信任决定，前后
+//! `skill:resume-match` / `skill:tailor-resume` / `skill:hr-communication` 命令）；`/bossagent:health` → `disposition:"handled"`，`entry_appended` 的 `bossagent.health`
+//! 条目里声明的工具恰为 28 个 `mcp__bossagent__*`，无内置工具与 `tool_search`；`--approve` 是一次性信任决定，前后
 //! `trust.json` 无变化；
 //! 条目里的 `agentDir` 指向自管目录 `<HOME>/agent/pi`，而非 `~/.pi/agent`（ADR-021）。
 //! 技能正文是否内联进系统提示（`before_agent_start`）需要模型回合，留给 S9 的真实模型 e2e 人工验收。
@@ -138,7 +138,7 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
     assert!(health_cmd["sourceInfo"]["path"].as_str().is_some_and(|p| p.ends_with("bossagent.ts")), "{health_cmd}");
 
     // `resources_discover` → skillPaths：真实 Pi 读到了随包技能（front-matter 合法才会出现在命令表；清单同 `skills.rs`）
-    for skill in ["job-search", "resume-match", "tailor-resume"] {
+    for skill in ["job-search", "resume-match", "tailor-resume", "hr-communication"] {
         let skill_cmd = commands.iter().find(|c| c["name"] == format!("skill:{skill}")).unwrap_or_else(|| panic!("随包技能 {skill} 被 Pi 识别"));
         assert_eq!(skill_cmd["source"], json!("skill"));
         let skill_path = skill_cmd["sourceInfo"]["path"].as_str().expect("skill path");
@@ -170,6 +170,11 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
         "get_tailored_resume",
         "save_resume_suggestions",
         "save_tailored_resume",
+        "get_conversation",
+        "list_conversations",
+        "send_greeting",
+        "send_message",
+        "exchange_wechat",
     ]
     .iter()
     .map(|t| format!("mcp__bossagent__{t}"))
@@ -190,9 +195,9 @@ async fn real_pi_loads_extension_and_health_reports_only_mcp_tools() {
     };
     eprintln!("health tools ready after {attempts} attempt(s): {}", data["tools"]);
 
-    // 验证项 #4：恰好 23 个 mcp__bossagent__*，无内置工具、无 tool_search
+    // 验证项 #4：恰好 28 个 mcp__bossagent__*，无内置工具、无 tool_search
     assert!(tool_names(&data).iter().all(|t| t.starts_with("mcp__bossagent__")), "{data}");
-    assert_eq!(state.pi.snapshot().health_tools, Some(23));
+    assert_eq!(state.pi.snapshot().health_tools, Some(28));
     assert_eq!(data["piVersion"], json!(pkg.version));
     assert_eq!(data["model"], snap.model.as_ref().map(|m| m["id"].clone()).unwrap_or(Value::Null), "条目记录当前模型 id");
     // 验证项 #11：Pi 使用的是自管目录，不是 ~/.pi/agent

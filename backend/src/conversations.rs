@@ -7,10 +7,11 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use time::OffsetDateTime;
 
 use crate::error::{AppError, ErrorCode};
+use crate::jobs::query::JobFilter;
 use crate::resumes::suggestions::JobBrief;
 use crate::state::AppState;
 use crate::storage::repos::conversations::{
@@ -170,6 +171,65 @@ pub async fn get_by_job(
         Some(row) => Ok(Some(detail(state, row, limit).await?)),
         None => Ok(None),
     }
+}
+
+/// MCP `list_conversations` 不带岗位时检查的最近岗位数。
+pub const RECENT_JOBS: usize = 3;
+/// MCP `list_conversations` 一次最多检查的岗位数。
+pub const MAX_LIST_JOBS: usize = 5;
+
+/// MCP `list_conversations` 的一项：岗位 id + 该岗位的会话（没有会话为 `None`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct JobConversation {
+    pub job_id: i64,
+    pub conversation: Option<ConversationDetail>,
+}
+
+/// 按岗位批量读取会话（MCP `list_conversations`）：显式给出时 1–[`MAX_LIST_JOBS`] 个岗位（去重、保持给定顺序）；
+/// 缺省取最近 [`RECENT_JOBS`] 个已缓存岗位（最新发现在前，与 `search_jobs` 缺省排序一致）。
+/// `refresh` 语义同 [`get_by_job`]：为 true 时逐个同步平台并落库，任一失败即整体报错（此前已同步的已落库）。
+/// 岗位不属于该方向 → 404。
+pub async fn list_by_jobs(
+    state: &AppState,
+    project_id: i64,
+    job_ids: Option<&[i64]>,
+    refresh: bool,
+    limit: usize,
+) -> Result<Vec<JobConversation>, AppError> {
+    let ids: Vec<i64> = match job_ids {
+        Some(ids) => {
+            if ids.is_empty() || ids.len() > MAX_LIST_JOBS {
+                return Err(AppError::validation(format!("job_ids 须为 1–{MAX_LIST_JOBS} 个岗位")));
+            }
+            let mut unique: Vec<i64> = Vec::with_capacity(ids.len());
+            for id in ids {
+                if *id <= 0 {
+                    return Err(AppError::validation("job_id 必须是正整数"));
+                }
+                if !unique.contains(id) {
+                    unique.push(*id);
+                }
+            }
+            unique
+        }
+        None => recent_job_ids(state, project_id).await?,
+    };
+    let mut items = Vec::with_capacity(ids.len());
+    for job_id in ids {
+        // 无论是否 refresh 都先确认岗位属于该方向：错误 id 得到 404 而不是「没有会话」
+        require_job(state, project_id, job_id).await?;
+        let conversation = get_by_job(state, project_id, job_id, refresh, limit).await?;
+        items.push(JobConversation { job_id, conversation });
+    }
+    Ok(items)
+}
+
+/// 最近 [`RECENT_JOBS`] 个已缓存岗位 id（最新发现在前，与 `search_jobs` 缺省排序一致）。
+async fn recent_job_ids(state: &AppState, project_id: i64) -> Result<Vec<i64>, AppError> {
+    let filter = JobFilter::from_query(&json!({ "limit": RECENT_JOBS }), project_id, (MAX_LIST_JOBS as u64, RECENT_JOBS as u64))?;
+    let (rows, _) = state.db.with_conn(move |c| JobRepo::list(c, &filter)).await?;
+    // `JobRepo::list` 多取一行供调用方判断 has_more，这里不需要
+    Ok(rows.into_iter().take(RECENT_JOBS).map(|job| job.id).collect())
 }
 
 /// 经 HTTPS 拉取该岗位的会话与历史并落库；平台侧没有会话（或岗位无 `encrypt_job_id`）时为 `None`。

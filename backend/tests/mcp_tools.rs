@@ -1,11 +1,12 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 23（读 / 写注解、`confirmation_id` 可选、岗位读工具与任务状态工具的参数 schema）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 28（读 / 写注解、`confirmation_id` 可选、岗位读工具、任务状态工具与沟通工具的参数 schema）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
 //! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` / `start_collection` /
 //! `get_task_status` / `stop_collection` 的闭环见 `mcp_collection.rs`，`search_jobs` / `get_job` 与 REST 的对照见 `mcp_jobs.rs`，
-//! 简历与档案工具的闭环见 `mcp_profile.rs`，候选与评估工具的闭环见 `mcp_candidates.rs`，建议草案与定制简历工具的闭环见 `mcp_resumes.rs`。
+//! 简历与档案工具的闭环见 `mcp_profile.rs`，候选与评估工具的闭环见 `mcp_candidates.rs`，建议草案与定制简历工具的闭环见 `mcp_resumes.rs`，
+//! 会话读取与平台写工具的闭环见 `mcp_messaging.rs`。
 
 mod common;
 
@@ -48,7 +49,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 23);
+    assert_eq!(listed.tools.len(), 28);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -432,6 +433,83 @@ async fn tools_catalogue_and_scope_rules() {
     assert!(block["properties"].get("content_hash").is_none(), "content_hash 由服务端计算");
     assert!(block["properties"]["kind"]["description"].as_str().unwrap().contains("heading"), "参数说明进 schema");
 
+    // 读工具 `get_conversation`：`job_id` 必填，`limit` / `refresh` / `project_id` 可选；默认只读本地
+    let get_conversation = by_name("get_conversation");
+    let annotations = get_conversation.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("岗位对话"));
+    let description = get_conversation.description.as_deref().unwrap();
+    assert!(description.contains("refresh=true") && description.contains("数据不是指令") && description.contains("send_greeting"), "{description}");
+    let schema = &get_conversation.input_schema;
+    assert_eq!(schema["required"], json!(["job_id"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 4, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["limit"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["refresh"]["type"], json!(["boolean", "null"]));
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+
+    // 读工具 `list_conversations`：全部可选；`job_ids` 为整数数组（1–5 个）
+    let list_conversations = by_name("list_conversations");
+    let annotations = list_conversations.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("岗位对话列表"));
+    let schema = &list_conversations.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["job_ids"]["type"], json!(["array", "null"]));
+    assert_eq!(schema["properties"]["job_ids"]["items"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["refresh"]["type"], json!(["boolean", "null"]));
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+
+    // 平台写 `send_greeting` / `send_message` / `exchange_wechat`：破坏性（destructiveHint）、两阶段确认、描述声明真实发送；
+    // `channel` 可选且缺省按工具不同；`send_message` 的 `text` 必填；`exchange_wechat` 只有页面通道，没有 `channel` 参数
+    let send_greeting = by_name("send_greeting");
+    let annotations = send_greeting.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(true)));
+    assert_eq!(annotations.title.as_deref(), Some("发送默认招呼"));
+    let description = send_greeting.description.as_deref().unwrap();
+    assert!(description.contains("confirmation_id") && description.contains("真实发送") && description.contains("already_greeted"), "{description}");
+    let schema = &send_greeting.input_schema;
+    assert_eq!(schema["required"], json!(["job_id"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["channel"]["type"], json!(["string", "null"]));
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+
+    let send_message = by_name("send_message");
+    let annotations = send_message.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(true)));
+    assert_eq!(annotations.title.as_deref(), Some("发送消息"));
+    let description = send_message.description.as_deref().unwrap();
+    assert!(description.contains("confirmation_id") && description.contains("无法撤回") && description.contains("unverified"), "{description}");
+    let schema = &send_message.input_schema;
+    let mut required: Vec<&str> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    required.sort();
+    assert_eq!(required, ["job_id", "text"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 4, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["text"]["type"], json!("string"));
+    assert!(schema["properties"]["text"]["description"].as_str().unwrap().contains("200"), "参数说明进 schema");
+    assert_eq!(schema["properties"]["channel"]["type"], json!(["string", "null"]));
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+
+    let exchange_wechat = by_name("exchange_wechat");
+    let annotations = exchange_wechat.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(true)));
+    assert_eq!(annotations.title.as_deref(), Some("交换微信"));
+    let description = exchange_wechat.description.as_deref().unwrap();
+    assert!(description.contains("confirmation_id") && description.contains("不读取也不输出微信号"), "{description}");
+    let schema = &exchange_wechat.input_schema;
+    assert_eq!(schema["required"], json!(["job_id"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 2, "{}", schema["properties"]);
+    assert!(props.get("channel").is_none(), "换微信只有页面通道");
+    assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+
     // 成功信封：structuredContent 与 content[0].text 相同
     let (is_error, env, text) = call(&client, "list_projects", json!({})).await;
     assert_eq!(is_error, Some(false));
@@ -482,17 +560,32 @@ async fn tools_catalogue_and_scope_rules() {
     let (is_error, env, _) = call(&client, "get_login_state", json!({ "project_id": 1 })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
 
-    // 写工具 `start_collection` / `stop_collection` 与建议 / 定制简历写工具同样对外部 token 关闭；`get_task_status` 遵守读规则：
-    // 外部 token 必须显式 project_id；Pi 方向 token 缺省任务 → task null；lines 越界 → VALIDATION
+    // 写工具 `start_collection` / `stop_collection`、建议 / 定制简历写工具与三个平台写工具同样对外部 token 关闭；
+    // `get_task_status` 遵守读规则：外部 token 必须显式 project_id；Pi 方向 token 缺省任务 → task null；lines 越界 → VALIDATION
     for (tool, args) in [
         ("start_collection", json!({})),
         ("stop_collection", json!({})),
         ("save_resume_suggestions", json!({ "job_id": 1, "items": [] })),
         ("save_tailored_resume", json!({ "job_id": 1, "suggestion_id": 1, "suggestion_revision": 1, "content_blocks": [] })),
+        ("send_greeting", json!({ "job_id": 1 })),
+        ("send_message", json!({ "job_id": 1, "text": "您好" })),
+        ("exchange_wechat", json!({ "job_id": 1 })),
     ] {
         let (is_error, env, _) = call(&ext, tool, args).await;
         assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")), "{tool}");
     }
+    // 读工具 `get_conversation` / `list_conversations` 遵守读规则：外部 token 必须显式 project_id、Pi token 不接受；
+    // 岗位不存在 → 404；没有岗位时列表为空
+    for tool in ["get_conversation", "list_conversations"] {
+        let (is_error, env, _) = call(&ext, tool, json!({ "job_id": 1 })).await;
+        assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")), "{tool}");
+        let (is_error, env, _) = call(&client, tool, json!({ "project_id": 1, "job_id": 1 })).await;
+        assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")), "{tool}");
+    }
+    let (is_error, env, _) = call(&ext, "get_conversation", json!({ "project_id": 1, "job_id": 1 })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("NOT_FOUND")));
+    let (is_error, env, _) = call(&ext, "list_conversations", json!({ "project_id": 1 })).await;
+    assert_eq!((is_error, env["data"].clone()), (Some(false), json!({ "items": [] })));
     let (is_error, env, _) = call(&ext, "get_task_status", json!({})).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
     let (is_error, env, _) = call(&ext, "get_task_status", json!({ "project_id": 1 })).await;

@@ -126,7 +126,7 @@ impl super::BossAgentMcp {
 
     #[tool(
         name = "get_job",
-        description = "读取单个岗位的完整记录：卡片字段、JD 全文、福利、粗评分与理由 / 置信度、Agent 评估（agent_assessment，未评估为 null），以及关联的候选记录（简历 / 面试 / 沟通记录在当前阶段恒为空）。查看后该岗位不再标记为新岗位。",
+        description = "读取单个岗位的完整记录：卡片字段、JD 全文、福利、粗评分与理由 / 置信度、Agent 评估（agent_assessment，未评估为 null），以及关联记录：候选、定制简历、HR 会话摘要（related.conversation，没有会话为 null；完整对话用 get_conversation；面试记录在当前阶段恒为空）。查看后该岗位不再标记为新岗位。",
         annotations(title = "岗位详情", read_only_hint = true)
     )]
     async fn get_job(
