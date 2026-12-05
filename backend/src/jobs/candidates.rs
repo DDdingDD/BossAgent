@@ -287,16 +287,19 @@ pub async fn put(
     let written = state
         .db
         .with_conn(move |c| -> rusqlite::Result<Result<Written, AppError>> {
-            let (job, current) = match locate(c, job_id, project_id, &status)? {
+            let tx = c.unchecked_transaction()?;
+            let (job, current) = match locate(&tx, job_id, project_id, &status)? {
                 Ok(found) => found,
                 Err(e) => return Ok(Err(e)),
             };
-            CandidateRepo::upsert_status(c, project_id, job_id, &status, &ts)?;
+            CandidateRepo::upsert_status(&tx, project_id, job_id, &status, &ts)?;
             let note_changed = match &note {
-                Some(n) => CandidateRepo::set_note(c, project_id, job_id, n.as_deref(), &ts)? > 0,
+                Some(n) => CandidateRepo::set_note(&tx, project_id, job_id, n.as_deref(), &ts)? > 0,
                 None => false,
             };
-            let row = CandidateRepo::get(c, project_id, job_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            JobRepo::clear_is_new(&tx, job_id)?;
+            let row = CandidateRepo::get(&tx, project_id, job_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            tx.commit()?;
             Ok(Ok(Written { job, from: current.map(|r| r.status), row, note_changed }))
         })
         .await?;

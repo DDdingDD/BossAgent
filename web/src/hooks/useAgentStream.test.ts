@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { initialState, parseJobsUpdated, parseProfileUpdated, reducer } from './useAgentStream';
-import type { ConfirmationResolved, Ticket } from '../types';
+import { dispatchDataEvent, initialState, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
+import type { ConfirmationResolved, Envelope, Ticket } from '../types';
 
 function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
   return {
@@ -66,6 +66,43 @@ describe('confirmation hydration ordering', () => {
 
     expect(state.confirmations.t1.status).toBe('consumed');
     expect(state.confirmationResolutions.t1.seq).toBe(20);
+  });
+});
+
+describe('replayed business events', () => {
+  function replay(kind: string, seq: number, payload: unknown) {
+    const actions: Action[] = [];
+    const env: Envelope = { kind, seq, ts: '2026-12-05T12:00:00Z', payload };
+    dispatchDataEvent((action) => actions.push(action), env, new Set());
+    return actions.reduce(reducer, initialState);
+  }
+
+  it('feeds jobs and profile compensation through the live reducers', () => {
+    const jobs = replay('jobs.updated', 31, { reason: 'assessment', inserted: 0, updated: 2, rejected: 1 });
+    expect(jobs.jobsUpdated).toEqual({ seq: 31, reason: 'assessment', inserted: 0, updated: 2, rejected: 1 });
+    expect(jobs.lastSeq).toBe(31);
+
+    const profile = replay('profile.updated', 32, { reason: 'confirm', counts: { pending: 1, confirmed: 4, rejected: 0 } });
+    expect(profile.profileUpdated).toEqual({ seq: 32, reason: 'confirm', counts: { pending: 1, confirmed: 4, rejected: 0 } });
+    expect(profile.lastSeq).toBe(32);
+  });
+
+  it('ignores duplicate or late business event sequences', () => {
+    let state = reducer(initialState, { type: 'jobsUpdated', payload: { reason: 'assessment', updated: 2 }, seq: 31 });
+    state = reducer(state, { type: 'jobsUpdated', payload: { reason: 'candidate', updated: 1 }, seq: 30 });
+    state = reducer(state, { type: 'profileUpdated', payload: { reason: 'confirm' }, seq: 32 });
+    state = reducer(state, { type: 'profileUpdated', payload: { reason: 'reject' }, seq: 32 });
+
+    expect(state.jobsUpdated?.reason).toBe('assessment');
+    expect(state.jobsUpdated?.seq).toBe(31);
+    expect(state.profileUpdated?.reason).toBe('confirm');
+  });
+
+  it('requests authoritative reloads when replay is incomplete and resets on project switch', () => {
+    let state = reducer(initialState, { type: 'dataReload' });
+    state = reducer(state, { type: 'dataReload' });
+    expect(state.dataRevision).toBe(2);
+    expect(reducer(state, { type: 'reset' }).dataRevision).toBe(0);
   });
 });
 

@@ -275,12 +275,12 @@ impl JobRepo {
     /// 该岗位在本方向 `candidates` 表的记录摘要 `{status, note, created_at, updated_at}`（详情的 `related.candidate`）。
     pub fn candidate(conn: &Connection, project_id: i64, job_id: i64) -> rusqlite::Result<Option<Value>> {
         conn.query_row(
-            "SELECT status, COALESCE(note, ''), created_at, updated_at FROM candidates WHERE project_id = ?1 AND job_id = ?2",
+            "SELECT status, note, created_at, updated_at FROM candidates WHERE project_id = ?1 AND job_id = ?2",
             params![project_id, job_id],
             |r| {
                 Ok(serde_json::json!({
                     "status": r.get::<_, String>(0)?,
-                    "note": r.get::<_, String>(1)?,
+                    "note": r.get::<_, Option<String>>(1)?,
                     "created_at": r.get::<_, String>(2)?,
                     "updated_at": r.get::<_, String>(3)?,
                 }))
@@ -348,12 +348,12 @@ impl JobRepo {
         Ok(changed)
     }
 
-    /// 写入一批 Agent 评估（单事务；只动 `agent_assessment_json`）；返回影响行数。
+    /// 写入一批 Agent 评估（单事务；同时清除已处理岗位的 `is_new`）；返回影响行数。
     pub fn update_assessments(conn: &Connection, project_id: i64, assessments: &[(i64, Value)]) -> rusqlite::Result<usize> {
         let tx = conn.unchecked_transaction()?;
         let mut changed = 0;
         {
-            let mut stmt = tx.prepare("UPDATE jobs SET agent_assessment_json = ?2 WHERE project_id = ?1 AND id = ?3")?;
+            let mut stmt = tx.prepare("UPDATE jobs SET agent_assessment_json = ?2, is_new = 0 WHERE project_id = ?1 AND id = ?3")?;
             for (id, assessment) in assessments {
                 changed += stmt.execute(params![project_id, json_text(assessment), id])?;
             }

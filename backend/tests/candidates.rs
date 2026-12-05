@@ -22,6 +22,13 @@ async fn set(state: &AppState, job_id: i64, status: &str, note: Option<&str>) ->
     rest(state, Method::PUT, &format!("/api/jobs/{job_id}/candidate"), Some(&body)).await
 }
 
+/// 列表筛选不会顺带查看详情，可安全观察 `is_new`。
+async fn is_new(state: &AppState, job_id: i64) -> bool {
+    let (status, body) = rest(state, Method::GET, "/api/jobs?is_new=1&limit=200", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["items"].as_array().unwrap().iter().any(|job| job["id"] == json!(job_id))
+}
+
 /// 候选列表里的岗位（`boss_job_id`）。
 fn listed(body: &Value, ids: &std::collections::BTreeMap<&'static str, i64>) -> Vec<&'static str> {
     names(&body["data"], ids)
@@ -40,7 +47,7 @@ async fn candidates_move_along_the_state_machine() {
     wait_pi_crashed(st).await;
     let ids = seed(st, pid).await;
     let foreign = seed(st, other).await;
-    let (j1, j2, j3, j5, j6) = (ids["j1"], ids["j2"], ids["j3"], ids["j5"], ids["j6"]);
+    let (j1, j2, j3, j4, j5, j6) = (ids["j1"], ids["j2"], ids["j3"], ids["j4"], ids["j5"], ids["j6"]);
     let mut rx = st.bus.subscribe();
 
     // 还没有候选：列表为空，关联里的 candidate 为 null
@@ -62,6 +69,7 @@ async fn candidates_move_along_the_state_machine() {
     );
     assert_eq!((card["status"].as_str(), card["note"].clone()), (Some("new"), Value::Null));
     assert_eq!(card["created_at"], card["updated_at"]);
+    assert!(!is_new(st, j1).await, "加入候选后不再是未处理的新岗位");
     let created_at = card["created_at"].as_str().unwrap().to_owned();
     for status in ["triaging", "shortlisted", "applied", "interviewing", "closed"] {
         let (code, body) = set(st, j1, status, None).await;
@@ -72,8 +80,8 @@ async fn candidates_move_along_the_state_machine() {
     let (status, body) = rest(st, Method::GET, &format!("/api/jobs/{j1}/related"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        (body["data"]["candidate"]["status"].as_str(), body["data"]["candidate"]["note"].as_str()),
-        (Some("closed"), Some(""))
+        (body["data"]["candidate"]["status"].as_str(), body["data"]["candidate"]["note"].clone()),
+        (Some("closed"), Value::Null)
     );
     let (status, body) = rest(st, Method::GET, &format!("/api/jobs/{j1}"), None).await;
     assert_eq!(
@@ -103,6 +111,23 @@ async fn candidates_move_along_the_state_machine() {
     assert_eq!(body["details"]["reachable"], json!(["new", "triaging", "shortlisted", "applied", "interviewing"]));
     let (status, body) = rest(st, Method::GET, &format!("/api/jobs/{j2}/related"), None).await;
     assert_eq!((status, body["data"]["candidate"].clone()), (StatusCode::OK, Value::Null), "{body}");
+    assert!(is_new(st, j2).await, "校验失败不得清除新增标记");
+
+    // 清零失败时，同一事务里的候选状态与备注也必须回滚
+    st.db
+        .with_conn_blocking(|c| {
+            c.execute_batch(&format!(
+                "CREATE TRIGGER test_fail_clear_is_new BEFORE UPDATE OF is_new ON jobs \
+                 WHEN OLD.id = {j4} AND NEW.is_new = 0 BEGIN SELECT RAISE(FAIL, 'test clear failure'); END;"
+            ))
+        })
+        .unwrap();
+    let (status, body) = set(st, j4, "new", Some("不应落库")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    st.db.with_conn_blocking(|c| c.execute_batch("DROP TRIGGER test_fail_clear_is_new")).unwrap();
+    let (_, body) = rest(st, Method::GET, &format!("/api/jobs/{j4}/related"), None).await;
+    assert_eq!(body["data"]["candidate"], Value::Null);
+    assert!(is_new(st, j4).await);
 
     // 不可跳级：状态保持不变
     let (status, body) = set(st, j3, "new", None).await;

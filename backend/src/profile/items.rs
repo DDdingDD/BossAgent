@@ -4,6 +4,7 @@
 //! 所有写操作都经 [`mutate_hook`]：审计 `profile.item.<via>` + 发布 `profile.updated{reason, counts}`。
 //! 服务端不信任调用方自报的来源：手动项的录入人与时间由服务端填写，简历项的 `source_ref` 由服务端在原文中定位，联系方式一律拒收。
 
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -822,6 +823,23 @@ enum Disposition {
     Skip,
 }
 
+fn classify_in_conn(
+    conn: &Connection,
+    project_id: i64,
+    keys: &[(i64, String, String)],
+) -> rusqlite::Result<Vec<Disposition>> {
+    keys.iter()
+        .map(|(resume_id, kind, label)| {
+            let existing = ProfileItemRepo::by_source_key(conn, project_id, *resume_id, kind, label)?;
+            Ok(match existing.iter().find(|r| r.status == PENDING) {
+                Some(row) => Disposition::Update(row.id),
+                None if !existing.is_empty() => Disposition::Skip,
+                None => Disposition::Create,
+            })
+        })
+        .collect()
+}
+
 async fn classify(
     state: &AppState,
     project_id: i64,
@@ -831,21 +849,7 @@ async fn classify(
         .iter()
         .map(|(_, item)| (item.resume_id.unwrap_or_default(), item.kind.clone(), item.label.clone()))
         .collect();
-    let dispositions = state
-        .db
-        .with_conn(move |c| {
-            keys.into_iter()
-                .map(|(resume_id, kind, label)| {
-                    let existing = ProfileItemRepo::by_source_key(c, project_id, resume_id, &kind, &label)?;
-                    Ok(match existing.iter().find(|r| r.status == PENDING) {
-                        Some(row) => Disposition::Update(row.id),
-                        None if !existing.is_empty() => Disposition::Skip,
-                        None => Disposition::Create,
-                    })
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .await?;
+    let dispositions = state.db.with_conn(move |c| classify_in_conn(c, project_id, &keys)).await?;
     Ok(dispositions)
 }
 
@@ -912,21 +916,25 @@ struct UpsertRows {
     counts: ProfileCounts,
 }
 
-/// 写入一批简历解析项（单事务）：新建 / 重写 / 跳过按 [`classify`] 的判定执行；新建与重写各审计一条、各发一次
-/// `profile.updated`。判定与写入在同一连接上完成，批内不会与用户在档案页的操作交错。
+/// 写入一批简历解析项（单事务）：分类与写入在同一临界区内完成，批内不会与用户在档案页的操作交错；
+/// 新建与重写各审计一条、各发一次 `profile.updated`。
 pub async fn apply_resume_upsert(
     state: &AppState,
     project_id: i64,
     plan: ResumeUpsert,
 ) -> Result<UpsertOutcome, AppError> {
     ensure_acceptable(&plan)?;
-    let dispositions = classify(state, project_id, &plan.accepted).await?;
     let ts = now_iso();
     let ResumeUpsert { accepted, rejected } = plan;
     let out = state
         .db
         .with_conn(move |c| -> rusqlite::Result<Result<UpsertRows, AppError>> {
             let tx = c.unchecked_transaction()?;
+            let keys: Vec<(i64, String, String)> = accepted
+                .iter()
+                .map(|(_, item)| (item.resume_id.unwrap_or_default(), item.kind.clone(), item.label.clone()))
+                .collect();
+            let dispositions = classify_in_conn(&tx, project_id, &keys)?;
             let mut rows = UpsertRows::default();
             for ((index, item), disposition) in accepted.iter().zip(&dispositions) {
                 let new = to_new(project_id, item);
@@ -938,7 +946,9 @@ pub async fn apply_resume_upsert(
                         );
                     }
                     Disposition::Update(id) => {
-                        ProfileItemRepo::update_extracted(&tx, project_id, *id, &new, &ts)?;
+                        if ProfileItemRepo::update_extracted(&tx, project_id, *id, &new, &ts)? != 1 {
+                            return Ok(Err(AppError::internal("档案项在写入事务中状态异常")));
+                        }
                         rows.updated.push(
                             ProfileItemRepo::get(&tx, project_id, *id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
                         );

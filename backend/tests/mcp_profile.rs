@@ -346,7 +346,7 @@ async fn upsert_and_confirm_profile_items_run_the_two_phase_flow() {
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_REQUIRED")));
     let preview = &env["preview"];
     assert_eq!(preview["title"], json!("解析简历档案 → 新增 2 项"));
-    assert_eq!(preview["params"]["resume_id"], json!(null));
+    assert_eq!(preview["params"]["resume_id"], json!(resume_id));
     assert!(preview["impact"].as_str().unwrap().contains("其中 1 项重写"), "{}", preview["impact"]);
     assert_eq!(preview["warnings"].as_array().unwrap().len(), 1);
     assert!(preview["warnings"][0].as_str().unwrap().contains("将跳过（下标 [0]）"), "{}", preview["warnings"]);
@@ -438,4 +438,45 @@ async fn upsert_and_confirm_profile_items_run_the_two_phase_flow() {
     .await;
     assert_param_error(&client, "confirm_profile_items", Some(json!({ "ids": "1" }))).await;
     assert_param_error(&client, "get_profile", Some(json!({ "limit": "many" }))).await;
+}
+
+#[tokio::test]
+async fn upsert_confirmation_is_bound_to_the_previewed_resume_version() {
+    let server = spawn_server().await;
+    let st = &server.state;
+    let pid = create_project_via_rest(st, "后端").await["id"].as_i64().unwrap();
+    wait_pi_crashed(st).await;
+    let v1 = upload_resume(st, "李四简历.md", RESUME.as_bytes()).await;
+    let resume_id = v1["id"].as_i64().unwrap();
+    let client = connect(server.port, &pi_token(st, pid)).await.unwrap();
+    let original = json!({
+        "items": [{ "kind": "skill", "label": "Rust", "detail": {}, "source_quote": "熟悉 Rust 与 Tokio" }]
+    });
+
+    let (is_error, env, _) = call(&client, "upsert_profile_items", original.clone()).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_REQUIRED")));
+    let id = env["confirmationId"].as_str().unwrap().to_owned();
+    let preview = env["preview"].clone();
+    assert_eq!(preview["target"]["resume_id"], json!(resume_id));
+    assert_eq!(preview["params"]["resume_id"], json!(resume_id), "缺省版本在票据中落成具体 id");
+
+    // 批准前上传 v2：原始省略参数会解析到另一个指纹，必须拒绝而不是静默改写预览目标。
+    let v2 = upload_resume(st, "李四简历.md", SECOND.as_bytes()).await;
+    assert_ne!(v2["id"], v1["id"]);
+    let (status, body) = rest(st, Method::POST, &format!("/api/confirmations/{id}/approve"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut original_replay = original;
+    original_replay["confirmation_id"] = json!(id);
+    let (is_error, env, _) = call(&client, "upsert_profile_items", original_replay).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH")), "{env}");
+    let (_, body) = rest(st, Method::GET, "/api/profile/items?status=pending", None).await;
+    assert_eq!(body["data"]["items"], json!([]), "版本漂移不得产生业务写入");
+
+    // 卡片返回的 canonical 参数仍明确指向 v1，可按用户实际批准的版本完成写入。
+    let (is_error, env, _) = call(&client, "upsert_profile_items", replay_args(&preview["params"], &id)).await;
+    assert_eq!(is_error, Some(false), "{env}");
+    let created = &env["data"]["created"][0];
+    assert_eq!(created["source_ref"]["resume_id"], json!(resume_id));
+    assert_eq!(created["source_ref"]["version"], json!(1));
+    assert_eq!(located(RESUME, created), "熟悉 Rust 与 Tokio");
 }

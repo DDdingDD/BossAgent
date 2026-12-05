@@ -18,7 +18,7 @@ import { ResumeUploader } from '../components/profile/ResumeUploader';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import { useProfile } from '../hooks/useProfile';
 import type { useProjects } from '../hooks/useProjects';
-import { PROFILE_PROMPT, dispositionAccepted, type PendingParse } from '../profile/autoParse';
+import { PROFILE_PROMPT, dispositionAccepted, pendingParseForProject, type PendingParse } from '../profile/autoParse';
 import { IDS_MAX, chunk, collectIds } from '../profile/batch';
 import { BUTTON, CHIP, HINT, PRIMARY, SECTION } from '../profile/styles';
 import type { ProfileItem, ProfileStatus, ProfileSummaryView, ResumeView } from '../types';
@@ -47,6 +47,7 @@ function yearsText(years: number): string {
 export function Resume({ projects, stream, onNotice, pendingParse, parseSending, onParseRequested, onParseNow, focusItemId, onFocusHandled }: ResumeProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
+  const currentPendingParse = pendingParseForProject(pendingParse, projectId);
   const agentStatus = stream.snapshot?.status ?? 'idle';
   const canSend = agentStatus === 'ready' && stream.connection === 'open';
   const [profileSending, setProfileSending] = useState(false);
@@ -67,7 +68,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
   const [summaryNonce, setSummaryNonce] = useState(0);
   const [focusedItem, setFocusedItem] = useState<ProfileItem | null>(null);
   const updatedSeq = stream.profileUpdated?.seq ?? null;
-  const list = useProfile(projectId, { status: tab, kind }, updatedSeq);
+  const list = useProfile(projectId, { status: tab, kind }, updatedSeq, stream.dataRevision);
 
   useEffect(() => {
     if (projectId === null) {
@@ -118,7 +119,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
     return () => {
       cancelled = true;
     };
-  }, [projectId, updatedSeq, summaryNonce]);
+  }, [projectId, updatedSeq, stream.dataRevision, summaryNonce]);
 
   // 换方向：勾选 / 编辑器 / 抽屉 / 二次确认 / 定位都只对旧方向有意义
   useEffect(() => {
@@ -302,7 +303,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
   return (
     <div className="flex h-full flex-col">
       <PageHeader title={t('resume.title')}>
-        {pendingParse ? (
+        {currentPendingParse ? (
           <button
             type="button"
             disabled={!canSend || parseSending}
@@ -329,9 +330,9 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
           {t('resume.actions.create')}
         </button>
       </PageHeader>
-      {pendingParse && !canSend ? (
+      {currentPendingParse && !canSend ? (
         <div className="mx-4 mt-2 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn">
-          {t('resume.parse.waiting', { version: pendingParse.version, status: t(`status.${agentStatus}`) })}
+          {t('resume.parse.waiting', { version: currentPendingParse.version, status: t(`status.${agentStatus}`) })}
         </div>
       ) : null}
       <div className="flex min-h-0 flex-1">

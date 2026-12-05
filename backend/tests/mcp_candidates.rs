@@ -45,6 +45,13 @@ async fn set(state: &AppState, project_id: i64, job_id: i64, status: &str, note:
     rest(state, Method::PUT, &format!("/api/jobs/{job_id}/candidate?project_id={project_id}"), Some(&body)).await
 }
 
+async fn is_new(state: &AppState, project_id: i64, job_id: i64) -> bool {
+    let (status, body) =
+        rest(state, Method::GET, &format!("/api/jobs?project_id={project_id}&is_new=1&limit=200"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["items"].as_array().unwrap().iter().any(|job| job["id"] == json!(job_id))
+}
+
 /// 一条合法评估参数。
 fn ok(job_id: i64, verdict: &str, covered: &[&str]) -> Value {
     json!({ "job_id": job_id, "verdict": verdict, "covered": covered, "reasons": ["技能匹配"] })
@@ -223,6 +230,7 @@ async fn set_candidate_status_runs_the_two_phase_flow() {
     assert_eq!((created.project_id, created.payload["id"].clone()), (Some(pid), json!(stale)));
     let (_, body) = rest(st, Method::GET, &format!("/api/jobs/{j1}/related?project_id={pid}"), None).await;
     assert_eq!(body["data"]["candidate"], Value::Null, "预览不写入");
+    assert!(is_new(st, pid, j1).await, "预览不得清除新增标记");
 
     // pending 重放：Agent 拿到 confirmationId 也不能写
     let (is_error, env, _) = call(&client, "set_candidate_status", replay_args(&preview["params"], &stale)).await;
@@ -267,6 +275,7 @@ async fn set_candidate_status_runs_the_two_phase_flow() {
         (Some(j1), Some("triaging"), Some("先看着"))
     );
     assert_eq!(env["data"]["created_at"], env["data"]["updated_at"]);
+    assert!(!is_new(st, pid, j1).await, "候选 MCP 重放后清除新增标记");
     assert_eq!(next_event(&mut events, "confirmation.resolved").payload["status"], json!("consumed"));
     let event = next_event(&mut events, KIND_JOBS_UPDATED);
     assert_eq!(event.payload, json!({ "reason": "candidate", "inserted": 0, "updated": 1, "rejected": 0 }));
@@ -464,6 +473,7 @@ async fn save_job_assessments_runs_the_two_phase_flow_and_get_job_shows_it() {
     );
     assert_eq!(warnings[1], json!("assessments[2] 未通过，不会写入：岗位不存在或不属于当前方向"));
     assert_eq!(next_event(&mut events, "confirmation.created").payload["id"], json!(id));
+    assert!(is_new(st, pid, j3).await, "评估预览不得清除新增标记");
     let (is_error, env, _) = call(&client, "get_job", json!({ "job_id": j1 })).await;
     assert_eq!((is_error, env["data"]["agent_assessment"].clone()), (Some(false), Value::Null), "预览不写入");
 
@@ -489,6 +499,8 @@ async fn save_job_assessments_runs_the_two_phase_flow_and_get_job_shows_it() {
     assert_eq!(next_event(&mut events, "confirmation.resolved").payload["status"], json!("consumed"));
     let event = next_event(&mut events, KIND_JOBS_UPDATED);
     assert_eq!(event.payload, json!({ "reason": "assessment", "inserted": 0, "updated": 2, "rejected": 0 }));
+    assert!(!is_new(st, pid, j3).await, "已保存评估的岗位完成处理");
+    assert!(is_new(st, pid, j2).await, "未通过校验的岗位仍是新增");
 
     // get_job 与 REST 详情带出评估；被拒的岗位没有
     let (is_error, env, _) = call(&client, "get_job", json!({ "job_id": j1 })).await;

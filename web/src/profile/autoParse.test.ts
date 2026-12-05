@@ -1,8 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { PROFILE_PROMPT, RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted } from './autoParse';
+import { PROFILE_PROMPT, RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted, pendingParseForProject } from './autoParse';
 
 const ready = { projectId: 1, status: 'ready', connection: 'open' } as const;
 const pending = { projectId: 1, resumeId: 7, version: 3 };
+
+describe('pendingParseForProject', () => {
+  it('shows pending work only in its owning project', () => {
+    expect(pendingParseForProject(pending, 1)).toBe(pending);
+    expect(pendingParseForProject(pending, 2)).toBeNull();
+    expect(pendingParseForProject(pending, null)).toBeNull();
+    expect(pendingParseForProject(null, 1)).toBeNull();
+  });
+});
 
 describe('autoSendBlocker', () => {
   it('allows the automatic send only when everything lines up', () => {

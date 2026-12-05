@@ -28,7 +28,7 @@ export interface ProfileList {
   loadMore: () => Promise<void>;
 }
 
-export function useProfile(projectId: number | null, query: ProfileQuery, updatedSeq: number | null): ProfileList {
+export function useProfile(projectId: number | null, query: ProfileQuery, updatedSeq: number | null, dataRevision: number): ProfileList {
   const [items, setItems] = useState<ProfileItem[]>([]);
   const [counts, setCounts] = useState<ProfileCounts | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -85,7 +85,7 @@ export function useProfile(projectId: number | null, query: ProfileQuery, update
     return () => {
       cancelled = true;
     };
-  }, [projectId, status, kind, queryKey, updatedSeq, nonce]);
+  }, [projectId, status, kind, queryKey, updatedSeq, dataRevision, nonce]);
 
   const reload = useCallback(() => setNonce((n) => n + 1), []);
 

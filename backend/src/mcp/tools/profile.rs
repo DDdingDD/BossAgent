@@ -209,8 +209,8 @@ impl super::BossAgentMcp {
         let scope = self.scope(&ctx)?;
         let project_id = scope.resolve_write().map_err(|e| envelope::err(&e))?;
 
-        // 参数规范化在预览与重放中一致，规范化结果即票据参数
-        let params = match upsert_params(&p) {
+        // 缺省“最新简历”也要落成具体版本，保证预览与重放的票据目标一致。
+        let params = match self.canonical_upsert_params(project_id, &p).await {
             Ok(v) => v,
             Err(e) => return Ok(envelope::err(&e)),
         };
@@ -274,17 +274,31 @@ impl super::BossAgentMcp {
 }
 
 impl super::BossAgentMcp {
-    /// 解析目标简历，并按原文规划这一批（预览与重放共用；都按当前库判定，写入口径与预览一致）。
+    /// 把缺省的“最新简历”解析为具体 id；预览签发与重放消费必须用同一规范化结果计算指纹。
+    async fn canonical_upsert_params(
+        &self,
+        project_id: i64,
+        p: &UpsertProfileItemsParams,
+    ) -> Result<Value, AppError> {
+        let mut params = upsert_params(p)?;
+        if params["resume_id"].is_null() {
+            let row = service::latest_row(&self.state, project_id).await?;
+            params["resume_id"] = json!(row.id);
+        }
+        Ok(params)
+    }
+
+    /// 按票据钉定的简历版本规划这一批；预览与重放都按当前库判定项的新增 / 重写 / 跳过。
     async fn plan_upsert(
         &self,
         project_id: i64,
         params: &Value,
     ) -> Result<(Project, ResumeView, ResumeUpsert), AppError> {
         let project = self.state.require_project(project_id).await?;
-        let row = match params["resume_id"].as_i64() {
-            Some(id) => service::get_row(&self.state, project_id, id).await?,
-            None => service::latest_row(&self.state, project_id).await?,
-        };
+        let resume_id = params["resume_id"]
+            .as_i64()
+            .ok_or_else(|| AppError::internal("简历票据参数缺少 resume_id"))?;
+        let row = service::get_row(&self.state, project_id, resume_id).await?;
         let text = service::read_row_text(&self.state, &project, &row)?;
         let plan = items::plan_resume_items(row.id, row.version, &text.text, items_of(params, row.id)?);
         items::ensure_acceptable(&plan)?;

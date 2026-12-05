@@ -24,6 +24,11 @@ export interface AgentAvailability {
 
 export type AutoSendBlocker = 'none' | 'no_pending' | 'other_project' | 'not_ready' | 'offline';
 
+/** 只在上传所属方向展示待解析按钮 / 横幅；App 保留原始状态，切回后仍可继续。 */
+export function pendingParseForProject(pending: PendingParse | null, projectId: number | null): PendingParse | null {
+  return pending !== null && pending.projectId === projectId ? pending : null;
+}
+
 /** 自动发送的前提：有待解析的上传、仍是上传时的方向、Pi 就绪、WS 连着。 */
 export function autoSendBlocker(pending: PendingParse | null, current: AgentAvailability): AutoSendBlocker {
   if (!pending) return 'no_pending';

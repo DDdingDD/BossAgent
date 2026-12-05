@@ -233,6 +233,16 @@ async fn manual_items_flow_through_rest() {
         (merged["source_ref"]["merged_from"].clone(), merged["proficiency"].as_str()),
         (json!([4, 5]), Some("掌握"))
     );
+    // 编辑只更新内容字段，不得抹去合并来源。
+    let (status, body) = rest(
+        st,
+        Method::PATCH,
+        "/api/profile/items/8",
+        Some(&json!({ "label": "Rust 生态更新", "detail": { "category": "生态" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["source_ref"]["merged_from"], json!([4, 5]));
     let (status, _) = rest(st, Method::GET, &format!("/api/profile/items/{tokio_skill}"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -297,7 +307,7 @@ async fn manual_items_flow_through_rest() {
     // `/ws/agent`：本方向每次改动一条 profile.updated（reason = 写入类型）；他方向那条被过滤
     let mut reasons = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while reasons.len() < 12 && Instant::now() < deadline {
+    while reasons.len() < 13 && Instant::now() < deadline {
         let env = recv_json(&mut ws).await;
         if env["kind"] == json!("profile.updated") {
             assert_eq!(env["project_id"], json!(pid), "{env}");
@@ -309,7 +319,7 @@ async fn manual_items_flow_through_rest() {
         reasons,
         [
             "create", "create", "create", "create", "create", "create", "confirm", "update", "reject", "update",
-            "merge", "split"
+            "merge", "update", "split"
         ]
     );
 
@@ -331,6 +341,7 @@ async fn manual_items_flow_through_rest() {
             "profile.item.reject",
             "profile.item.update",
             "profile.item.merge",
+            "profile.item.update",
             "profile.item.split"
         ]
     );

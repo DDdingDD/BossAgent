@@ -1,6 +1,6 @@
 // `/ws/agent` 事件流（ARCH §9.3、ADR-009）：连接 → 快照 → 逐条信封。
 // - 记录 last_seq；重连或服务端提示 `hint=resync` 时用 `GET /api/agent/state?since=` 补偿，
-//   `events_complete=false` 则重载消息列表并水合权威 open 确认票据（不假装事件完整）。
+//   `events_complete=false` 则重载消息列表、水合权威 open 确认票据，并递增 dataRevision 让业务页权威重拉。
 // - 首次连接与每次重连都会水合 open 票据，按 id 合并，不重建消息流。
 // - 流式消息按 Pi 规则重建：message_update 的 delta 进 pending，message_end 的 message 为准。
 // - 工具卡片状态由 tool_execution_* 驱动，重载消息时从历史 toolCall / toolResult 重建。
@@ -72,6 +72,8 @@ export interface StreamState {
   jobsUpdated: JobsUpdated | null;
   /** 最近一次档案变更；只保留最新一条，页面按 seq 去重。 */
   profileUpdated: ProfileUpdated | null;
+  /** 补偿事件不完整时递增；业务页面据此做权威重载。 */
+  dataRevision: number;
   lastSeq: number;
   connection: ConnectionState;
 }
@@ -87,6 +89,7 @@ export type Action =
   | { type: 'confirmationsHydrated'; tickets: Ticket[]; knownIds: string[] }
   | { type: 'jobsUpdated'; payload: unknown; seq: number }
   | { type: 'profileUpdated'; payload: unknown; seq: number }
+  | { type: 'dataReload' }
   | { type: 'seq'; seq: number };
 
 export const initialState: StreamState = {
@@ -98,6 +101,7 @@ export const initialState: StreamState = {
   confirmationResolutions: {},
   jobsUpdated: null,
   profileUpdated: null,
+  dataRevision: 0,
   lastSeq: 0,
   connection: 'connecting',
 };
@@ -317,9 +321,13 @@ export function reducer(state: StreamState, action: Action): StreamState {
     case 'messages':
       return { ...state, messages: action.messages, pendingBlocks: null, toolRuns: toolRunsFromMessages(action.messages) };
     case 'jobsUpdated':
+      if (state.jobsUpdated && action.seq <= state.jobsUpdated.seq) return state;
       return { ...state, jobsUpdated: parseJobsUpdated(action.payload, action.seq) };
     case 'profileUpdated':
+      if (state.profileUpdated && action.seq <= state.profileUpdated.seq) return state;
       return { ...state, profileUpdated: parseProfileUpdated(action.payload, action.seq) };
+    case 'dataReload':
+      return { ...state, dataRevision: state.dataRevision + 1 };
     case 'seq':
       return action.seq > state.lastSeq ? { ...state, lastSeq: action.seq } : state;
     case 'confirmationCreated': {
@@ -368,17 +376,30 @@ function parseEnvelopeMessage(data: unknown): Envelope | null {
   return parsed as unknown as Envelope;
 }
 
-/** 补偿时只重放确认票据事件（按 id 幂等）；消息一律以 Pi 的权威记录重载，避免与实时流交错产生重复。 */
-function dispatchReplayedConfirmation(dispatch: (action: Action) => void, env: Envelope, knownIds: Set<string>) {
+/** 实时流与 REST 补偿共用的业务事件分发；消息仍以 Pi 权威记录重载，避免重复。 */
+export function dispatchDataEvent(dispatch: (action: Action) => void, env: Envelope, knownIds: Set<string>) {
   dispatch({ type: 'seq', seq: env.seq });
-  if (env.kind === 'confirmation.created') {
-    const ticket = env.payload as Ticket;
-    knownIds.add(ticket.id);
-    dispatch({ type: 'confirmationCreated', ticket });
-  } else if (env.kind === 'confirmation.resolved') {
-    const payload = env.payload as ConfirmationResolved;
-    knownIds.add(payload.id);
-    dispatch({ type: 'confirmationResolved', payload, seq: env.seq });
+  switch (env.kind) {
+    case 'confirmation.created': {
+      const ticket = env.payload as Ticket;
+      knownIds.add(ticket.id);
+      dispatch({ type: 'confirmationCreated', ticket });
+      break;
+    }
+    case 'confirmation.resolved': {
+      const payload = env.payload as ConfirmationResolved;
+      knownIds.add(payload.id);
+      dispatch({ type: 'confirmationResolved', payload, seq: env.seq });
+      break;
+    }
+    case 'jobs.updated':
+      dispatch({ type: 'jobsUpdated', payload: env.payload, seq: env.seq });
+      break;
+    case 'profile.updated':
+      dispatch({ type: 'profileUpdated', payload: env.payload, seq: env.seq });
+      break;
+    default:
+      break;
   }
 }
 
@@ -412,11 +433,17 @@ export function useAgentStream(projectId: number | null) {
         if (generation !== streamGenerationRef.current) return;
         for (const env of result.events) {
           // REST 往返期间实时流可能已送到更新的 seq：只补还没见过的
-          if (env.seq > lastSeqRef.current) dispatchReplayedConfirmation(dispatch, env, confirmationIdsRef.current);
+          if (env.seq > lastSeqRef.current) {
+            lastSeqRef.current = env.seq;
+            dispatchDataEvent(dispatch, env, confirmationIdsRef.current);
+          }
         }
         await loadMessages(generation);
         if (generation !== streamGenerationRef.current) return;
-        if (!result.events_complete) hydrateConfirmationsRef.current();
+        if (!result.events_complete) {
+          dispatch({ type: 'dataReload' });
+          hydrateConfirmationsRef.current();
+        }
         setResyncNotice(result.events_complete ? 'resynced' : 'reloaded');
       } catch {
         // 补偿失败：下一次快照 / 重连再试
@@ -429,6 +456,10 @@ export function useAgentStream(projectId: number | null) {
   const handleEnvelope = useCallback((env: Envelope) => {
     const since = lastSeqRef.current;
     lastSeqRef.current = Math.max(since, env.seq);
+    if (env.kind === 'confirmation.created' || env.kind === 'confirmation.resolved' || env.kind === 'jobs.updated' || env.kind === 'profile.updated') {
+      dispatchDataEvent(dispatch, env, confirmationIdsRef.current);
+      return;
+    }
     dispatch({ type: 'seq', seq: env.seq });
     switch (env.kind) {
       case 'pi.state': {
@@ -440,24 +471,6 @@ export function useAgentStream(projectId: number | null) {
       }
       case 'agent.event':
         dispatch({ type: 'agentEvent', event: env.payload as PiAgentEvent });
-        break;
-      case 'confirmation.created': {
-        const ticket = env.payload as Ticket;
-        confirmationIdsRef.current.add(ticket.id);
-        dispatch({ type: 'confirmationCreated', ticket });
-        break;
-      }
-      case 'confirmation.resolved': {
-        const payload = env.payload as ConfirmationResolved;
-        confirmationIdsRef.current.add(payload.id);
-        dispatch({ type: 'confirmationResolved', payload, seq: env.seq });
-        break;
-      }
-      case 'jobs.updated':
-        dispatch({ type: 'jobsUpdated', payload: env.payload, seq: env.seq });
-        break;
-      case 'profile.updated':
-        dispatch({ type: 'profileUpdated', payload: env.payload, seq: env.seq });
         break;
       default:
         break;

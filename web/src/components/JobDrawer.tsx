@@ -10,12 +10,16 @@ import { api, errorMessage } from '../api';
 import { parseProfileRef } from '../agent/profileRefs';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
 import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
+import type { JobsUpdated } from '../hooks/useAgentStream';
 import type { AgentAssessment, CoarseReasons, JobDetail } from '../types';
 import { formatTime } from '../util';
 
 interface JobDrawerProps {
   jobId: number;
   projectId: number | null;
+  /** 当前方向的岗位变更与断线后的权威重载代次。 */
+  jobsUpdated: JobsUpdated | null;
+  dataRevision: number;
   onClose: () => void;
   /** 详情读取成功后通知列表清零 is_new（服务端已清零）。 */
   onViewed: (id: number) => void;
@@ -51,46 +55,78 @@ const SECTION = 'text-sm font-semibold text-ink';
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
 const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text-ink disabled:opacity-50';
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
+const REFRESH_THROTTLE_MS = 1000;
 
-export function JobDrawer({ jobId, projectId, onClose, onViewed, onNotice, onProfileRef }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose, onViewed, onNotice, onProfileRef }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const callbacks = useRef({ onClose, onViewed });
   callbacks.current = { onClose, onViewed };
+  const requestGenerationRef = useRef(0);
+  const seenJobsSeqRef = useRef(jobsUpdated?.seq ?? null);
+  const seenDataRevisionRef = useRef(dataRevision);
+  const lastEventRefreshRef = useRef(0);
 
-  /** 候选写入后就地重拉详情（不闪空）；失败保持旧详情。 */
-  const refresh = useCallback(async () => {
-    try {
-      setJob(await api.jobs.get(jobId, projectId ?? undefined));
-    } catch {
-      // 下次打开抽屉会重拉
-    }
-  }, [jobId, projectId]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setJob(null);
-    setError(null);
-    setLoading(true);
-    api.jobs
-      .get(jobId, projectId ?? undefined)
-      .then((detail) => {
-        if (cancelled) return;
+  /** 初始加载、事件刷新和候选写入共用一个请求代次，迟到响应不得覆盖新岗位。 */
+  const load = useCallback(
+    async (initial: boolean) => {
+      const generation = ++requestGenerationRef.current;
+      if (initial) {
+        setJob(null);
+        setError(null);
+        setLoading(true);
+      }
+      try {
+        const detail = await api.jobs.get(jobId, projectId ?? undefined);
+        if (generation !== requestGenerationRef.current) return;
         setJob(detail);
+        setError(null);
         setLoading(false);
         callbacks.current.onViewed(jobId);
-      })
-      .catch((e: unknown) => {
-        if (cancelled) return;
+      } catch (e) {
+        if (generation !== requestGenerationRef.current || !initial) return;
         setError(errorMessage(e));
         setLoading(false);
-      });
+      }
+    },
+    [jobId, projectId],
+  );
+  const refresh = useCallback(() => load(false), [load]);
+
+  useEffect(() => {
+    void load(true);
     return () => {
-      cancelled = true;
+      requestGenerationRef.current += 1;
     };
+  }, [load]);
+
+  // 换岗位 / 方向时以当前事件为基线；本次初始请求已经覆盖这些变更。
+  useEffect(() => {
+    seenJobsSeqRef.current = jobsUpdated?.seq ?? null;
+    seenDataRevisionRef.current = dataRevision;
   }, [jobId, projectId]);
+
+  // Agent 评估 / 候选写入 / 重评后刷新已打开详情；连续事件采用尾沿节流。
+  useEffect(() => {
+    const event = jobsUpdated;
+    if (event === null || event.seq === seenJobsSeqRef.current) return undefined;
+    seenJobsSeqRef.current = event.seq;
+    const delay = Math.max(0, REFRESH_THROTTLE_MS - (Date.now() - lastEventRefreshRef.current));
+    const timer = window.setTimeout(() => {
+      lastEventRefreshRef.current = Date.now();
+      void refresh();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [jobsUpdated, refresh]);
+
+  // 服务端无法保证补偿完整时，不猜测漏了哪条事件，直接重读权威详情。
+  useEffect(() => {
+    if (dataRevision === seenDataRevisionRef.current) return;
+    seenDataRevisionRef.current = dataRevision;
+    void refresh();
+  }, [dataRevision, refresh]);
 
   // Esc 关闭（对话框打开时让给它处理，避免一次 Esc 同时关两层）
   useEffect(() => {

@@ -474,7 +474,7 @@ agent::*  ──▶ bus（只路由事件与转发命令，不依赖业务 servi
 5. `agent::*` 不依赖业务 services；它只做事件路由与命令转发，面试捕获通过 `interviews::capture` 暴露的纯函数。
 6. REST 与 MCP 的平台写只能调用 `messaging::PlatformWriteExecutor`；禁止分别实现节流、额度预占或发送流程。
 7. 所有 repos 方法的第一个上下文参数携带 `project_id`；跨方向引用一律返回 `EvidenceError::CrossProject` / `NotFound`。
-8. （M2）档案项、候选、评估的校验只有一份实现：REST 与 MCP 都调用 `profile::items` / `jobs::candidates` / `jobs::assessment`。MCP 预览走 `plan_*` / `preview_*`，重放与 REST 走 `apply_*` / `put` / `save`；预览与重放都按**当前库**判定（`plan_*` 只读不写），票据参数即规范化后的参数，因此同参重放的结果与用户在卡片上看到的一致（除非期间用户改过数据，此时以当前库为准）。
+8. （M2）档案项、候选、评估的校验只有一份实现：REST 与 MCP 都调用 `profile::items` / `jobs::candidates` / `jobs::assessment`。MCP 预览走 `plan_*` / `preview_*`，重放与 REST 走 `apply_*` / `put` / `save`；预览与重放都按**当前库**判定（`plan_*` 只读不写），票据参数即规范化后的参数，因此同参重放的结果与用户在卡片上看到的一致（除非期间用户改过数据，此时以当前库为准）。`upsert_profile_items` 省略 `resume_id` 时，服务端在预览签发与重放消费前都把“最新版本”解析为具体 id 纳入票据参数；期间最新版本变化会使原始省略参数的重放指纹不符并返回 409，不得静默改写用户批准的简历版本。
 
 ### 5.3 Electron 主进程
 
@@ -2916,7 +2916,7 @@ M2 未做、按计划顺延：`evidence` 快照与定制简历（M3，AC-07-x �
 - **候选**：(1)(a) 把评估挂在 `set_candidate_status` 上；(b) 独立写工具 `save_job_assessments`。(2)(a) 信任 Agent 传入的 `source` / `source_ref_json`；(b) MCP 只收简历来源，`source_quote` 由服务端定位，手动 / 对话来源走 REST。(3)(a) `get_profile` 返回全部档案项并标注状态；(b) 只返回已确认项。(4)(a) 每次确认的请求里同步重评；(b) 去抖调度器（ADR-013 修订）。(5)(a) 界面与对话各自取数；(b) 新增 `GET /api/candidates` 与既定的 `list_candidates` 对等。(6)(a) `evidence` 随 M2；(b) 顺延 M3。
 - **决定**：(1)(b)、(2)(b)、(3)(b)、(4)(b)、(5)(b)、(6)(b)。
   1. **`save_job_assessments` 是独立写工具**（每批 ≤ 20 条、一张票据、一次确认）：非候选岗位的匹配分析同样需要保存，挂在候选工具上会丢。**工具总数 31 → 32 = 16 读 + 16 写**；M2 共注册 18 个（§9.4）。评估写入 `jobs.agent_assessment_json` 并经 `JobDetail.agent_assessment` 下发到 REST 详情、`get_job` 与岗位抽屉；**不影响粗评分、排序与采集**（PRD §10-5）。
-  2. **`upsert_profile_items` 只收简历来源**：参数是 `resume_id?`（缺省最新版本）+ `items[]{kind, label, detail, proficiency?, source_quote}`；`source_ref {resume_id, version, start, end}` 由服务端用 `locate_quote` 在该版本提取文本里定位生成，定位不到的项**逐条拒绝、部分接受**（§7.8）。PRD v0.10 §4.2 原写的 `source` / `source_ref_json` 入参作废（PRD v0.11 已同步）。
+  2. **`upsert_profile_items` 只收简历来源**：参数是 `resume_id?`（缺省最新版本）+ `items[]{kind, label, detail, proficiency?, source_quote}`；`source_ref {resume_id, version, start, end}` 由服务端用 `locate_quote` 在该版本提取文本里定位生成，定位不到的项**逐条拒绝、部分接受**（§7.8）。缺省 `resume_id` 在预览与重放的参数规范化阶段解析为具体 id 并进入指纹，保证确认卡与执行指向同一简历版本；若期间上传了新版本，原始省略参数的重放返回 `CONFIRMATION_MISMATCH`，预览返回的具体 id 参数仍可用于已批准的版本。PRD v0.10 §4.2 原写的 `source` / `source_ref_json` 入参作废（PRD v0.11 已同步）。
   3. **`get_profile` 只返回已确认项**，每项带 `ref: "[P-<id>]"`；评估的 `covered` 由服务端校验必须指向**仍然已确认**的项（AC-05-2）。待确认 / 已拒绝项只在界面上可见，Agent 读不到。
   4. **重评走去抖调度器**（ADR-013 修订、§7.8），不在确认请求里同步重评。
   5. **新增 `GET /api/candidates`**，与 `list_candidates` 共用 `candidates::list`（排序 `updated_at DESC, job_id DESC`），界面与对话看到同一份列表。

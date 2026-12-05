@@ -188,7 +188,7 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
     return () => {
       cancelled = true;
     };
-  }, [projectId, applied]);
+  }, [projectId, applied, stream.dataRevision]);
 
   // jobs.updated：节流重拉首页，新岗位插前、已加载岗位就地刷新；入库提示常驻顶栏
   useEffect(() => {
@@ -394,7 +394,16 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
           />
         </div>
         {selectedId !== null ? (
-          <JobDrawer jobId={selectedId} projectId={projectId} onClose={() => setSelectedId(null)} onViewed={markViewed} onNotice={onNotice} onProfileRef={onProfileRef} />
+          <JobDrawer
+            jobId={selectedId}
+            projectId={projectId}
+            jobsUpdated={jobsUpdated}
+            dataRevision={stream.dataRevision}
+            onClose={() => setSelectedId(null)}
+            onViewed={markViewed}
+            onNotice={onNotice}
+            onProfileRef={onProfileRef}
+          />
         ) : null}
       </div>
       {loginOpen ? (
