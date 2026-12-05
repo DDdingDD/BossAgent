@@ -403,7 +403,13 @@ pub fn validate_suggestion_items(
     // 任何绑定都必须同方向且已确认，与风险级别无关
     let ids: Vec<i64> = bound.into_iter().collect();
     validate_bindings(&ids, lookup).map_err(|e| {
-        let first = out.iter().position(|i| !i.profile_item_ids.is_empty()).map(|i| i as i32 + 1).unwrap_or(1);
+        let invalid: BTreeSet<i64> = e.details["profile_item_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        let first = out
+            .iter()
+            .find(|item| item.profile_item_ids.iter().any(|id| invalid.contains(id)))
+            .or_else(|| out.iter().find(|item| !item.profile_item_ids.is_empty()))
+            .map(|item| item.suggestion_item_id)
+            .unwrap_or(1);
         located(e, "item_id", json!(first))
     })?;
     for item in &out {
@@ -616,7 +622,7 @@ impl ContentBlock {
                 .map(str::to_owned)
                 .ok_or_else(|| AppError::validation(format!("content_blocks 的每一块都需要字符串 {key}")))
         };
-        let profile_item_ids = match obj.get("profile_item_ids") {
+        let mut profile_item_ids = match obj.get("profile_item_ids") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) => a
                 .iter()
@@ -632,6 +638,8 @@ impl ContentBlock {
                 .collect::<Result<Vec<_>, _>>()?,
             Some(_) => return Err(AppError::validation("profile_item_ids 必须是正整数数组")),
         };
+        profile_item_ids.sort_unstable();
+        profile_item_ids.dedup();
         let suggestion_item_id = match obj.get("suggestion_item_id") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -1035,6 +1043,9 @@ mod tests {
         assert_eq!((code(&err), err.details["profile_item_ids"].clone(), err.details["reason"].as_str()), (ErrorCode::EvidenceNotConfirmed, json!([7]), Some("not_confirmed")));
         assert_eq!(code(&validate_suggestion_items(&[input("add", "补充", "needs_confirmation", &[7])], &pending).unwrap_err()), ErrorCode::EvidenceNotConfirmed);
         assert_eq!(validate_suggestion_items(&[input("rewrite", "主导重构", "safe", &[9])], &pending).unwrap()[0].profile_item_ids, [9]);
+
+        let err = validate_suggestion_items(&[input("rewrite", "有效绑定", "safe", &[9]), input("rewrite", "无效绑定", "safe", &[7])], &pending).unwrap_err();
+        assert_eq!((err.details["item_id"].as_i64(), err.details["profile_item_ids"].clone()), (Some(2), json!([7])));
     }
 
     #[test]
@@ -1042,6 +1053,8 @@ mod tests {
         // 其他方向的 id 在方向内查询里缺席，与已删除同样报跨方向
         let err = validate_suggestion_items(&[input("rewrite", "主导重构", "safe", &[7, 8])], &confirmed(&[8])).unwrap_err();
         assert_eq!((code(&err), err.details["profile_item_ids"].clone(), err.details["reason"].as_str()), (ErrorCode::EvidenceCrossProject, json!([7]), Some("other_project")));
+        let err = validate_suggestion_items(&[input("rewrite", "有效绑定", "safe", &[8]), input("rewrite", "跨方向绑定", "safe", &[7])], &confirmed(&[8])).unwrap_err();
+        assert_eq!((err.details["item_id"].as_i64(), err.details["profile_item_ids"].clone()), (Some(2), json!([7])));
     }
 
     #[test]
@@ -1338,6 +1351,26 @@ mod tests {
     }
 
     #[test]
+    fn content_block_bindings_are_deduplicated_before_validation() {
+        let parsed = ContentBlock::from_json(&json!({
+            "block_id": "exp", "kind": "experience", "text": "五年经验", "profile_item_ids": vec![7; BINDINGS_MAX + 1],
+        }))
+        .unwrap();
+        assert_eq!(parsed.profile_item_ids, [7]);
+        let items = saved(&confirmed(&[7]));
+        validate_content_blocks(std::slice::from_ref(&parsed), &confirmed(&[7]), &context(&items, &[]), None).unwrap();
+        assert!(same_block(&block("exp", "experience", "五年经验", &[7, 7], None), &parsed));
+
+        let too_many = ContentBlock::from_json(&json!({
+            "block_id": "exp", "kind": "experience", "text": "五年经验",
+            "profile_item_ids": (1..=(BINDINGS_MAX as i64 + 1)).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let err = validate_content_blocks(&[too_many], &confirmed(&[]), &context(&items, &[]), None).unwrap_err();
+        assert_eq!((code(&err), err.details["reason"].as_str()), (ErrorCode::Validation, Some("too_many")));
+    }
+
+    #[test]
     fn json_parsing_normalises_and_hashes_on_the_server() {
         let parsed = SuggestionItemInput::from_json(&json!({ "action": "rewrite", "suggestion": "x", "risk": "safe", "profile_item_ids": ["7", 8], "jd_quote": null })).unwrap();
         assert_eq!((parsed.profile_item_ids.clone(), parsed.original.as_str(), parsed.jd_quote.as_str()), (vec![7, 8], "", ""));
@@ -1356,8 +1389,8 @@ mod tests {
         assert_eq!(DecisionInput::from_json(&json!({ "item_id": 1 })).unwrap_err().message, "decisions 的每一项都需要 decision");
         assert_eq!(DecisionInput::from_json(&json!({ "item_id": 1, "decision": "approved", "edited_text": 3 })).unwrap_err().message, "edited_text 必须是字符串");
 
-        let b = ContentBlock::from_json(&json!({ "block_id": " exp-1 ", "kind": "experience", "text": " 第一行\r\n第二行 ", "profile_item_ids": [7, 7], "suggestion_item_id": 2, "content_hash": "客户端自报" })).unwrap();
-        assert_eq!((b.block_id.as_str(), b.text.as_str(), b.profile_item_ids.clone(), b.suggestion_item_id), ("exp-1", "第一行\n第二行", vec![7, 7], Some(2)));
+        let b = ContentBlock::from_json(&json!({ "block_id": " exp-1 ", "kind": "experience", "text": " 第一行\r\n第二行 ", "profile_item_ids": [9, 7, 9], "suggestion_item_id": 2, "content_hash": "客户端自报" })).unwrap();
+        assert_eq!((b.block_id.as_str(), b.text.as_str(), b.profile_item_ids.clone(), b.suggestion_item_id), ("exp-1", "第一行\n第二行", vec![7, 9], Some(2)));
         assert_eq!(b.content_hash, text_hash("第一行\n第二行"));
         assert_eq!(ContentBlock::from_json(&json!({ "block_id": "a", "kind": "text", "text": "x" })).unwrap().content_hash, text_hash("x"));
         for (bad, message) in [

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::agent::PiManager;
 use crate::audit::AuditService;
@@ -71,6 +71,8 @@ pub struct AppState {
     pub cdp_probe: Arc<crate::browser::cdp::ProbeCache>,
     /// 档案变更后的岗位重评调度（每方向去抖 500 ms，ADR-013 方案 b）。
     pub rescore: Arc<crate::profile::rescore::RescoreScheduler>,
+    /// 定制简历保存互斥：数据库提交、文件写入与路径回填必须按同一 revision 顺序完成。
+    pub tailored_save_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -110,6 +112,7 @@ impl AppState {
             in_app_logins: Arc::new(crate::tasks::login::InAppLoginRegistry::new()),
             cdp_probe: Arc::new(crate::browser::cdp::ProbeCache::new(Duration::from_secs(2))),
             rescore: Arc::new(crate::profile::rescore::RescoreScheduler::new()),
+            tailored_save_lock: Arc::new(Mutex::new(())),
         }
     }
 

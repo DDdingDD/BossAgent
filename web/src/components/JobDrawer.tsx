@@ -18,9 +18,11 @@ import { formatTime } from '../util';
 interface JobDrawerProps {
   jobId: number;
   projectId: number | null;
-  /** 当前方向的岗位变更与断线后的权威重载代次。 */
+  /** 当前方向岗位变更与断线后的权威重载代次。 */
   jobsUpdated: JobsUpdated | null;
   dataRevision: number;
+  /** 当前岗位已成功保存定制简历的工具调用标识；变化时刷新 related.resumes。 */
+  tailoredSaveKey: string;
   onClose: () => void;
   /** 详情读取成功后通知列表清零 is_new（服务端已清零）。 */
   onViewed: (id: number) => void;
@@ -64,7 +66,7 @@ const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
 const REFRESH_THROTTLE_MS = 1000;
 
-export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -74,6 +76,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose
   const requestGenerationRef = useRef(0);
   const seenJobsSeqRef = useRef(jobsUpdated?.seq ?? null);
   const seenDataRevisionRef = useRef(dataRevision);
+  const seenTailoredSaveKeyRef = useRef(tailoredSaveKey);
   const lastEventRefreshRef = useRef(0);
 
   /** 初始加载、事件刷新和候选写入共用一个请求代次，迟到响应不得覆盖新岗位。 */
@@ -113,6 +116,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose
   useEffect(() => {
     seenJobsSeqRef.current = jobsUpdated?.seq ?? null;
     seenDataRevisionRef.current = dataRevision;
+    seenTailoredSaveKeyRef.current = tailoredSaveKey;
   }, [jobId, projectId]);
 
   // Agent 评估 / 候选写入 / 重评后刷新已打开详情；连续事件采用尾沿节流。
@@ -134,6 +138,13 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, onClose
     seenDataRevisionRef.current = dataRevision;
     void refresh();
   }, [dataRevision, refresh]);
+
+  // Agent 保存当前岗位的定制简历不经过 jobs.updated；按成功工具调用刷新关联区。
+  useEffect(() => {
+    if (tailoredSaveKey === seenTailoredSaveKeyRef.current) return;
+    seenTailoredSaveKeyRef.current = tailoredSaveKey;
+    void refresh();
+  }, [tailoredSaveKey, refresh]);
 
   // Esc 关闭（对话框打开时让给它处理，避免一次 Esc 同时关两层）
   useEffect(() => {

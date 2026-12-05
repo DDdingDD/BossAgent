@@ -18,6 +18,7 @@ import {
   isFactual,
   newBlock,
   newBlockId,
+  reconcileDrafts,
   renderMarkdown,
   sameBlock,
   saveErrorKey,
@@ -79,6 +80,23 @@ describe('tailored blocks', () => {
     expect(draftsEqual(drafts, PREV)).toBe(true);
     expect(draftsEqual([drafts[0], drafts[2], drafts[1]], PREV)).toBe(false);
     expect(draftsEqual(drafts.slice(0, 2), PREV)).toBe(false);
+  });
+
+  it('preserves dirty drafts on same-revision reloads and replaces them only for the same resume at a new revision', () => {
+    const previous = { id: 7, revision: 2, blocks: PREV };
+    const dirty = PREV.map(draftFromView);
+    dirty[1].text = '尚未保存的编辑';
+
+    expect(reconcileDrafts(previous, dirty, { ...previous })).toEqual({ drafts: dirty, revisionChanged: false });
+
+    const nextBlocks = [viewBlock({ text: 'Agent 生成的新版本' })];
+    expect(reconcileDrafts(previous, dirty, { id: 7, revision: 3, blocks: nextBlocks })).toEqual({ drafts: nextBlocks.map(draftFromView), revisionChanged: true });
+    expect(reconcileDrafts(previous, dirty, { id: 8, revision: 1, blocks: nextBlocks })).toEqual({ drafts: nextBlocks.map(draftFromView), revisionChanged: false });
+    expect(reconcileDrafts(previous, PREV.map(draftFromView), { id: 7, revision: 3, blocks: nextBlocks })).toEqual({
+      drafts: nextBlocks.map(draftFromView),
+      revisionChanged: false,
+    });
+    expect(reconcileDrafts(null, null, { id: 7, revision: 2, blocks: PREV })).toEqual({ drafts: PREV.map(draftFromView), revisionChanged: false });
   });
 
   it('flags the same format problems the server rejects', () => {

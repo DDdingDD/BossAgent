@@ -34,6 +34,7 @@ import {
 } from '../jobs/jobsQuery';
 import type { JobsFilter } from '../jobs/jobsQuery';
 import { findPartialFile, startErrorKey } from '../collection/configForm';
+import { savedTailoredFromRun } from '../resumes/tailored';
 import type { JobBrief, JobCard, JobsFilterMeta, TaskView } from '../types';
 import { formatTime } from '../util';
 
@@ -118,6 +119,11 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
 
   const liveError = buildQuery(filter).error;
   const jobsUpdated = stream.jobsUpdated;
+  const tailoredSaveKey = Object.entries(stream.toolRuns)
+    .filter(([, run]) => savedTailoredFromRun(run)?.jobId === selectedId)
+    .map(([toolCallId]) => toolCallId)
+    .sort()
+    .join(',');
   const loginState = tasks.loginState;
   const running = tasks.task !== null && !isTerminal(tasks.task.status);
 
@@ -405,6 +411,7 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
             projectId={projectId}
             jobsUpdated={jobsUpdated}
             dataRevision={stream.dataRevision}
+            tailoredSaveKey={tailoredSaveKey}
             onClose={() => setSelectedId(null)}
             onViewed={markViewed}
             onNotice={onNotice}

@@ -70,17 +70,20 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
 
   const bumpList = useCallback(() => setListNonce((n) => n + 1), []);
   const reloadDetail = useCallback(() => setDetailNonce((n) => n + 1), []);
-
-  // 换方向：选中 / 详情 / 本地改动都只对旧方向有意义
-  useEffect(() => {
-    setSelectedId(null);
-    setView(null);
+  const resetLocal = useCallback(() => {
     setChanges({});
     setSaveError(null);
     setEditingId(null);
     setRebindingId(null);
     setFactId(null);
-  }, [projectId]);
+  }, []);
+
+  // 换方向：选中 / 详情 / 本地改动都只对旧方向有意义
+  useEffect(() => {
+    setSelectedId(null);
+    setView(null);
+    resetLocal();
+  }, [projectId, resetLocal]);
 
   useEffect(() => {
     let cancelled = false;
@@ -118,7 +121,10 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
     if (reviewJobId === null || listLoading) return undefined;
     const known = summaries.find((s) => s.job_id === reviewJobId) ?? null;
     if (known) {
-      setSelectedId(known.id);
+      if (known.id !== selectedId) {
+        setSelectedId(known.id);
+        resetLocal();
+      }
       onReviewHandled();
       return undefined;
     }
@@ -129,7 +135,10 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
         if (cancelled) return;
         if (draft) {
           setSummaries((prev) => (prev.some((s) => s.id === draft.id) ? prev : [summaryOf(draft), ...prev]));
-          setSelectedId(draft.id);
+          if (draft.id !== selectedId) {
+            setSelectedId(draft.id);
+            resetLocal();
+          }
         } else {
           onNotice(t('resume.review.noDraft'));
         }
@@ -143,7 +152,7 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
     return () => {
       cancelled = true;
     };
-  }, [reviewJobId, summaries, listLoading, projectId, onNotice, onReviewHandled, t]);
+  }, [reviewJobId, summaries, listLoading, projectId, selectedId, resetLocal, onNotice, onReviewHandled, t]);
 
   // 没有选中时默认看最近的一份
   useEffect(() => {
@@ -192,11 +201,7 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
   const select = (id: number) => {
     if (id === selectedId) return;
     setSelectedId(id);
-    setChanges({});
-    setSaveError(null);
-    setEditingId(null);
-    setRebindingId(null);
-    setFactId(null);
+    resetLocal();
   };
 
   const byId = (id: number | null): SuggestionItem | null => view?.items.find((item) => item.suggestion_item_id === id) ?? null;
@@ -214,6 +219,13 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
       return rest;
     });
 
+  const handleRevisionConflict = useCallback(() => {
+    resetLocal();
+    bumpList();
+    reloadDetail();
+    onNotice(t('resume.review.revisionChanged'));
+  }, [resetLocal, bumpList, reloadDetail, onNotice, t]);
+
   /** 整单保存；成功返回最新视图。409 → 重读列表 / 详情并作废本地改动。 */
   const persistChanges = useCallback(async (): Promise<SuggestionView | null> => {
     if (!view) return null;
@@ -229,11 +241,7 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
       return next;
     } catch (e) {
       if (isRevisionConflict(e)) {
-        setChanges({});
-        setSaveError(null);
-        bumpList();
-        reloadDetail();
-        onNotice(t('resume.review.revisionChanged'));
+        handleRevisionConflict();
       } else {
         setSaveError({ message: errorMessage(e), itemId: errorItemId(e) });
       }
@@ -241,7 +249,7 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
     } finally {
       setSaving(false);
     }
-  }, [view, changes, projectId, bumpList, reloadDetail, onNotice, t]);
+  }, [view, changes, projectId, bumpList, handleRevisionConflict]);
 
   const save = async () => {
     if (dirtyCount === 0 || saving) return;
@@ -266,7 +274,8 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
       });
       bumpList();
     } catch (e) {
-      onNotice(t('resume.review.rebindFailed', { ref: itemRef(item), message: errorMessage(e) }));
+      if (isRevisionConflict(e)) handleRevisionConflict();
+      else onNotice(t('resume.review.rebindFailed', { ref: itemRef(item), message: errorMessage(e) }));
     }
   };
 
@@ -296,7 +305,8 @@ export function ReviewPanel({ projectId, stream, onNotice, reviewJobId, onReview
       bumpList();
       onNotice(t('resume.review.confirmFact.done', { ref: itemRef(item) }));
     } catch (e) {
-      onNotice(t('resume.review.rebindFailed', { ref: itemRef(item), message: errorMessage(e) }));
+      if (isRevisionConflict(e)) handleRevisionConflict();
+      else onNotice(t('resume.review.rebindFailed', { ref: itemRef(item), message: errorMessage(e) }));
     }
   };
 

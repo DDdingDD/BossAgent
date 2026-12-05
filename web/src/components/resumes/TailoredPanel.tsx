@@ -2,7 +2,8 @@
 // 保存 = PUT 全部内容块：先过客户端预检（格式 + 改动的事实型块没有绑定），再由服务端校验证据
 // （与上一版完全相同的块不再校验——AC-07-6）；409 = 别处已保存 → 重读并作废本地改动；422 按 details.block_id 高亮。
 // 「打开文件位置」走桌面桥接（相对 HOME 的目录），非桌面环境不显示；「回到岗位」「查看建议」深链到岗位抽屉 / 建议审阅。
-// Agent 在对话里重新生成（save_tailored_resume 成功）→ 列表与详情重读，本地改动作废。
+// Agent 在对话里重新生成当前简历（save_tailored_resume 成功且 revision 改变）→ 重读详情，本地改动作废；
+// 其他简历保存或同版本重读只更新列表与服务端视图，不覆盖未保存草稿。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -19,6 +20,7 @@ import {
   errorBlockId,
   folderOf,
   saveErrorKey,
+  reconcileDrafts,
   savedTailoredFromRun,
   type BlockDraft,
 } from '../../resumes/tailored';
@@ -146,11 +148,11 @@ export function TailoredPanel({ projectId, stream, onNotice, tailoredResumeId, o
   }, [selectedId, summaries]);
 
   const dirty = view !== null && drafts !== null && !draftsEqual(drafts, view.blocks);
-  // 详情 effect 的闭包里要读到最新的视图 / 是否有未保存改动（不作为依赖，避免多余的重读）
+  // 详情 effect 的闭包里要读到响应到达时的最新视图 / 草稿（不作为依赖，避免多余的重读）
   const viewRef = useRef<TailoredView | null>(null);
-  const dirtyRef = useRef(dirty);
+  const draftsRef = useRef<BlockDraft[] | null>(null);
   viewRef.current = view;
-  dirtyRef.current = dirty;
+  draftsRef.current = drafts;
 
   useEffect(() => {
     if (selectedId === null) {
@@ -165,12 +167,13 @@ export function TailoredPanel({ projectId, stream, onNotice, tailoredResumeId, o
       .then((latest) => {
         if (cancelled) return;
         const previous = viewRef.current;
-        if (previous && previous.id === latest.id && previous.revision !== latest.revision && dirtyRef.current) {
+        const reconciled = reconcileDrafts(previous, draftsRef.current, latest);
+        if (reconciled.revisionChanged) {
           // 同一份简历被别处保存 / 重新生成：本地改动作废
           onNotice(t('resume.tailored.revisionChanged'));
         }
         setView(latest);
-        setDrafts(latest.blocks.map(draftFromView));
+        setDrafts(reconciled.drafts);
         setSaveError(null);
         setDetailError(null);
         setDetailLoading(false);

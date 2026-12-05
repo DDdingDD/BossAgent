@@ -6,7 +6,7 @@
 import { ApiError } from '../api';
 import { toolBaseName } from '../agent/toolSummary';
 import type { ToolRun } from '../hooks/useAgentStream';
-import type { BlockView, ContentBlockInput, JobBrief } from '../types';
+import type { BlockView, ContentBlockInput, JobBrief, TailoredView } from '../types';
 import { isRecord } from '../util';
 import { isRevisionConflict, normalizeText } from './suggestions';
 
@@ -90,6 +90,17 @@ export function isBlockChanged(block: BlockDraft, prev: BlockView[]): boolean {
 /** 草稿与服务端内容块逐位相同（顺序也相同）= 没有需要保存的改动。 */
 export function draftsEqual(drafts: BlockDraft[], prev: BlockView[]): boolean {
   return drafts.length === prev.length && drafts.every((block, index) => sameBlock(block, prev[index]));
+}
+
+type DraftView = Pick<TailoredView, 'id' | 'revision' | 'blocks'>;
+
+/** 后台重读详情时协调本地草稿：只有同一份简历的 revision 改变才作废未保存编辑。 */
+export function reconcileDrafts(previous: DraftView | null, drafts: BlockDraft[] | null, latest: DraftView): { drafts: BlockDraft[]; revisionChanged: boolean } {
+  const fresh = () => latest.blocks.map(draftFromView);
+  if (previous === null || drafts === null || previous.id !== latest.id) return { drafts: fresh(), revisionChanged: false };
+  if (draftsEqual(drafts, previous.blocks)) return { drafts: fresh(), revisionChanged: false };
+  if (previous.revision === latest.revision) return { drafts, revisionChanged: false };
+  return { drafts: fresh(), revisionChanged: true };
 }
 
 export type BlockIssue =

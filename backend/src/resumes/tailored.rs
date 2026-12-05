@@ -234,6 +234,7 @@ fn preview_in_conn(c: &Connection, project_id: i64, input: &SaveInput) -> Result
 
 /// Agent 生成 / 覆盖保存：校验 → 渲染 → 写库 → 写文件；首次保存文件写失败则删除刚插入的记录。
 pub async fn save(state: &AppState, project_id: i64, input: &SaveInput) -> Result<TailoredView, AppError> {
+    let _guard = state.tailored_save_lock.lock().await;
     let ts = now_iso();
     let input = input.clone();
     let (row, job, project, created) = state.db.with_conn(move |c| Ok(save_in_conn(c, project_id, &input, &ts))).await??;
@@ -325,6 +326,7 @@ pub async fn update(
     expected_revision: i32,
     blocks: Vec<ContentBlock>,
 ) -> Result<TailoredView, AppError> {
+    let _guard = state.tailored_save_lock.lock().await;
     let ts = now_iso();
     let (row, job, project) =
         state.db.with_conn(move |c| Ok(update_in_conn(c, project_id, id, expected_revision, &blocks, &ts))).await??;
@@ -894,6 +896,30 @@ mod tests {
         let actions = audit_actions(&state, project_id).await;
         let tail: Vec<&str> = actions[actions.len() - 6..].iter().map(String::as_str).collect();
         assert_eq!(tail, ["tailored.save", "tailored.update", "tailored.update", "tailored.update", "suggestion.save", "tailored.update"]);
+    }
+
+    #[tokio::test]
+    async fn update_waits_for_the_save_lock_before_committing_or_writing() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::test_support::make_state(home.path(), None, None, 0);
+        let s = seeded(&state).await;
+        let (project_id, ids) = (s.project.id, s.ids.as_slice());
+        let view = save(&state, project_id, &input(s.job_id, &s.suggestion, ids)).await.unwrap();
+        let path = home.path().join(view.file_path.as_deref().unwrap());
+        let mut edited = from_views(&view.blocks);
+        edited[0] = block("name", "heading", "等待锁后写入", &[], None);
+
+        let guard = state.tailored_save_lock.lock().await;
+        let worker_state = state.clone();
+        let mut worker = tokio::spawn(async move { update(&worker_state, project_id, view.id, 1, edited).await });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(25), &mut worker).await.is_err(), "持锁期间保存必须等待");
+        assert_eq!(get(&state, project_id, view.id).await.unwrap().revision, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), view.content_md);
+
+        drop(guard);
+        let updated = worker.await.unwrap().unwrap();
+        assert_eq!(updated.revision, 2);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), updated.content_md);
     }
 
     #[tokio::test]
