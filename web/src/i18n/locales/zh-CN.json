@@ -196,7 +196,27 @@
       "tailorPrompt": "按 tailor-resume 技能为这个岗位生成简历修改建议草案（流程 A），我审阅后再生成定制简历。",
       "review": "建议审阅",
       "tailored": "定制简历",
-      "tailoredEmpty": "还没有为这个岗位生成定制简历"
+      "tailoredEmpty": "还没有为这个岗位生成定制简历",
+      "conversation": "与 HR 沟通",
+      "conversationEmpty": "平台上还没有与这个岗位 HR 的会话：先发送默认招呼",
+      "conversationNoMessages": "还没有消息",
+      "conversationMasked": "消息内容已在本地脱敏：联系方式、链接、微信号样式以占位符显示",
+      "conversationFailed": "沟通操作失败：{{message}}",
+      "conversationRefresh": "刷新对话",
+      "conversationSynced": "对话已刷新",
+      "conversationHint": "招呼 / 换微信先出确认票据，到对话页批准后才真实发送；招呼文本是平台固定话术。想发文字消息请让 Agent 起草，全文可在确认卡片上编辑。",
+      "conversationDraft": "让 Agent 起草",
+      "conversationDraftPrompt": "按 hr-communication 技能为这个岗位起草一条发给 HR 的消息：先读取岗位与会话，只问一个具体问题、不超过 200 字、单行、不含联系方式；先把全文给我看，我确认后再发送。",
+      "greeting": "发送默认招呼",
+      "greetingChannel": "招呼通道",
+      "channelDefault": "默认通道",
+      "wechat": "换微信",
+      "ticketCreated": "已创建确认票据：到对话页批准后才会真实发送",
+      "writeDone": "目标已达成（{{status}}），未重复发送",
+      "greetedAt": "已于 {{time}} 打过招呼",
+      "notGreeted": "尚未打招呼",
+      "me": "我",
+      "hr": "HR"
     },
     "candidate": {
       "add": "加入候选",
@@ -232,6 +252,143 @@
       "risks": "风险"
     }
   },
+  "write": {
+    "action": {
+      "send_greeting": "发送默认招呼",
+      "send_message": "发送消息",
+      "exchange_wechat": "换微信",
+      "unknown": "平台写"
+    },
+    "channel": {
+      "page": "页面通道",
+      "mqtt": "MQTT 通道",
+      "unknown": "未知通道"
+    },
+    "delivery": {
+      "pending": "发送中",
+      "message_verified": "已核验送达",
+      "already_sent": "重复未发",
+      "rejected": "平台拒绝",
+      "unverified": "待核对",
+      "not_sent": "未发送",
+      "unknown": "未知"
+    },
+    "exchange": {
+      "none": "未交换微信",
+      "exchange_verified": "已交换微信",
+      "already_exchanged": "此前已交换",
+      "unverified": "交换待核对",
+      "failed": "交换失败"
+    },
+    "status": {
+      "already_greeted": "已打过招呼",
+      "already_exchanged": "此前已交换微信",
+      "already_sent": "刚才已发过同样内容",
+      "greeting_verified": "招呼已核验送达",
+      "message_verified": "消息已核验送达",
+      "exchange_verified": "换微信已核验",
+      "unverified": "未能核验，已进入待核对",
+      "rejected": "平台拒绝",
+      "unknown": "未知结论"
+    },
+    "attemptStatus": {
+      "reserved": "已预占",
+      "attempted": "执行中",
+      "released": "点前放弃",
+      "completed": "已完成",
+      "needs_manual_review": "待核对",
+      "unknown": "未知"
+    },
+    "attemptResult": {
+      "verified": "已核验",
+      "already_greeted": "已打过招呼",
+      "already_exchanged": "此前已交换",
+      "already_sent": "重复未发",
+      "unverified": "待核对",
+      "rejected": "平台拒绝",
+      "not_sent": "未发送"
+    },
+    "validate": {
+      "empty": "消息不能为空",
+      "too_long": "超过 {{max}} 字",
+      "multiline": "只能写一行",
+      "control": "含有不允许的控制字符",
+      "phone": "不能包含手机号",
+      "email": "不能包含邮箱",
+      "url": "不能包含链接",
+      "domain": "不能包含网址",
+      "link": "不能包含 Markdown 链接",
+      "wechat": "不能包含微信号"
+    },
+    "card": {
+      "title": "平台写确认",
+      "aligned": "岗位已对齐平台 ID，发送后可核验",
+      "unaligned": "岗位缺少平台 ID，发送后无法核验、将进入待核对",
+      "messageText": "消息全文",
+      "chars": "{{n}} / {{max}} 字",
+      "repreview": "编辑并重新预览",
+      "realSend": "批准后将真实发送到 BOSS 直聘，无法撤回；请确认目标岗位与内容。",
+      "approveSend": "批准并发送",
+      "approve": "批准",
+      "retryExecute": "重试执行",
+      "uiHint": "由界面发起：批准后立即执行，不经 Agent。",
+      "superseded": "已被新票据取代（内容已修改并重新预览）。",
+      "expires": "有效期 {{time}}"
+    },
+    "error": {
+      "BREAKER_OPEN": "平台写已熔断：请到设置页确认原因并解除",
+      "THROTTLED": "发送太频繁：稍等一分钟再试",
+      "DAILY_LIMIT": "今日招呼已达上限",
+      "BROWSER_BUSY": "浏览器正被其他任务占用：等任务结束再试",
+      "CHROMEDRIVER_UNAVAILABLE": "ChromeDriver 未就绪：请到设置页检查环境",
+      "LOGIN_REQUIRED": "当前方向未登录：请先刷新登录态",
+      "COOKIE_NOT_READY": "登录态尚未就绪：请先刷新登录态",
+      "BOSS_ACCOUNT_MISMATCH": "登录账号与方向绑定的账号不一致：请重新登录",
+      "CONVERSATION_NOT_FOUND": "还没有会话：请先发送默认招呼",
+      "JOB_CLOSED": "岗位已关闭",
+      "WRITE_IN_PROGRESS": "另一次发送正在执行：稍后重试",
+      "PLATFORM_UNAVAILABLE": "平台页面暂不可用：请稍后重试",
+      "PLATFORM_REJECTED": "平台拒绝了操作：请到 BOSS App 查看",
+      "ACTION_DISABLED": "该操作当前不可用（按钮不可点）",
+      "VERIFY_PAGE": "BOSS 要求安全验证：请在浏览器里完成验证后到设置页解除熔断",
+      "COOKIE_EXPIRED": "登录态已过期：请重新登录"
+    },
+    "banner": {
+      "inFlight": "正在执行：{{target}} · {{action}}（{{channel}}）",
+      "supervise": "请留意浏览器窗口；尝试点之后系统不会自动重试或换通道。",
+      "title": "{{target}}：{{status}}"
+    }
+  },
+
+  "breaker": {
+    "scope": {
+      "send": "招呼 / 消息",
+      "page_write": "页面写"
+    },
+    "bannerOpen": "平台写已熔断（{{scope}}）：解除前不会发送招呼、消息或换微信请求",
+    "reason": "原因：{{reason}} · {{time}}",
+    "goToSettings": "去设置",
+    "panelHint": "触发后不会自动恢复（重启也不解除）；请在 BOSS App 处理验证 / 账号问题后再手动解除。",
+    "open": "已熔断",
+    "closed": "正常",
+    "reset": "解除",
+    "resetDone": "已解除「{{scope}}」熔断",
+    "resetNoop": "「{{scope}}」本就未熔断",
+    "noSnapshot": "尚未收到后端快照，熔断状态未知。"
+  },
+
+  "attempts": {
+    "hint": "尝试点之后未能独立核验送达的发送：请在 BOSS App 里核对后补录，系统不会自动重发。",
+    "empty": "没有待核对的发送",
+    "verified": "已发送",
+    "notSent": "未发送",
+    "resolved": {
+      "verified": "已补录为已发送：{{target}}",
+      "not_sent": "已补录为未发送：{{target}}"
+    },
+    "loadFailed": "待核对列表加载失败：{{message}}"
+  },
+
   "collection": {
     "login": "登录 BOSS",
     "config": "采集配置",
@@ -613,6 +770,7 @@
     },
     "approvedPrompt": "[BossAgent] 用户已批准确认票据 {{id}}（{{action}}）。请以完全相同的参数并携带 confirmation_id 重放该工具调用。",
     "rejectedPrompt": "[BossAgent] 用户已拒绝确认票据 {{id}}（{{action}}）。请勿执行该操作，并向用户说明可修改后重试。",
+    "writeRepreviewed": "已按新文本重新预览：请在新票据上批准后发送",
     "resynced": "事件序列出现缺口，已从后端补偿。",
     "reloaded": "事件缺口过大，已重新加载消息列表。",
     "waitingReady": "已批准，等待 Agent 就绪后通知重放…",
@@ -659,7 +817,14 @@
       "listTailoredResumes": "读取定制简历列表",
       "listTailoredResumesCount": "读取定制简历列表 · {{n}} 份",
       "getTailoredResume": "读取定制简历",
-      "getTailoredResumeVersion": "读取定制简历 v{{version}}"
+      "getTailoredResumeVersion": "读取定制简历 v{{version}}",
+      "getConversation": "读取会话",
+      "getConversationNone": "读取会话 → 暂无",
+      "getConversationCount": "读取会话 · {{n}} 条消息",
+      "listConversations": "读取会话列表",
+      "listConversationsCount": "读取会话列表 · {{n}} 个岗位",
+      "writeAction": "{{action}}",
+      "writeDone": "{{action}} → {{status}}"
     }
   },
   "message": {
@@ -675,6 +840,8 @@
     "sectionProviders": "已配置的 provider",
     "sectionPi": "Pi 与环境",
     "sectionBoss": "BOSS 直聘",
+    "sectionBreaker": "平台写熔断",
+    "sectionAttempts": "待核对",
     "sectionAppearance": "外观",
     "sectionDesktop": "桌面",
     "sectionDiagnostics": "诊断",

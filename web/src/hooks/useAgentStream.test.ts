@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatchDataEvent, initialState, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
+import { dispatchDataEvent, initialState, parseConversationUpdated, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
 import type { ConfirmationResolved, Envelope, Ticket } from '../types';
 
 function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
@@ -149,5 +149,29 @@ describe('profile.updated tracking', () => {
     expect(parseProfileUpdated(undefined, 1)).toEqual({ seq: 1, reason: '', counts: null });
     expect(parseProfileUpdated({ reason: 'create', counts: 'x' }, 2)).toEqual({ seq: 2, reason: 'create', counts: null });
     expect(parseProfileUpdated({ reason: 'split', counts: { pending: 3 } }, 3)).toEqual({ seq: 3, reason: 'split', counts: { pending: 3, confirmed: 0, rejected: 0 } });
+  });
+});
+
+describe('conversation.update tracking (M4)', () => {
+  it('records the latest seq per job and clears on project switch', () => {
+    let state = reducer(initialState, { type: 'conversationUpdated', jobId: 10, seq: 41 });
+    state = reducer(state, { type: 'conversationUpdated', jobId: 11, seq: 42 });
+    // 全量同步会连续发出多条：后到的岗位不会让先到的岗位丢失自己的水位
+    state = reducer(state, { type: 'conversationUpdated', jobId: 10, seq: 40 });
+    expect(state.conversationUpdated).toEqual({ 10: 41, 11: 42 });
+    state = reducer(state, { type: 'conversationUpdated', jobId: 10, seq: 43 });
+    expect(state.conversationUpdated[10]).toBe(43);
+    expect(reducer(state, { type: 'reset' }).conversationUpdated).toEqual({});
+  });
+
+  it('tolerates unknown payloads and drops events without a usable job id', () => {
+    expect(parseConversationUpdated(undefined)).toEqual({ jobId: 0, conversationId: null });
+    expect(parseConversationUpdated({ conversation_id: 5, job_id: 'x' })).toEqual({ jobId: 0, conversationId: 5 });
+    const actions: Action[] = [];
+    dispatchDataEvent((action) => actions.push(action), { kind: 'conversation.update', seq: 50, ts: 't', payload: { conversation_id: 5, job_id: 10 } }, new Set());
+    expect(actions).toEqual([{ type: 'seq', seq: 50 }, { type: 'conversationUpdated', jobId: 10, seq: 50 }]);
+    const dropped: Action[] = [];
+    dispatchDataEvent((action) => dropped.push(action), { kind: 'conversation.update', seq: 51, ts: 't', payload: { conversation_id: 5, job_id: null } }, new Set());
+    expect(dropped).toEqual([{ type: 'seq', seq: 51 }]);
   });
 });

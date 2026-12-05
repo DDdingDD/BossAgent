@@ -2,17 +2,20 @@
 // 展示 JD / 公司 / HR / 粗评分与理由 / 福利 + 「在 BOSS 直聘查看」外链；M2 加入 Agent 评估区（已覆盖的 `[P-n]` 可点击定位）
 // 与候选区（加入候选 / 可达状态下拉 / 备注 / 移出候选，写操作走 REST，成功后就地重拉详情）；
 // M3 加入 Agent 入口（与 Agent 讨论 / 生成定制简历 / 建议审阅）与「定制简历」小节（related.resumes）。
-// 面试、沟通等入口在 M5+ 接入——不放空按钮。
+// M4 加入「与 HR 沟通」小节（F-10-01…08）：内嵌脱敏会话 + 发送默认招呼 / 换微信 / 让 Agent 起草 / 刷新对话，
+// 平台写一律经 REST 预览出票、在对话页的确认卡片上批准后才真实发送（ADR-015）。
+// 面试等入口在 M5+ 接入——不放空按钮。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, FileText, LoaderCircle, MessageSquare, Sparkles, UserPlus, X } from 'lucide-react';
-import { api, errorMessage } from '../api';
+import { ArrowLeftRight, ExternalLink, FileText, LoaderCircle, MessageSquare, RefreshCw, Send, Sparkles, UserPlus, X } from 'lucide-react';
+import { ApiError, api, errorMessage, type WritePathAction, type WritePreviewBody } from '../api';
 import { parseProfileRef } from '../agent/profileRefs';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
 import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
 import type { JobsUpdated } from '../hooks/useAgentStream';
-import type { AgentAssessment, CoarseReasons, JobBrief, JobDetail } from '../types';
+import { TONE_BADGE, WRITE_ACTION_BY_PATH, deliveryLabelKey, deliveryTone, exchangeLabelKey, exchangeTone, needsSettings, outcomeLabelKey, writeErrorKey, type UiWriteArgs } from '../messaging/write';
+import type { AgentAssessment, ConversationDetail, CoarseReasons, JobBrief, JobDetail } from '../types';
 import { formatTime } from '../util';
 
 interface JobDrawerProps {
@@ -23,6 +26,8 @@ interface JobDrawerProps {
   dataRevision: number;
   /** 当前岗位已成功保存定制简历的工具调用标识；变化时刷新 related.resumes。 */
   tailoredSaveKey: string;
+  /** 当前岗位最近一次 `conversation.update` 的 seq（M4）：变化时重拉「与 HR 沟通」小节。 */
+  conversationSeq: number;
   onClose: () => void;
   /** 详情读取成功后通知列表清零 is_new（服务端已清零）。 */
   onViewed: (id: number) => void;
@@ -30,12 +35,18 @@ interface JobDrawerProps {
   onNotice: (message: string) => void;
   /** 点击评估里的 `[P-n]` 引用：切到档案页定位。 */
   onProfileRef?: (id: number) => void;
-  /** 「与 Agent 讨论」/「生成定制简历」：固定到对话（后者带预填的 tailor-resume 命令）。 */
+  /** 「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」：固定到对话（后两者带预填文本）。 */
   onDiscuss: (job: JobBrief, draft?: string) => void;
   /** 「建议审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
   onOpenReview: (jobId: number) => void;
   /** 「定制简历」小节：切到「简历 → 定制简历」并选中该份。 */
   onOpenTailored: (resumeId: number) => void;
+  /** 界面发起的平台写票据（M4，ADR-015）：登记到 App，批准后由界面直接执行。 */
+  onWriteTicket: (ticketId: string, args: UiWriteArgs) => void;
+  /** 出票后切到对话页的确认卡片。 */
+  onShowTickets: () => void;
+  /** 熔断 / 登录态 / ChromeDriver 类错误 → 设置页。 */
+  onOpenSettings: () => void;
 }
 
 const GATE_TONE = {
@@ -66,7 +77,7 @@ const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
 const REFRESH_THROTTLE_MS = 1000;
 
-export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, conversationSeq, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored, onWriteTicket, onShowTickets, onOpenSettings }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -180,7 +191,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailore
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">{t('jobs.drawer.loadFailed', { message: error })}</div> : null}
-        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} /> : null}
+        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} conversationSeq={conversationSeq} onWriteTicket={onWriteTicket} onShowTickets={onShowTickets} onOpenSettings={onOpenSettings} /> : null}
       </div>
     </aside>
   );
@@ -193,15 +204,20 @@ interface DrawerBodyProps {
   onChanged: () => Promise<void>;
   onNotice: (message: string) => void;
   onProfileRef?: (id: number) => void;
-  /** 「与 Agent 讨论」/「生成定制简历」→ 固定到对话。 */
+  /** 「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」→ 固定到对话。 */
   onDiscuss: (job: JobBrief, draft?: string) => void;
   /** 「建议审阅」。 */
   onOpenReview: (jobId: number) => void;
   /** 「定制简历」小节里点开一份。 */
   onOpenTailored: (resumeId: number) => void;
+  /** 当前岗位最近一次 `conversation.update` 的 seq；变化时重拉会话。 */
+  conversationSeq: number;
+  onWriteTicket: (ticketId: string, args: UiWriteArgs) => void;
+  onShowTickets: () => void;
+  onOpenSettings: () => void;
 }
 
-function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored }: DrawerBodyProps) {
+function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored, conversationSeq, onWriteTicket, onShowTickets, onOpenSettings }: DrawerBodyProps) {
   const { t } = useTranslation();
   const reasons = job.coarse_reasons;
   const brand = brandText(job.brand);
@@ -255,6 +271,18 @@ function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscu
       <CandidateSection key={bodyKey} job={job} projectId={projectId} onChanged={onChanged} onNotice={onNotice} />
 
       <AgentSection job={job} onDiscuss={onDiscuss} onOpenReview={onOpenReview} />
+
+      <ConversationSection
+        key={bodyKey}
+        job={job}
+        projectId={projectId}
+        conversationSeq={conversationSeq}
+        onNotice={onNotice}
+        onDiscuss={onDiscuss}
+        onWriteTicket={onWriteTicket}
+        onShowTickets={onShowTickets}
+        onOpenSettings={onOpenSettings}
+      />
 
       <TailoredSection job={job} onOpenTailored={onOpenTailored} />
 
@@ -535,6 +563,193 @@ function TailoredSection({ job, onOpenTailored }: Pick<DrawerBodyProps, 'job' | 
           ))}
         </ul>
       )}
+    </section>
+  );
+}
+
+/** 失败文本：服务端消息 +（有专门提示时）一句「怎么办」；熔断 / 登录态 / ChromeDriver 类错误可去设置页处理。 */
+function writeFailure(error: unknown, t: (key: string, options?: Record<string, unknown>) => string): { text: string; settings: boolean } {
+  const message = errorMessage(error);
+  const code = error instanceof ApiError ? error.code : '';
+  const hint = code ? writeErrorKey(code) : null;
+  return { text: hint ? `${message}（${t(hint)}）` : message, settings: code ? needsSettings(code) : false };
+}
+
+/** 「与 HR 沟通」（M4，PRD F-10-01…08）：该岗位的脱敏会话（时间 · 方向 · 送达状态）+ 发送默认招呼 / 换微信 / 让 Agent 起草 / 刷新对话。
+ * 平台写经 REST 预览出票 → 对话页确认卡片批准 → 界面执行（ADR-015）；预览阶段就判定目标已达成（已打过招呼等）时不出票，只提示并重拉。 */
+function ConversationSection({ job, projectId, conversationSeq, onNotice, onDiscuss, onWriteTicket, onShowTickets, onOpenSettings }: Pick<DrawerBodyProps, 'job' | 'projectId' | 'conversationSeq' | 'onNotice' | 'onDiscuss' | 'onWriteTicket' | 'onShowTickets' | 'onOpenSettings'>) {
+  const { t } = useTranslation();
+  const [conversation, setConversation] = useState<ConversationDetail | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<{ text: string; settings: boolean } | null>(null);
+  const [busy, setBusy] = useState<'sync' | WritePathAction | null>(null);
+  // '' = 不传 channel，由服务端按动作取缺省（招呼 / 换微信 page，消息 mqtt）
+  const [channel, setChannel] = useState<'' | 'page' | 'mqtt'>('');
+  const requestGenerationRef = useRef(0);
+  const seenSeqRef = useRef(conversationSeq);
+
+  const load = useCallback(
+    async (initial: boolean) => {
+      const generation = ++requestGenerationRef.current;
+      if (initial) {
+        setConversation(null);
+        setError(null);
+        setLoaded(false);
+      }
+      try {
+        const detail = await api.conversations.byJob(job.id, projectId ?? undefined);
+        if (generation !== requestGenerationRef.current) return;
+        setConversation(detail);
+        setError(null);
+        setLoaded(true);
+      } catch (e) {
+        if (generation !== requestGenerationRef.current) return;
+        setError(writeFailure(e, t));
+        setLoaded(true);
+      }
+    },
+    [job.id, projectId, t],
+  );
+
+  useEffect(() => {
+    // 换岗位 / 方向时以当前事件为基线；本次初始请求已经覆盖此前的会话变更
+    seenSeqRef.current = conversationSeq;
+    void load(true);
+    return () => {
+      requestGenerationRef.current += 1;
+    };
+  }, [load]);
+
+  // 平台写落库 / 刷新对话后服务端发 conversation.update（按岗位计 seq）→ 重拉本地会话
+  useEffect(() => {
+    if (conversationSeq === seenSeqRef.current) return;
+    seenSeqRef.current = conversationSeq;
+    void load(false);
+  }, [conversationSeq, load]);
+
+  const sync = async () => {
+    if (busy) return;
+    setBusy('sync');
+    setError(null);
+    try {
+      const detail = await api.conversations.syncJob(job.id, projectId ?? undefined);
+      setConversation(detail);
+      setLoaded(true);
+      onNotice(t('jobs.drawer.conversationSynced'));
+    } catch (e) {
+      setError(writeFailure(e, t));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const preview = async (kind: WritePathAction) => {
+    if (busy) return;
+    setBusy(kind);
+    setError(null);
+    try {
+      const body: WritePreviewBody = channel === '' ? {} : { channel };
+      const result = await api.messaging.preview(kind, job.id, body, projectId ?? undefined);
+      if (result.requires_confirmation) {
+        const text = result.preview.params.text;
+        onWriteTicket(result.confirmation_id, {
+          action: WRITE_ACTION_BY_PATH[kind],
+          jobId: job.id,
+          channel: result.preview.channel,
+          ...(typeof text === 'string' ? { text } : {}),
+        });
+        onNotice(t('jobs.drawer.ticketCreated'));
+        onShowTickets();
+        return;
+      }
+      onNotice(t('jobs.drawer.writeDone', { status: t(outcomeLabelKey(result.outcome.status), { defaultValue: result.outcome.status }) }));
+      await load(false);
+    } catch (e) {
+      setError(writeFailure(e, t));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const brief: JobBrief = { id: job.id, title: job.title, company: job.company, city: job.city, salary_text: job.salary_text };
+  const exchange = conversation?.wechat_exchange_state ?? null;
+  const greeted = loaded && conversation !== null && conversation.greeting_sent_at !== null;
+  const exchanged = exchange === 'exchange_verified' || exchange === 'already_exchanged';
+
+  return (
+    <section>
+      <h3 className={SECTION}>{t('jobs.drawer.conversation')}</h3>
+      {error ? (
+        <div className="mt-2 rounded-md border border-bad/40 bg-bad-soft px-3 py-2 text-xs text-bad">
+          {t('jobs.drawer.conversationFailed', { message: error.text })}
+          {error.settings ? (
+            <button type="button" onClick={onOpenSettings} className="ml-2 underline hover:text-ink">
+              {t('breaker.goToSettings')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <div className="mt-2 rounded-lg border border-border bg-canvas p-3">
+        {!loaded ? (
+          <div className="text-xs text-ink-3">{t('common.loading')}</div>
+        ) : conversation === null ? (
+          <p className="text-xs text-ink-3">{t('jobs.drawer.conversationEmpty')}</p>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {conversation.hr_name || conversation.hr_title ? <span className="font-medium text-ink">{[conversation.hr_name, conversation.hr_title].filter(Boolean).join(' · ')}</span> : null}
+              <span className={`rounded-full px-2 py-0.5 font-medium ${TONE_BADGE[greeted ? 'ok' : 'muted']}`}>
+                {greeted ? t('jobs.drawer.greetedAt', { time: formatTime(conversation.greeting_sent_at) }) : t('jobs.drawer.notGreeted')}
+              </span>
+              <span className={`rounded-full px-2 py-0.5 font-medium ${TONE_BADGE[exchangeTone(exchange)]}`}>{t(exchangeLabelKey(exchange))}</span>
+              <button type="button" disabled={busy !== null} onClick={() => void sync()} className={`${BUTTON} ml-auto`}>
+                {busy === 'sync' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                {t('jobs.drawer.conversationRefresh')}
+              </button>
+            </div>
+            {conversation.messages.length === 0 ? (
+              <p className="mt-2 text-xs text-ink-3">{t('jobs.drawer.conversationNoMessages')}</p>
+            ) : (
+              <ul className="mt-2 max-h-64 space-y-1.5 overflow-y-auto">
+                {conversation.messages.map((message) => {
+                  const mine = message.direction === 'outgoing';
+                  return (
+                    <li key={message.id} className={`rounded-md px-2.5 py-1.5 ${mine ? 'bg-accent-soft/60' : 'bg-raised'}`}>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
+                        <span>{t(mine ? 'jobs.drawer.me' : 'jobs.drawer.hr')}</span>
+                        <span>{formatTime(message.sent_at)}</span>
+                        {mine ? <span className={`rounded-full px-1.5 font-medium ${TONE_BADGE[deliveryTone(message.delivery_state)]}`}>{t(deliveryLabelKey(message.delivery_state))}</span> : null}
+                      </div>
+                      <div className="mt-0.5 whitespace-pre-wrap break-words text-sm text-ink">{message.content}</div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            <p className="mt-2 text-xs text-ink-3">{t('jobs.drawer.conversationMasked')}</p>
+          </>
+        )}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <select value={channel} disabled={busy !== null} onChange={(event) => setChannel(event.target.value as '' | 'page' | 'mqtt')} aria-label={t('jobs.drawer.greetingChannel')} className={SELECT}>
+          <option value="">{t('jobs.drawer.channelDefault')}</option>
+          <option value="page">{t('write.channel.page')}</option>
+          <option value="mqtt">{t('write.channel.mqtt')}</option>
+        </select>
+        <button type="button" disabled={busy !== null || greeted} onClick={() => void preview('greeting')} className={BUTTON} title={greeted ? t('jobs.drawer.greetedAt', { time: formatTime(conversation?.greeting_sent_at) }) : undefined}>
+          {busy === 'greeting' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+          {t('jobs.drawer.greeting')}
+        </button>
+        <button type="button" disabled={busy !== null || exchanged} onClick={() => void preview('wechat')} className={BUTTON}>
+          {busy === 'wechat' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ArrowLeftRight className="h-3.5 w-3.5" />}
+          {t('jobs.drawer.wechat')}
+        </button>
+        <button type="button" onClick={() => onDiscuss(brief, t('jobs.drawer.conversationDraftPrompt'))} className={BUTTON}>
+          <Sparkles className="h-3.5 w-3.5" />
+          {t('jobs.drawer.conversationDraft')}
+        </button>
+      </div>
+      <p className="mt-1.5 text-xs text-ink-3">{t('jobs.drawer.conversationHint')}</p>
     </section>
   );
 }

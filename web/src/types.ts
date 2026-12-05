@@ -9,7 +9,7 @@ export type Locale = 'zh-CN' | 'en';
 export interface Envelope {
   seq: number;
   project_id?: number | null;
-  kind: 'agent.event' | 'pi.state' | 'confirmation.created' | 'confirmation.resolved' | 'task.event' | string;
+  kind: 'agent.event' | 'pi.state' | 'confirmation.created' | 'confirmation.resolved' | 'task.event' | 'conversation.update' | string;
   ts: string;
   payload: unknown;
 }
@@ -297,7 +297,8 @@ export interface HealthResponse {
   sidecar: { running: boolean; pid: number | null; started_at: string | null; exit: unknown; protocol_errors: number; stderr_tail: string[] };
   chrome: ChromeHealth | null;
   chromedriver: null;
-  breaker: null;
+  /** 平台写熔断镜像（`task.snapshot.breaker` 同一形态）；重启不会自动解除。 */
+  breaker: BreakerSnapshot;
   env: { node: string | null; pi: string | null; python: string | null; chrome: string | null };
 }
 
@@ -392,7 +393,8 @@ export interface TaskEnvelope {
   seq: number;
   task_id: number | null;
   project_id: number | null;
-  kind: 'task.snapshot' | 'task.update' | 'task.log' | 'browser_lock.released' | string;
+  kind: 'task.snapshot' | 'task.update' | 'task.log' | 'browser_lock.released' | 'attempt.update' | 'breaker.tripped' | 'breaker.reset' | string;
+  /** 任务状态；`attempt.update` 时为平台写尝试状态（reserved / attempted / released / completed / needs_manual_review）。 */
   status: TaskStatus | null;
   ts: string;
   payload: unknown;
@@ -404,6 +406,10 @@ export interface TaskSnapshot {
   latest_seq: number;
   /** 服务端当前方向的登录状态；未选择方向为 null。 */
   login_state: LoginStateView | null;
+  /** 平台写熔断镜像（M4）；重同步的快照不带此字段时沿用已知的。 */
+  breaker?: BreakerSnapshot;
+  /** 正在执行的平台写（T1 之前为 `id: null` 的占位）；没有在途写为 null。 */
+  active_attempt?: WriteAttemptView | null;
   /** 订阅方落后时附带：丢弃的事件数与 `hint: "resync"`。 */
   lagged?: number;
   hint?: string;
@@ -456,6 +462,165 @@ export interface TaskLogsResponse {
 export interface StopOutcome {
   stopping: boolean;
   task: TaskView | null;
+}
+
+/* ---------- HR 会话 / 平台写 / 熔断（M4：PRD §3.9；ARCH §9.2、§9.3、§10.2、§11.6） ---------- */
+
+/** 消息方向：incoming HR → 我 / outgoing 我 → HR。 */
+export type ChatDirection = 'incoming' | 'outgoing' | string;
+/** 消息来源：platform 平台同步落库 / agent_draft Agent 起草 / user 界面发起。 */
+export type ChatSource = 'platform' | 'agent_draft' | 'user' | string;
+/** 本方消息送达状态：pending 发送中 / message_verified 已核验 / already_sent 重复未发 / rejected 平台拒绝 / unverified 待核对 / not_sent 人工补录为未发送。 */
+export type DeliveryState = 'pending' | 'message_verified' | 'already_sent' | 'rejected' | 'unverified' | 'not_sent' | string;
+/** 换微信状态：none 未交换 / exchange_verified 已核验 / already_exchanged 之前已交换 / unverified 待核对 / failed 失败。 */
+export type WechatExchangeState = 'none' | 'exchange_verified' | 'already_exchanged' | 'unverified' | 'failed' | string;
+
+/** 一条聊天消息（`ChatMessageView`，内容已脱敏：联系方式 / 链接 / 微信号样式替换为占位符）。 */
+export interface ChatMessageView {
+  id: number;
+  direction: ChatDirection;
+  source: ChatSource;
+  content: string;
+  delivery_state: DeliveryState;
+  sent_at: string | null;
+}
+
+/** 会话行（`ConversationView`）。 */
+export interface ConversationView {
+  id: number;
+  project_id: number;
+  job_id: number;
+  job: JobBrief;
+  hr_name: string | null;
+  hr_title: string | null;
+  greeting_sent_at: string | null;
+  last_direction: ChatDirection | null;
+  last_message_at: string | null;
+  last_synced_at: string | null;
+  unread_count: number;
+  wechat_exchange_state: WechatExchangeState;
+  wechat_exchanged_at: string | null;
+}
+
+/** 会话列表项 / 岗位详情 `related.conversation`：会话行 + 最新一条消息预览。 */
+export interface ConversationSummary extends ConversationView {
+  /** 最新一条有内容的消息（脱敏后）；没有消息为 null。 */
+  last_message: string | null;
+}
+
+/** 会话详情（`GET /api/conversations/:id` / `GET /api/jobs/:id/conversation`）：会话行 + 最近消息（旧 → 新，≤ 50 条）。 */
+export interface ConversationDetail extends ConversationView {
+  messages: ChatMessageView[];
+}
+
+export interface ConversationPage {
+  items: ConversationSummary[];
+  page: number;
+  total: number;
+  has_more: boolean;
+}
+
+/** `POST /api/conversations/sync` 的结果。 */
+export interface SyncReport {
+  synced: number;
+  created: number;
+  histories: number;
+  failed: number;
+  /** 好友列表超过 5 页等：请对剩余岗位单独同步。 */
+  truncated: boolean;
+}
+
+/** 平台写动作（票据 `action` 同名）：send_greeting / send_message / exchange_wechat。 */
+export type WriteAction = 'send_greeting' | 'send_message' | 'exchange_wechat' | string;
+/** 通道：page 在可见浏览器里操作（需浏览器空闲）/ mqtt 不经浏览器。 */
+export type WriteChannel = 'page' | 'mqtt' | string;
+/** 尝试状态：reserved 已预占 / attempted 已过尝试点 / released 点前放弃 / completed 终态 / needs_manual_review 待核对。 */
+export type AttemptStatus = 'reserved' | 'attempted' | 'released' | 'completed' | 'needs_manual_review' | string;
+/** 尝试结论：verified 已核验 / already_greeted / already_exchanged / already_sent / unverified 未能核验 / rejected 平台拒绝 / not_sent 人工补录。 */
+export type AttemptResult = 'verified' | 'already_greeted' | 'already_exchanged' | 'already_sent' | 'unverified' | 'rejected' | 'not_sent' | string;
+/** 尝试点：greeting_click / greeting_publish / message_send_click / message_publish / exchange_click。 */
+export type AttemptPoint = string;
+
+/** 平台写预览里的目标（`WritePreview.target`）；`aligned=false` 表示岗位缺少 encrypt_job_id，发送后无法按好友列表核验。 */
+export interface WriteTarget {
+  job_id: number;
+  company: string;
+  title: string;
+  boss_job_id: string;
+  aligned: boolean;
+}
+
+/** 平台写的两阶段预览（§9.4 契约 + `channel`）：`params` 即进入票据指纹的规范化参数 `{job_id, channel, text?}`。 */
+export interface WritePreview extends ConfirmationPreview {
+  action: WriteAction;
+  target: WriteTarget;
+  params: { job_id: number; channel: WriteChannel; text?: string };
+  channel: WriteChannel;
+}
+
+/** `POST /api/jobs/:id/{greeting,message,wechat}/preview` 的响应：出票或目标已达成（不出票）。 */
+export type WritePreviewResponse = { requires_confirmation: true; confirmation_id: string; expires_at: string; preview: WritePreview } | { requires_confirmation: false; outcome: WriteOutcome };
+
+/** 一次平台写尝试（`attempt.update` 的 payload、`GET /api/attempts` 的条目、`task.snapshot.active_attempt`）；不含正文与账号。 */
+export interface WriteAttemptView {
+  /** T1 之前的在途占位为 null。 */
+  id: number | null;
+  project_id: number;
+  job_id: number;
+  job_title: string;
+  company: string;
+  action: WriteAction;
+  channel: WriteChannel;
+  status: AttemptStatus;
+  result: AttemptResult | null;
+  attempt_point: AttemptPoint | null;
+  error_code: string | null;
+  reserved_at: string | null;
+  attempted_at: string | null;
+  finished_at: string | null;
+}
+
+/** `conversation.update` 的 payload（方向 Agent 总线）。 */
+export interface ConversationUpdate {
+  conversation_id: number;
+  job_id: number;
+  last_message_at: string | null;
+  last_direction: ChatDirection | null;
+  delivery_state: DeliveryState | null;
+  wechat_exchange_state: WechatExchangeState;
+}
+
+/** 一次平台写的结论（REST 与 MCP 同一结构）：`already_*` 为点前判定（可能没有尝试行）；`unverified` / `rejected` 时看 `attempt.result` 与 `warnings`。 */
+export interface WriteOutcome {
+  /** already_greeted | already_exchanged | already_sent | greeting_verified | message_verified | exchange_verified | unverified | rejected */
+  status: AttemptResult | string;
+  /** 点前即判定目标已达成（没有尝试行）时为 null。 */
+  attempt: WriteAttemptView | null;
+  conversation: ConversationDetail | null;
+  warnings: string[];
+}
+
+/** 熔断 scope：send（招呼 / 消息）/ page_write（换微信 / 页面通道）。 */
+export type BreakerScope = 'send' | 'page_write' | string;
+
+export interface BreakerState {
+  open: boolean;
+  /** 触发原因；上次会话触发且未记录时为占位文案。 */
+  reason: string | null;
+  tripped_at: string | null;
+}
+
+/** 两个 scope 的镜像（health 与 `task.snapshot.breaker` 同一形态）。 */
+export interface BreakerSnapshot {
+  send: BreakerState;
+  page_write: BreakerState;
+}
+
+/** `POST /api/settings/breaker/reset` → `{scope, was_open, breaker}`。 */
+export interface BreakerResetResult {
+  scope: BreakerScope;
+  was_open: boolean;
+  breaker: BreakerSnapshot;
 }
 
 /* ---------- 岗位库：ARCH §9.2「岗位」、PRD F-02-08 / F-06-01 / F-06-02 ---------- */
@@ -521,13 +686,14 @@ export interface JobCard {
   similarity_key: string | null;
 }
 
-/** M3：候选人记录与定制简历摘要可读；面试 / 沟通在 M5+ 接入前恒空。 */
+/** M3 / M4：候选人记录、定制简历摘要与 HR 会话摘要可读；面试在 M5 接入前恒空。 */
 export interface JobRelated {
   candidate: CandidateRecord | null;
   /** 该岗位的定制简历摘要（最近的在前）。 */
   resumes: TailoredSummary[];
   interviews: unknown[];
-  conversation: unknown;
+  /** 该岗位与 HR 的会话摘要（M4，内容已脱敏）；平台上还没有会话为 null。 */
+  conversation: ConversationSummary | null;
 }
 
 /** 详情 = 列表项 + JD + 福利 + 关联 + Agent 评估；读取即清零 `is_new`（PRD F-02-06）。 */

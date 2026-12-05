@@ -83,6 +83,21 @@ describe('toolSummary', () => {
     expect(toolSummary({ toolName: 'mcp__bossagent__get_tailored_resume', status: 'done', envelope: { ok: true, data: { id: 3, blocks: [] } } }, t)).toBe('tool.summary.getTailoredResume');
   });
 
+  it('summarises the M4 conversation reads and platform writes', () => {
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_conversation', status: 'done', envelope: { ok: true, data: null } }, t)).toBe('tool.summary.getConversationNone');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_conversation', status: 'running' }, t)).toBe('tool.summary.getConversation');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_conversation', status: 'done', envelope: { ok: true, data: { id: 1, messages: [{}, {}, {}] } } }, t)).toBe('tool.summary.getConversationCount {"n":3}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_conversations', status: 'running' }, t)).toBe('tool.summary.listConversations');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_conversations', status: 'done', envelope: { ok: true, data: { items: [{}, {}] } } }, t)).toBe('tool.summary.listConversationsCount {"n":2}');
+
+    expect(toolSummary({ toolName: 'mcp__bossagent__send_message', status: 'error', envelope: preview('发消息：字节跳动 · 后端开发') }, t)).toBe('发消息：字节跳动 · 后端开发');
+    expect(toolSummary({ toolName: 'mcp__bossagent__send_message', status: 'running', args: { job_id: 10, text: '您好' } }, t)).toBe('tool.summary.writeAction {"action":"write.action.send_message"}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__send_message', status: 'done', envelope: { ok: true, data: { status: 'unverified', attempt: null, conversation: null, warnings: [] } } }, t)).toBe('tool.summary.writeDone {"action":"write.action.send_message","status":"write.status.unverified"}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__send_greeting', status: 'done', envelope: { ok: true, data: { status: 'already_greeted', attempt: null, conversation: null, warnings: [] } } }, t)).toBe('tool.summary.writeDone {"action":"write.action.send_greeting","status":"write.status.already_greeted"}');
+    // 服务端新增的结论状态 → 本地「未知结论」文案（不会误报成已核验）
+    expect(toolSummary({ toolName: 'mcp__bossagent__exchange_wechat', status: 'done', envelope: { ok: true, data: { status: 'something-new', attempt: null, conversation: null, warnings: [] } } }, t)).toBe('tool.summary.writeDone {"action":"write.action.exchange_wechat","status":"write.status.unknown"}');
+  });
+
   it('returns nothing for other tools and for failures', () => {
     expect(toolSummary({ toolName: 'mcp__bossagent__search_jobs', status: 'done', envelope: { ok: true, data: { items: [] } } }, t)).toBeNull();
     expect(toolSummary({ toolName: 'mcp__bossagent__get_profile', status: 'error', envelope: { ok: false, message: 'x' } }, t)).toBeNull();

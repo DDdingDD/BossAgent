@@ -1,18 +1,21 @@
 // 对话页（F-04-01…08）：消息列表 · 确认卡片 · 输入框；NoModel 门控与崩溃提示。
 // 固定岗位（F-04-08）：输入框上方的固定条；发送时在消息末尾追加岗位引用行并传 pinned_job_id（chat/pinned.ts），
 // 服务端校验岗位属于 Agent 当前方向，404 时提示并取消固定。
+// 平台写票据（M4，ADR-015）：界面发起的（岗位抽屉 / 卡片「编辑并重新预览」）批准后由界面直接 execute 并重传同一参数，
+// 结论交给顶部横幅；Agent 发起的批准后仍是通知 Agent 重放。卡片上的「编辑并重新预览」= 用新文本再走 REST 预览。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Pin, RefreshCw, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
-import { readyFailureReason, waitForReady, type ReadyWaitFailure } from '../agent/ready';
+import { readyFailureReason, waitForReady, type ReadyWaitFailure, type TranslateFn } from '../agent/ready';
 import { isPinnedRejected, jobLabel, withPinnedLine, type PinnedJob } from '../chat/pinned';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
+import { isPlatformWriteAction, ticketChannel, uiWriteArgsFromTicket, writeErrorText, writeExecuteBody, writePathAction, type UiWriteArgs } from '../messaging/write';
 import type { SavedSuggestion } from '../resumes/suggestions';
-import type { Ticket } from '../types';
+import type { Ticket, WriteAction, WriteOutcome } from '../types';
 import { ChatInput } from '../components/ChatInput';
 import { ConfirmationCard } from '../components/ConfirmationCard';
 import { MessageList } from '../components/MessageList';
@@ -38,6 +41,11 @@ interface ChatProps {
   /** 档案卡片「查看来源消息」：滚动并高亮这张工具卡片；处理完回调清掉。 */
   focusToolCallId: string | null;
   onFocusHandled: () => void;
+  /** 界面发起的平台写票据（M4）：票据 id → 执行参数；批准后由界面直接执行。 */
+  uiWriteTickets: Record<string, UiWriteArgs>;
+  onRegisterUiWrite: (ticketId: string, args: UiWriteArgs) => void;
+  /** 界面执行的平台写结论 → 顶部横幅。 */
+  onWriteOutcome: (outcome: WriteOutcome) => void;
 }
 
 export function Chat({
@@ -54,6 +62,9 @@ export function Chat({
   onUnpin,
   focusToolCallId,
   onFocusHandled,
+  uiWriteTickets,
+  onRegisterUiWrite,
+  onWriteOutcome,
 }: ChatProps) {
   const { t } = useTranslation();
   const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
@@ -152,15 +163,27 @@ export function Chat({
     }
   };
 
+  const translate: TranslateFn = (key, options) => t(key, options);
+  /** 界面发起的平台写票据：批准后直接执行（重传与预览一致的参数），结论交给顶部横幅；票据随 consumed 事件从列表消失。 */
+  const isUiWrite = (ticket: Ticket) => uiWriteTickets[ticket.id] !== undefined;
+  const executeUiWrite = async (ticket: Ticket) => {
+    const args = uiWriteTickets[ticket.id] ?? uiWriteArgsFromTicket(ticket);
+    const path = writePathAction(ticket.action);
+    if (!args || !path) return;
+    onWriteOutcome(await api.messaging.execute(path, args.jobId, writeExecuteBody(ticket.id, args), projects.projectId ?? undefined));
+  };
+  const ticketError = (ticket: Ticket, e: unknown) => setError(isPlatformWriteAction(ticket.action) ? writeErrorText(e, translate) : errorMessage(e));
+
   const approve = async (ticket: Ticket) => {
     if (busyTicket) return;
     setBusyTicket(ticket.id);
     setError(null);
     try {
       await api.confirmations.approve(ticket.id);
-      await notifyApproved(ticket);
+      if (isUiWrite(ticket)) await executeUiWrite(ticket);
+      else await notifyApproved(ticket);
     } catch (e) {
-      setError(errorMessage(e));
+      ticketError(ticket, e);
     } finally {
       setBusyTicket(null);
     }
@@ -171,12 +194,28 @@ export function Chat({
     setBusyTicket(ticket.id);
     setError(null);
     try {
-      await notifyApproved(ticket);
+      if (isUiWrite(ticket)) await executeUiWrite(ticket);
+      else await notifyApproved(ticket);
     } catch (e) {
-      setError(errorMessage(e));
+      ticketError(ticket, e);
     } finally {
       setBusyTicket(null);
     }
+  };
+
+  /** 「编辑并重新预览」（M4）：新文本再走 REST 预览——服务端把本票据置 rejected(superseded) 并出新票，新票按界面路径执行。 */
+  const repreview = async (ticket: Ticket, text: string) => {
+    const path = writePathAction(ticket.action);
+    if (!path || ticket.job_id === null) return;
+    const result = await api.messaging.preview(path, ticket.job_id, { channel: ticketChannel(ticket), text }, projects.projectId ?? undefined);
+    if (!result.requires_confirmation) {
+      // 重新预览就判定目标已达成（如 5 分钟内已发过同样文本）：没有新票，作废本票并直接报结论
+      await api.confirmations.reject(ticket.id, 'user_rejected').catch(() => undefined);
+      onWriteOutcome(result.outcome);
+      return;
+    }
+    onRegisterUiWrite(result.confirmation_id, { action: ticket.action as WriteAction, jobId: ticket.job_id, channel: result.preview.channel, text });
+    onNotice(t('chat.writeRepreviewed'));
   };
 
   const reject = async (ticket: Ticket) => {
@@ -185,6 +224,8 @@ export function Chat({
     setError(null);
     try {
       await api.confirmations.reject(ticket.id, 'user_rejected');
+      // 界面发起的票据没有等待重放的 Agent，不需要通知
+      if (isUiWrite(ticket)) return;
       const waited = await waitReady();
       if (!waited.ok) {
         setError(t('chat.rejectedWaitFailed', { reason: readyFailure(waited) }));
@@ -287,6 +328,8 @@ export function Chat({
               onApprove={approve}
               onReject={reject}
               onRetry={retryApproved}
+              writeOrigin={isUiWrite(ticket) ? 'ui' : 'agent'}
+              onRepreview={repreview}
             />
           ))}
         </div>

@@ -196,7 +196,27 @@
       "tailorPrompt": "Use the tailor-resume skill to draft resume suggestions for this job (flow A); I will generate the tailored resume after reviewing them.",
       "review": "Review suggestions",
       "tailored": "Tailored resumes",
-      "tailoredEmpty": "No tailored resume for this job yet"
+      "tailoredEmpty": "No tailored resume for this job yet",
+      "conversation": "Talk to HR",
+      "conversationEmpty": "No conversation with this job's HR on the platform yet: send the default greeting first",
+      "conversationNoMessages": "No messages yet",
+      "conversationMasked": "Message content is masked locally: contact details, links and WeChat-id patterns are replaced with placeholders",
+      "conversationFailed": "Communication action failed: {{message}}",
+      "conversationRefresh": "Refresh conversation",
+      "conversationSynced": "Conversation refreshed",
+      "conversationHint": "Greeting / WeChat exchange first create a confirmation ticket and only send after you approve it on the Chat page; the greeting text is fixed by the platform. For text messages ask the Agent to draft one — the full text can be edited on the confirmation card.",
+      "conversationDraft": "Ask Agent to draft",
+      "conversationDraftPrompt": "Following the hr-communication skill, draft a message to the HR of this job: read the job and conversation first, ask exactly one specific question, at most 200 characters, single line, no contact details; show me the full text first and send only after I confirm.",
+      "greeting": "Send default greeting",
+      "greetingChannel": "Greeting channel",
+      "channelDefault": "Default channel",
+      "wechat": "Exchange WeChat",
+      "ticketCreated": "Confirmation ticket created: approve it on the Chat page to actually send",
+      "writeDone": "Already done ({{status}}); nothing was sent again",
+      "greetedAt": "Greeted at {{time}}",
+      "notGreeted": "Not greeted yet",
+      "me": "Me",
+      "hr": "HR"
     },
     "candidate": {
       "add": "Add to candidates",
@@ -232,6 +252,143 @@
       "risks": "Risks"
     }
   },
+  "write": {
+    "action": {
+      "send_greeting": "Send default greeting",
+      "send_message": "Send message",
+      "exchange_wechat": "Exchange WeChat",
+      "unknown": "Platform write"
+    },
+    "channel": {
+      "page": "Page channel",
+      "mqtt": "MQTT channel",
+      "unknown": "Unknown channel"
+    },
+    "delivery": {
+      "pending": "Sending",
+      "message_verified": "Delivery verified",
+      "already_sent": "Duplicate, not sent",
+      "rejected": "Rejected by platform",
+      "unverified": "Needs review",
+      "not_sent": "Not sent",
+      "unknown": "Unknown"
+    },
+    "exchange": {
+      "none": "No WeChat exchange",
+      "exchange_verified": "WeChat exchanged",
+      "already_exchanged": "Already exchanged before",
+      "unverified": "Exchange needs review",
+      "failed": "Exchange failed"
+    },
+    "status": {
+      "already_greeted": "Already greeted",
+      "already_exchanged": "WeChat already exchanged",
+      "already_sent": "Same content sent just now",
+      "greeting_verified": "Greeting verified",
+      "message_verified": "Message verified",
+      "exchange_verified": "WeChat exchange verified",
+      "unverified": "Could not verify; needs review",
+      "rejected": "Rejected by platform",
+      "unknown": "Unknown outcome"
+    },
+    "attemptStatus": {
+      "reserved": "Reserved",
+      "attempted": "In progress",
+      "released": "Released before sending",
+      "completed": "Completed",
+      "needs_manual_review": "Needs review",
+      "unknown": "Unknown"
+    },
+    "attemptResult": {
+      "verified": "Verified",
+      "already_greeted": "Already greeted",
+      "already_exchanged": "Already exchanged",
+      "already_sent": "Duplicate, not sent",
+      "unverified": "Needs review",
+      "rejected": "Rejected by platform",
+      "not_sent": "Not sent"
+    },
+    "validate": {
+      "empty": "Message cannot be empty",
+      "too_long": "Over {{max}} characters",
+      "multiline": "Must be a single line",
+      "control": "Contains a disallowed control character",
+      "phone": "Must not contain a phone number",
+      "email": "Must not contain an email address",
+      "url": "Must not contain a link",
+      "domain": "Must not contain a web address",
+      "link": "Must not contain a Markdown link",
+      "wechat": "Must not contain a WeChat ID"
+    },
+    "card": {
+      "title": "Platform write confirmation",
+      "aligned": "Job has a platform ID; delivery can be verified",
+      "unaligned": "Job lacks a platform ID; delivery cannot be verified and will need review",
+      "messageText": "Full message",
+      "chars": "{{n}} / {{max}} chars",
+      "repreview": "Edit and re-preview",
+      "realSend": "Approving sends this to BOSS Zhipin for real and cannot be undone; check the target job and the content.",
+      "approveSend": "Approve and send",
+      "approve": "Approve",
+      "retryExecute": "Retry execution",
+      "uiHint": "Started from the UI: executes immediately after approval without the Agent.",
+      "superseded": "Superseded by a new ticket (content edited and re-previewed).",
+      "expires": "Valid until {{time}}"
+    },
+    "error": {
+      "BREAKER_OPEN": "Platform writes are tripped: check the reason and reset on the Settings page",
+      "THROTTLED": "Sending too fast: wait a minute and retry",
+      "DAILY_LIMIT": "Daily greeting limit reached",
+      "BROWSER_BUSY": "The browser is busy with another task: retry after it finishes",
+      "CHROMEDRIVER_UNAVAILABLE": "ChromeDriver is not ready: check the environment on the Settings page",
+      "LOGIN_REQUIRED": "Not logged in for this project: refresh the login first",
+      "COOKIE_NOT_READY": "Login state is not ready yet: refresh the login first",
+      "BOSS_ACCOUNT_MISMATCH": "The logged-in account differs from the project's account: log in again",
+      "CONVERSATION_NOT_FOUND": "No conversation yet: send the default greeting first",
+      "JOB_CLOSED": "The job is closed",
+      "WRITE_IN_PROGRESS": "Another send is in progress: retry later",
+      "PLATFORM_UNAVAILABLE": "The platform page is unavailable: retry later",
+      "PLATFORM_REJECTED": "The platform rejected the action: check the BOSS app",
+      "ACTION_DISABLED": "The action is currently unavailable (button disabled)",
+      "VERIFY_PAGE": "BOSS requires a security check: complete it in the browser, then reset the breaker on the Settings page",
+      "COOKIE_EXPIRED": "Login state expired: log in again"
+    },
+    "banner": {
+      "inFlight": "In progress: {{target}} · {{action}} ({{channel}})",
+      "supervise": "Watch the browser window; after the attempt point the system never retries automatically or switches channels.",
+      "title": "{{target}}: {{status}}"
+    }
+  },
+
+  "breaker": {
+    "scope": {
+      "send": "greeting / message",
+      "page_write": "page write"
+    },
+    "bannerOpen": "Platform writes are tripped ({{scope}}): no greeting, message or WeChat request is sent until reset",
+    "reason": "Reason: {{reason}} · {{time}}",
+    "goToSettings": "Open settings",
+    "panelHint": "A tripped breaker never recovers on its own (not even after a restart); resolve the verification / account problem in the BOSS app, then reset it manually.",
+    "open": "Tripped",
+    "closed": "OK",
+    "reset": "Reset",
+    "resetDone": "Reset the {{scope}} breaker",
+    "resetNoop": "The {{scope}} breaker was not tripped",
+    "noSnapshot": "No backend snapshot yet; breaker state unknown."
+  },
+
+  "attempts": {
+    "hint": "Sends whose delivery could not be verified independently after the attempt point: check them in the BOSS app and record the result; the system never resends automatically.",
+    "empty": "No sends need review",
+    "verified": "Was sent",
+    "notSent": "Not sent",
+    "resolved": {
+      "verified": "Recorded as sent: {{target}}",
+      "not_sent": "Recorded as not sent: {{target}}"
+    },
+    "loadFailed": "Failed to load the review list: {{message}}"
+  },
+
   "collection": {
     "login": "Log in to BOSS",
     "config": "Collection settings",
@@ -613,6 +770,7 @@
     },
     "approvedPrompt": "[BossAgent] The user approved confirmation ticket {{id}} ({{action}}). Replay the tool call with exactly the same arguments plus confirmation_id.",
     "rejectedPrompt": "[BossAgent] The user rejected confirmation ticket {{id}} ({{action}}). Do not perform this action; tell the user they can change the request and retry.",
+    "writeRepreviewed": "Re-previewed with the new text: approve the new ticket to send",
     "resynced": "An event gap was repaired from the backend.",
     "reloaded": "The event gap was too large; the message list was reloaded.",
     "waitingReady": "Approved. Waiting for the agent to become ready before notifying it…",
@@ -659,7 +817,14 @@
       "listTailoredResumes": "Read tailored resume list",
       "listTailoredResumesCount": "Read tailored resume list · {{n}} resume(s)",
       "getTailoredResume": "Read tailored resume",
-      "getTailoredResumeVersion": "Read tailored resume v{{version}}"
+      "getTailoredResumeVersion": "Read tailored resume v{{version}}",
+      "getConversation": "Read conversation",
+      "getConversationNone": "Read conversation → none",
+      "getConversationCount": "Read conversation · {{n}} messages",
+      "listConversations": "Read conversation list",
+      "listConversationsCount": "Read conversation list · {{n}} jobs",
+      "writeAction": "{{action}}",
+      "writeDone": "{{action}} → {{status}}"
     }
   },
   "message": {
@@ -675,6 +840,8 @@
     "sectionProviders": "Configured providers",
     "sectionPi": "Pi & environment",
     "sectionBoss": "BOSS Zhipin",
+    "sectionBreaker": "Platform-write breakers",
+    "sectionAttempts": "Needs review",
     "sectionAppearance": "Appearance",
     "sectionDesktop": "Desktop",
     "sectionDiagnostics": "Diagnostics",

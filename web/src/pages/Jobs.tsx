@@ -19,6 +19,7 @@ import type { JobsUpdated, useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
 import { isTerminal, type TaskStream } from '../hooks/useTaskStream';
 import { brandText, formatScore, locationText, scoreTone } from '../jobs/display';
+import type { UiWriteArgs } from '../messaging/write';
 import {
   buildQuery,
   DEFAULT_FILTER,
@@ -52,12 +53,16 @@ interface JobsProps {
   /** 选中的岗位（App 级，定制简历编辑器「回到岗位」会从别的页面设置）。 */
   selectedJobId: number | null;
   onSelect: (id: number | null) => void;
-  /** 抽屉「与 Agent 讨论」/「生成定制简历」：把岗位固定到对话（后者同时预填 tailor-resume 技能命令）。 */
+  /** 抽屉「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」：把岗位固定到对话（后两者同时预填文本）。 */
   onDiscuss: (job: JobBrief, draft?: string) => void;
   /** 抽屉「建议审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
   onOpenReview: (jobId: number) => void;
   /** 抽屉「定制简历」小节：切到「简历 → 定制简历」并选中该份。 */
   onOpenTailored: (resumeId: number) => void;
+  /** 抽屉「与 HR 沟通」（M4）：平台写预览出票后登记到 App（批准后由界面执行）。 */
+  onWriteTicket: (ticketId: string, args: UiWriteArgs) => void;
+  /** 出票后切到对话页的确认卡片。 */
+  onShowTickets: () => void;
 }
 
 /** 筛选变化后防抖，避免关键词每敲一键发一次请求。 */
@@ -87,7 +92,7 @@ const CHIP = 'rounded-full border border-border bg-canvas px-1.5 py-0 text-xs te
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
 const PRIMARY = 'inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-50';
 
-export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpenChat, onProfileRef, selectedJobId, onSelect, onDiscuss, onOpenReview, onOpenTailored }: JobsProps) {
+export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpenChat, onProfileRef, selectedJobId, onSelect, onDiscuss, onOpenReview, onOpenTailored, onWriteTicket, onShowTickets }: JobsProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
   const current = projects.current;
@@ -412,6 +417,7 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
             jobsUpdated={jobsUpdated}
             dataRevision={stream.dataRevision}
             tailoredSaveKey={tailoredSaveKey}
+            conversationSeq={stream.conversationUpdated[selectedId] ?? 0}
             onClose={() => setSelectedId(null)}
             onViewed={markViewed}
             onNotice={onNotice}
@@ -419,6 +425,9 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
             onDiscuss={onDiscuss}
             onOpenReview={onOpenReview}
             onOpenTailored={onOpenTailored}
+            onWriteTicket={onWriteTicket}
+            onShowTickets={onShowTickets}
+            onOpenSettings={onOpenSettings}
           />
         ) : null}
       </div>

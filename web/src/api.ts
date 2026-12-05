@@ -7,10 +7,15 @@ import type {
   AgentSessionItem,
   AgentStateResponse,
   AppSettings,
+  AttemptStatus,
   AuditItem,
+  BreakerResetResult,
+  BreakerScope,
   CandidateCard,
   CandidatePage,
   ContentBlockInput,
+  ConversationDetail,
+  ConversationPage,
   DecisionInput,
   EnvReport,
   HealthResponse,
@@ -31,6 +36,7 @@ import type {
   ProviderView,
   ResumeText,
   ResumeView,
+  SyncReport,
   SuggestionSummary,
   SuggestionView,
   TailoredSummary,
@@ -42,7 +48,25 @@ import type {
   Ticket,
   StopOutcome,
   LoginStateView,
+  WriteAttemptView,
+  WriteChannel,
+  WriteOutcome,
+  WritePreviewResponse,
 } from './types';
+
+/** 平台写预览体（`POST /api/jobs/:id/{greeting,message,wechat}/preview`）：`channel` 缺省按动作（招呼 / 换微信 page，消息 mqtt）；`text` 仅消息。 */
+export interface WritePreviewBody {
+  channel?: WriteChannel;
+  text?: string;
+}
+
+/** 平台写执行体（`…/execute`）：须带上已批准票据的 id，并重传与预览完全相同的 `channel` / `text`（指纹校验）。 */
+export interface WriteExecuteBody extends WritePreviewBody {
+  confirmation_id: string;
+}
+
+/** REST 路径段 ↔ 票据动作名（`exchange_wechat` 的路径段是 `wechat`）。 */
+export type WritePathAction = 'greeting' | 'message' | 'wechat';
 
 /** `POST /api/profile/items` 请求体（手动 / 对话来源；简历来源只能由解析工具写入）。 */
 export interface ProfileItemBody {
@@ -170,6 +194,8 @@ export const api = {
   settings: {
     get: () => request<AppSettings>('/api/settings'),
     update: (patch: Record<string, unknown>) => request<AppSettings>('/api/settings', { ...json(patch), method: 'PUT' }),
+    /** 解除熔断（PRD F-09-09）：`scope` 为 send / page_write；审计 `breaker.reset` 并推送同名事件。 */
+    breakerReset: (scope: BreakerScope) => request<BreakerResetResult>('/api/settings/breaker/reset', json({ scope })),
   },
 
   agent: {
@@ -324,5 +350,40 @@ export const api = {
      */
     update: (id: number, body: { revision: number; content_blocks: ContentBlockInput[] }, projectId?: number) =>
       request<TailoredView>(`/api/tailored/${id}${buildQuery({ project_id: projectId })}`, { ...json(body), method: 'PUT' }),
+  },
+
+  // HR 会话（M4，PRD F-10-01 / F-10-02）：缺省只读本地缓存；refresh / sync 才经平台拉取并落库（需当前方向已登录，否则 COOKIE_NOT_READY）
+  conversations: {
+    /** 最近消息在前，每页 50 条。 */
+    list: (projectId?: number, page = 1) => request<ConversationPage>(`/api/conversations${buildQuery({ project_id: projectId, page })}`),
+    /** `limit` 缺省 20、上限 50；会话跨方向 404。 */
+    get: (id: number, projectId?: number, limit?: number) => request<ConversationDetail>(`/api/conversations/${id}${buildQuery({ project_id: projectId, limit })}`),
+    /** 单岗位会话；平台上没有会话 → null；岗位跨方向 404。 */
+    byJob: (jobId: number, projectId?: number, refresh = false, limit?: number) =>
+      request<ConversationDetail | null>(`/api/jobs/${jobId}/conversation${buildQuery({ project_id: projectId, refresh: refresh ? 1 : undefined, limit })}`),
+    /** 经平台拉取该岗位的最新会话与历史并落库（刷新对话）。 */
+    syncJob: (jobId: number, projectId?: number, limit?: number) =>
+      request<ConversationDetail | null>(`/api/jobs/${jobId}/conversation/sync${buildQuery({ project_id: projectId, limit })}`, { method: 'POST' }),
+    /** 全量同步好友列表与各会话历史。 */
+    syncAll: (projectId?: number) => request<SyncReport>(`/api/conversations/sync${buildQuery({ project_id: projectId })}`, { method: 'POST' }),
+  },
+
+  // 平台写（M4，PRD F-10-04…08；ARCH §10.2）：预览出票 → 界面批准 → execute 重传同一参数（ADR-015）；UI 批准本身不执行写入
+  messaging: {
+    /** 只读预检并签发 pending 票据（目标已达成时直接返回 outcome、不出票）；400 `VALIDATION` · 409 `THROTTLED` / `BROWSER_BUSY` · 429 · 503 `BREAKER_OPEN` 等不出票。 */
+    preview: (action: WritePathAction, jobId: number, body: WritePreviewBody, projectId?: number) =>
+      request<WritePreviewResponse>(`/api/jobs/${jobId}/${action}/preview${buildQuery({ project_id: projectId })}`, json(body)),
+    /** 票据须已批准：未批准 / 参数不符 409，已消费或过期 410；`attempt.status` 说明点前 released 还是已执行。 */
+    execute: (action: WritePathAction, jobId: number, body: WriteExecuteBody, projectId?: number) =>
+      request<WriteOutcome>(`/api/jobs/${jobId}/${action}/execute${buildQuery({ project_id: projectId })}`, json(body)),
+  },
+
+  /** 平台写尝试（M4）：`status` 缺省为全部；最近的在前，最多 50 条。 */
+  attempts: {
+    list: (projectId?: number, status?: AttemptStatus) =>
+      request<{ items: WriteAttemptView[] }>(`/api/attempts${buildQuery({ project_id: projectId, status })}`).then((r) => r.items),
+    /** 待核对补录（PRD F-09-09）：仅 `needs_manual_review` 可用；`verified` 已发送 / `not_sent` 未发送。 */
+    resolve: (id: number, result: 'verified' | 'not_sent', projectId?: number) =>
+      request<WriteAttemptView>(`/api/attempts/${id}/resolve${buildQuery({ project_id: projectId })}`, json({ result })),
   },
 };

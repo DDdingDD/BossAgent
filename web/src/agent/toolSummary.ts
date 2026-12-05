@@ -1,7 +1,8 @@
 // 工具卡片的一行摘要（纯函数，Vitest 在 node 环境直接测试）：从工具名 / 参数 / BossAgent 信封里提取「做了什么」，
-// 让对话里的 M2 / M3 工具调用一眼可读（解析简历档案 → 写入 N 项、保存岗位评估 × N、保存建议草案 × N …）。
+// 让对话里的 M2 / M3 / M4 工具调用一眼可读（解析简历档案 → 写入 N 项、保存岗位评估 × N、保存建议草案 × N、发消息 → 待核对 …）。
 // 预览态直接用服务端预览标题（与确认卡片同一句）；执行后按 data 的计数本地化；读工具只报版本 / 条数。
 
+import { actionLabelKey, outcomeLabelKey } from '../messaging/write';
 import type { ToolEnvelope } from '../types';
 import { isRecord } from '../util';
 import type { TranslateFn } from './ready';
@@ -119,6 +120,25 @@ export function toolSummary(input: ToolSummaryInput, t: TranslateFn): string | n
     case 'get_tailored_resume': {
       const version = numberOf(field(data, 'revision'));
       return version === null ? t('tool.summary.getTailoredResume') : t('tool.summary.getTailoredResumeVersion', { version });
+    }
+    case 'get_conversation': {
+      // 该岗位在平台上还没有会话时 data 为 null
+      if (input.envelope?.ok && data === null) return t('tool.summary.getConversationNone');
+      const n = lengthOf(data, 'messages');
+      return n === null ? t('tool.summary.getConversation') : t('tool.summary.getConversationCount', { n });
+    }
+    case 'list_conversations': {
+      const n = lengthOf(data, 'items');
+      return n === null ? t('tool.summary.listConversations') : t('tool.summary.listConversationsCount', { n });
+    }
+    case 'send_greeting':
+    case 'send_message':
+    case 'exchange_wechat': {
+      if (title) return title;
+      // 执行中（尚无 data）只报动作；执行后报结论（已核验 / 已打过招呼 / 待核对 …），不把 unverified 说成已送达
+      const action = t(actionLabelKey(base), { defaultValue: base });
+      const status = textOf(field(data, 'status'));
+      return status ? t('tool.summary.writeDone', { action, status: t(outcomeLabelKey(status), { defaultValue: status }) }) : t('tool.summary.writeAction', { action });
     }
     default:
       return null;

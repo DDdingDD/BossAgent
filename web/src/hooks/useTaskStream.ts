@@ -1,5 +1,7 @@
 // `/ws/tasks` 任务事件流（ARCH §9.3、ADR-019）：全局通道，不随方向切换关闭（AC-02-10）。
-// - 连接 → 快照 `{current, latest_seq, login_state}` → `task.update`（payload = TaskView）与 `task.log`（LogLine）。
+// - 连接 → 快照 `{current, latest_seq, login_state, breaker, active_attempt}` → `task.update`（payload = TaskView）与 `task.log`（LogLine）。
+// - 平台写（M4，ARCH §9.3）：`attempt.update`（payload = WriteAttemptView，在途时驱动监督横幅）、`breaker.tripped` / `breaker.reset`
+//   （合并进熔断镜像；重启不会自动解除，所以每个新连接的快照都带完整镜像）。
 // - 记录全局 last_seq；重连或快照带 `hint=resync` 时用 `GET /api/tasks/events?since=` 补偿：
 //   回放的 `task.update` 只补还没见过的 seq（快照优先），日志行按 `n` 去重合并；
 //   `events_complete=false` 则改用 `current` + `logs` 接口校准，不假装事件完整。
@@ -12,6 +14,8 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
 import type {
+  BreakerSnapshot,
+  BreakerState,
   LogLine,
   LoginStateView,
   TaskEnvelope,
@@ -19,6 +23,7 @@ import type {
   TaskSnapshot,
   TaskStatus,
   TaskView,
+  WriteAttemptView,
 } from '../types';
 import { isRecord, safeJsonParse } from '../util';
 import type { ConnectionState } from './useAgentStream';
@@ -31,6 +36,10 @@ export interface TaskStreamState {
   task: TaskView | null;
   loginState: LoginStateView | null;
   lines: LogLine[];
+  /** 平台写熔断镜像（M4）：两个 scope；后端重启不会自动解除，只能经设置页解除。 */
+  breaker: BreakerSnapshot | null;
+  /** 最近一次平台写尝试（快照的在途尝试或 `attempt.update`）；非终态时顶部显示监督横幅。 */
+  activeAttempt: WriteAttemptView | null;
   /** 全局任务事件 seq（不与 Agent seq 混用）。 */
   lastSeq: number;
   connection: ConnectionState;
@@ -38,14 +47,25 @@ export interface TaskStreamState {
 
 export type TaskAction =
   | { type: 'connection'; value: ConnectionState }
-  /** `loginState` 省略表示保留现有视图（快照里的视图属于别的方向）。 */
-  | { type: 'snapshot'; payload: TaskSnapshot; loginState?: LoginStateView | null; reset?: boolean }
+  /** `loginState` 省略表示保留现有视图（快照里的视图属于别的方向）；`breaker` / `activeAttempt` 省略同样保留（REST 校准拼出的快照没有它们）。 */
+  | {
+      type: 'snapshot';
+      payload: TaskSnapshot;
+      loginState?: LoginStateView | null;
+      reset?: boolean;
+      breaker?: BreakerSnapshot | null;
+      activeAttempt?: WriteAttemptView | null;
+    }
   | { type: 'taskUpdate'; view: TaskView; seq: number }
   /** REST 读到的视图（`GET /tasks/:id`、stop 响应）：没有 seq，只用于校准同一任务且不回退状态。 */
   | { type: 'taskView'; view: TaskView }
   | { type: 'log'; taskId: number; line: LogLine }
   | { type: 'lines'; taskId: number; lines: LogLine[] }
   | { type: 'loginState'; value: LoginStateView | null }
+  /** 平台写尝试进入新状态（T1 占位 / attempted / 终态），按 seq 去重。 */
+  | { type: 'attemptUpdate'; view: WriteAttemptView; seq: number }
+  /** `breaker.tripped {scope, reason, tripped_at}` / `breaker.reset {scope}`：reducer 在现有镜像上合并。 */
+  | { type: 'breakerEvent'; kind: 'breaker.tripped' | 'breaker.reset'; payload: unknown }
   | { type: 'seq'; seq: number }
   | { type: 'dismiss' };
 
@@ -53,6 +73,8 @@ export const initialState: TaskStreamState = {
   task: null,
   loginState: null,
   lines: [],
+  breaker: null,
+  activeAttempt: null,
   lastSeq: 0,
   connection: 'connecting',
 };
@@ -152,6 +174,29 @@ function withTask(state: TaskStreamState, task: TaskView): TaskStreamState {
   return { ...state, task, lines: state.task?.id === task.id ? state.lines : [] };
 }
 
+const BREAKER_CLOSED: BreakerState = { open: false, reason: null, tripped_at: null };
+
+/** 把 `breaker.tripped {scope, reason, tripped_at}` / `breaker.reset {scope}` 合并进熔断镜像；scope 非法 → 原样返回。
+ * 还没有镜像时（事件先于快照到达）另一个 scope 暂按未熔断，随后快照会给出权威值。 */
+export function applyBreakerEvent(
+  breaker: BreakerSnapshot | null,
+  kind: 'breaker.tripped' | 'breaker.reset',
+  payload: unknown,
+): BreakerSnapshot | null {
+  const record = isRecord(payload) ? payload : {};
+  const scope = record.scope;
+  if (scope !== 'send' && scope !== 'page_write') return breaker;
+  const next: BreakerState =
+    kind === 'breaker.tripped'
+      ? {
+          open: true,
+          reason: typeof record.reason === 'string' ? record.reason : null,
+          tripped_at: typeof record.tripped_at === 'string' ? record.tripped_at : null,
+        }
+      : BREAKER_CLOSED;
+  return { send: BREAKER_CLOSED, page_write: BREAKER_CLOSED, ...(breaker ?? {}), [scope]: next };
+}
+
 export function reducer(state: TaskStreamState, action: TaskAction): TaskStreamState {
   switch (action.type) {
     case 'connection':
@@ -164,6 +209,8 @@ export function reducer(state: TaskStreamState, action: TaskAction): TaskStreamS
       return {
         ...(task ? withTask(base, task) : base),
         loginState: action.loginState === undefined ? state.loginState : action.loginState,
+        breaker: action.breaker === undefined ? state.breaker : action.breaker,
+        activeAttempt: action.activeAttempt === undefined ? state.activeAttempt : action.activeAttempt,
         lastSeq: action.reset ? latest_seq : Math.max(state.lastSeq, latest_seq),
       };
     }
@@ -172,6 +219,12 @@ export function reducer(state: TaskStreamState, action: TaskAction): TaskStreamS
       if (action.seq <= state.lastSeq) return state;
       return withTask({ ...state, lastSeq: action.seq }, action.view);
     }
+    case 'attemptUpdate': {
+      if (action.seq <= state.lastSeq) return state;
+      return { ...state, activeAttempt: action.view, lastSeq: action.seq };
+    }
+    case 'breakerEvent':
+      return { ...state, breaker: applyBreakerEvent(state.breaker, action.kind, action.payload) };
     case 'taskView': {
       const current = state.task;
       if (!current || current.id !== action.view.id) return state;
@@ -246,7 +299,14 @@ export function useTaskStream(projectId: number | null) {
       lastSeqRef.current = plan.lastSeq;
       const loginState = payload.login_state;
       const mine = loginState !== null && (projectIdRef.current === null || loginState.project_id === projectIdRef.current);
-      dispatch({ type: 'snapshot', payload, loginState: mine ? loginState : undefined, reset: plan.reset });
+      dispatch({
+        type: 'snapshot',
+        payload,
+        loginState: mine ? loginState : undefined,
+        reset: plan.reset,
+        breaker: payload.breaker,
+        activeAttempt: payload.active_attempt,
+      });
       if (plan.loadLogsFor !== null) void loadLogs(plan.loadLogsFor, 0, generation);
       if (plan.refreshTask !== null) void refreshTask(plan.refreshTask, generation);
       // 服务端订阅方落后 → 从应用快照前的水位补偿事件
@@ -270,6 +330,13 @@ export function useTaskStream(projectId: number | null) {
           break;
         case 'task.log':
           if (env.task_id !== null) dispatch({ type: 'log', taskId: env.task_id, line: env.payload as LogLine });
+          break;
+        case 'attempt.update':
+          dispatch({ type: 'attemptUpdate', view: env.payload as WriteAttemptView, seq: env.seq });
+          break;
+        case 'breaker.tripped':
+        case 'breaker.reset':
+          dispatch({ type: 'breakerEvent', kind: env.kind, payload: env.payload });
           break;
         default:
           break;

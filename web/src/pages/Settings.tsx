@@ -1,6 +1,6 @@
-// 设置页：模型（ModelForm）· Pi 与环境 · BOSS 直聘登录态 · 外观 · 桌面 · 诊断 · 审计。
+// 设置页：模型（ModelForm）· Pi 与环境 · BOSS 直聘登录态 · 平台写熔断 · 待核对 · 外观 · 桌面 · 诊断 · 审计。
 // API Key 只在此页的表单中提交，不经其他组件；后端 GET 只回掩码。
-// 登录态来自全局任务流 `/ws/tasks`（切方向 / 任务终结时刷新），不含任何 Cookie 值。
+// 登录态与熔断镜像来自全局任务流 `/ws/tasks`（切方向 / 任务终结时刷新），不含任何 Cookie 值。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -19,6 +19,8 @@ import { LoginDialog } from '../components/LoginDialog';
 import { ModelForm } from '../components/ModelForm';
 import { PageHeader } from '../components/PageHeader';
 import { LoginStatusBadge, StatusBadge } from '../components/StatusBadge';
+import { AttemptReviewList } from '../components/settings/AttemptReviewList';
+import { BreakerPanel } from '../components/settings/BreakerPanel';
 
 interface SettingsProps {
   stream: ReturnType<typeof useAgentStream>;
@@ -58,6 +60,12 @@ export function SettingsPage({ stream, settings, projectId, tasks, onNotice }: S
         <ModelForm status={stream.snapshot?.status ?? null} statusVersion={statusVersion} onMessage={onNotice} />
         <PiAndEnv settings={settings} status={status} />
         <BossSection settings={settings} projectId={projectId} loginState={tasks.loginState} onNotice={onNotice} />
+        <Section title={t('settings.sectionBreaker')}>
+          <BreakerPanel tasks={tasks} onNotice={onNotice} />
+        </Section>
+        <Section title={t('settings.sectionAttempts')}>
+          <AttemptReviewList projectId={projectId} tasks={tasks} onNotice={onNotice} />
+        </Section>
         <Appearance settings={settings} />
         <DesktopSection onMessage={onNotice} />
         <Diagnostics status={status} onNotice={onNotice} confirmationCount={Object.keys(stream.confirmations).length} />

@@ -1,35 +1,35 @@
 // 两阶段确认卡片（ARCH §8.5）：pending → 批准 / 拒绝；批准后由页面发送"用户已批准 + 票据 id"提示词触发重放。
+// M4：平台写动作（send_greeting / send_message / exchange_wechat）改由 PlatformWriteCard 渲染——目标、通道、
+//「真实发送」红线与可编辑全文都在那张卡片上；其余动作仍走下面的通用参数卡片。
 
-import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, LoaderCircle, RefreshCw, ShieldAlert, X } from 'lucide-react';
-import type { Ticket, TicketStatus } from '../types';
+import { isPlatformWriteAction } from '../messaging/write';
+import type { Ticket } from '../types';
 import { formatTime, prettyJson } from '../util';
+import { PlatformWriteCard } from './PlatformWriteCard';
+import { TICKET_STATUS_STYLE, remainingText, useRemainingSeconds } from './confirmationUi';
+export { TICKET_STATUS_STYLE };
 
-interface ConfirmationCardProps {
+export interface ConfirmationCardProps {
   ticket: Ticket;
   busy: boolean;
   disabled: boolean;
   onApprove: (ticket: Ticket) => void;
   onReject: (ticket: Ticket) => void;
   onRetry: (ticket: Ticket) => void;
+  /** 平台写票据的来源（M4）：界面发起的批准后直接执行，Agent 发起的批准后通知重放。 */
+  writeOrigin?: 'ui' | 'agent';
+  /** 平台写票据「编辑并重新预览」（仅 send_message，M4）。 */
+  onRepreview?: (ticket: Ticket, text: string) => Promise<void>;
 }
 
-const STATUS_STYLE: Record<TicketStatus, string> = {
-  pending: 'bg-warn-soft text-warn',
-  approved: 'bg-accent-soft text-accent',
-  rejected: 'bg-bad-soft text-bad',
-  consumed: 'bg-ok-soft text-ok',
-  expired: 'bg-raised text-ink-3',
-};
-
-function useRemainingSeconds(expiresAt: string): number | null {
-  const [remaining, setRemaining] = useState<number | null>(() => Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 1000)));
-  useEffect(() => {
-    const timer = window.setInterval(() => setRemaining(Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 1000))), 1000);
-    return () => window.clearInterval(timer);
-  }, [expiresAt]);
-  return Number.isNaN(Date.parse(expiresAt)) ? null : remaining;
+export function ConfirmationCard(props: ConfirmationCardProps) {
+  const { writeOrigin = 'agent', onRepreview } = props;
+  if (isPlatformWriteAction(props.ticket.action)) {
+    return <PlatformWriteCard ticket={props.ticket} busy={props.busy} disabled={props.disabled} origin={writeOrigin} onApprove={props.onApprove} onReject={props.onReject} onRetry={props.onRetry} onRepreview={onRepreview} />;
+  }
+  return <GenericConfirmationCard {...props} />;
 }
 
 function PreviewValue({ value }: { value: unknown }) {
@@ -38,7 +38,7 @@ function PreviewValue({ value }: { value: unknown }) {
   return <pre className="overflow-x-auto rounded bg-panel/80 p-2 font-mono text-xs">{prettyJson(value)}</pre>;
 }
 
-export function ConfirmationCard({ ticket, busy, disabled, onApprove, onReject, onRetry }: ConfirmationCardProps) {
+function GenericConfirmationCard({ ticket, busy, disabled, onApprove, onReject, onRetry }: ConfirmationCardProps) {
   const { t } = useTranslation();
   const remaining = useRemainingSeconds(ticket.expires_at);
   const expired = ticket.status === 'expired' || remaining === 0;
@@ -50,7 +50,7 @@ export function ConfirmationCard({ ticket, busy, disabled, onApprove, onReject, 
       <div className="flex items-center gap-2">
         <ShieldAlert className={`h-4 w-4 ${pending ? 'text-warn' : 'text-ink-3'}`} />
         <span className="text-xs text-ink-3">{t('chat.confirmationTitle')}</span>
-        <span className={`ml-auto rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLE[ticket.status] ?? STATUS_STYLE.pending}`}>{t(`chat.confirmStatus.${ticket.status}`)}</span>
+        <span className={`ml-auto rounded-full px-2 py-0.5 text-xs font-medium ${TICKET_STATUS_STYLE[ticket.status] ?? TICKET_STATUS_STYLE.pending}`}>{t(`chat.confirmStatus.${ticket.status}`)}</span>
       </div>
       <div className="mt-2 text-base font-semibold text-ink">{ticket.preview.title}</div>
       <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
@@ -75,7 +75,7 @@ export function ConfirmationCard({ ticket, busy, disabled, onApprove, onReject, 
         <dt className="text-ink-3">{t('chat.confirmExpiresAt')}</dt>
         <dd className="text-ink-2">
           {formatTime(ticket.expires_at)}
-          {remaining !== null && ticket.status === 'pending' ? ` (${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')})` : ''}
+          {remainingText(remaining, pending)}
         </dd>
       </dl>
       {ticket.reject_reason ? <div className="mt-2 text-xs text-bad">{ticket.reject_reason}</div> : null}

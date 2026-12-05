@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fetchAllLogPages, initialState, mergeLines, parseTaskEnvelope, planSnapshot, prepareSnapshot, reducer } from './useTaskStream';
-import type { LogLine, TaskView } from '../types';
+import { applyBreakerEvent, fetchAllLogPages, initialState, mergeLines, parseTaskEnvelope, planSnapshot, prepareSnapshot, reducer } from './useTaskStream';
+import type { LogLine, TaskView, WriteAttemptView } from '../types';
 
 function view(id: number, status: TaskView['status'], collected = 0): TaskView {
   return {
@@ -251,5 +251,74 @@ describe('parseTaskEnvelope', () => {
     expect(parseTaskEnvelope(42)).toBeNull();
     const env = parseTaskEnvelope('{"seq":3,"task_id":7,"project_id":1,"kind":"task.log","status":"running","ts":"t","payload":{"n":1,"ts":"t","level":"info","message":"ok"}}');
     expect(env).toMatchObject({ seq: 3, kind: 'task.log', task_id: 7 });
+  });
+});
+
+describe('platform write mirror (M4)', () => {
+  const closed = { open: false, reason: null, tripped_at: null };
+  const attempt = (id: number | null, status: WriteAttemptView['status']): WriteAttemptView => ({
+    id,
+    project_id: 1,
+    job_id: 10,
+    job_title: '后端开发',
+    company: '字节跳动',
+    action: 'send_greeting',
+    channel: 'page',
+    status,
+    result: null,
+    attempt_point: null,
+    error_code: null,
+    reserved_at: '2026-12-06T10:00:00+08:00',
+    attempted_at: null,
+    finished_at: null,
+  });
+
+  it('takes the breaker and the in-flight attempt from the snapshot', () => {
+    const tripped = { open: true, reason: 'publish_rejected:37', tripped_at: '2026-12-06T10:00:00+08:00' };
+    let state = reducer(initialState, {
+      type: 'snapshot',
+      payload: { current: null, latest_seq: 5, login_state: null, breaker: { send: tripped, page_write: closed }, active_attempt: attempt(null, 'reserved') },
+      breaker: { send: tripped, page_write: closed },
+      activeAttempt: attempt(null, 'reserved'),
+    });
+    expect(state.breaker).toEqual({ send: tripped, page_write: closed });
+    expect(state.activeAttempt?.status).toBe('reserved');
+
+    // 快照没有在途尝试 → 监督横幅消失；熔断镜像以服务端为准
+    state = reducer(state, { type: 'snapshot', payload: { current: null, latest_seq: 6, login_state: null }, breaker: { send: closed, page_write: closed }, activeAttempt: null });
+    expect(state.activeAttempt).toBeNull();
+    expect(state.breaker).toEqual({ send: closed, page_write: closed });
+  });
+
+  it('keeps the mirror when a REST-calibrated snapshot omits the fields', () => {
+    const breaker = { send: closed, page_write: { open: true, reason: 'verify_page', tripped_at: '2026-12-06T10:00:00+08:00' } };
+    let state = reducer(initialState, { type: 'snapshot', payload: { current: null, latest_seq: 5, login_state: null }, breaker });
+    state = reducer(state, { type: 'attemptUpdate', view: attempt(3, 'attempted'), seq: 6 });
+    state = reducer(state, { type: 'snapshot', payload: { current: null, latest_seq: 6, login_state: null } });
+    expect(state.breaker).toEqual(breaker);
+    expect(state.activeAttempt?.id).toBe(3);
+  });
+
+  it('tracks attempt.update by seq and ignores replays already covered by the snapshot', () => {
+    let state = reducer(initialState, { type: 'snapshot', payload: { current: null, latest_seq: 10, login_state: null }, activeAttempt: attempt(3, 'completed') });
+    state = reducer(state, { type: 'attemptUpdate', view: attempt(3, 'attempted'), seq: 9 });
+    expect(state.activeAttempt?.status).toBe('completed');
+    state = reducer(state, { type: 'attemptUpdate', view: attempt(4, 'attempted'), seq: 11 });
+    expect(state.activeAttempt).toEqual(attempt(4, 'attempted'));
+    expect(state.lastSeq).toBe(11);
+  });
+
+  it('merges breaker.tripped / breaker.reset into the mirror and ignores malformed scopes', () => {
+    expect(applyBreakerEvent(null, 'breaker.tripped', { scope: 'send', reason: 'account_mismatch', tripped_at: 't1' })).toEqual({
+      send: { open: true, reason: 'account_mismatch', tripped_at: 't1' },
+      page_write: closed,
+    });
+    let state = reducer(initialState, { type: 'breakerEvent', kind: 'breaker.tripped', payload: { scope: 'page_write', reason: 'verify_page', tripped_at: 't2' } });
+    expect(state.breaker).toEqual({ send: closed, page_write: { open: true, reason: 'verify_page', tripped_at: 't2' } });
+    // scope 非法：镜像原样保留
+    state = reducer(state, { type: 'breakerEvent', kind: 'breaker.tripped', payload: { scope: 'carrier-pigeon', reason: 'x' } });
+    expect(state.breaker?.page_write.open).toBe(true);
+    state = reducer(state, { type: 'breakerEvent', kind: 'breaker.reset', payload: { scope: 'page_write', was_open: true } });
+    expect(state.breaker).toEqual({ send: closed, page_write: closed });
   });
 });

@@ -59,6 +59,9 @@ export interface ProfileUpdated {
   counts: ProfileCounts | null;
 }
 
+/** `conversation.update`（M4，方向级：平台写落库 / 会话同步后发出）：岗位 id → 该岗位最近一次事件的 seq，抽屉的沟通小节据此重拉。 */
+export type ConversationUpdated = Record<number, number>;
+
 export interface StreamState {
   snapshot: PiSnapshot | null;
   messages: PiMessage[];
@@ -72,6 +75,8 @@ export interface StreamState {
   jobsUpdated: JobsUpdated | null;
   /** 最近一次档案变更；只保留最新一条，页面按 seq 去重。 */
   profileUpdated: ProfileUpdated | null;
+  /** 每个岗位最近一次会话变更的 seq（全量同步会连续发出多条，只留最新一条会让先到的岗位漏刷新）。 */
+  conversationUpdated: ConversationUpdated;
   /** 补偿事件不完整时递增；业务页面据此做权威重载。 */
   dataRevision: number;
   lastSeq: number;
@@ -89,6 +94,7 @@ export type Action =
   | { type: 'confirmationsHydrated'; tickets: Ticket[]; knownIds: string[] }
   | { type: 'jobsUpdated'; payload: unknown; seq: number }
   | { type: 'profileUpdated'; payload: unknown; seq: number }
+  | { type: 'conversationUpdated'; jobId: number; seq: number }
   | { type: 'dataReload' }
   | { type: 'seq'; seq: number };
 
@@ -101,6 +107,7 @@ export const initialState: StreamState = {
   confirmationResolutions: {},
   jobsUpdated: null,
   profileUpdated: null,
+  conversationUpdated: {},
   dataRevision: 0,
   lastSeq: 0,
   connection: 'connecting',
@@ -309,6 +316,16 @@ export function parseProfileUpdated(payload: unknown, seq: number): ProfileUpdat
   };
 }
 
+/** `conversation.update` 载荷 `{conversation_id, job_id, last_message_at, last_direction, delivery_state, wechat_exchange_state}`；岗位 id 非法 → 0（页面按岗位匹配，不会命中）。 */
+export function parseConversationUpdated(payload: unknown): { jobId: number; conversationId: number | null } {
+  const record = isRecord(payload) ? payload : {};
+  const jobId = record.job_id;
+  return {
+    jobId: typeof jobId === 'number' && Number.isSafeInteger(jobId) && jobId > 0 ? jobId : 0,
+    conversationId: typeof record.conversation_id === 'number' ? record.conversation_id : null,
+  };
+}
+
 export function reducer(state: StreamState, action: Action): StreamState {
   switch (action.type) {
     case 'connection':
@@ -326,6 +343,11 @@ export function reducer(state: StreamState, action: Action): StreamState {
     case 'profileUpdated':
       if (state.profileUpdated && action.seq <= state.profileUpdated.seq) return state;
       return { ...state, profileUpdated: parseProfileUpdated(action.payload, action.seq) };
+    case 'conversationUpdated': {
+      const seen = state.conversationUpdated[action.jobId];
+      if (seen !== undefined && action.seq <= seen) return state;
+      return { ...state, conversationUpdated: { ...state.conversationUpdated, [action.jobId]: action.seq } };
+    }
     case 'dataReload':
       return { ...state, dataRevision: state.dataRevision + 1 };
     case 'seq':
@@ -398,6 +420,11 @@ export function dispatchDataEvent(dispatch: (action: Action) => void, env: Envel
     case 'profile.updated':
       dispatch({ type: 'profileUpdated', payload: env.payload, seq: env.seq });
       break;
+    case 'conversation.update': {
+      const parsed = parseConversationUpdated(env.payload);
+      if (parsed.jobId > 0) dispatch({ type: 'conversationUpdated', jobId: parsed.jobId, seq: env.seq });
+      break;
+    }
     default:
       break;
   }
@@ -456,7 +483,7 @@ export function useAgentStream(projectId: number | null) {
   const handleEnvelope = useCallback((env: Envelope) => {
     const since = lastSeqRef.current;
     lastSeqRef.current = Math.max(since, env.seq);
-    if (env.kind === 'confirmation.created' || env.kind === 'confirmation.resolved' || env.kind === 'jobs.updated' || env.kind === 'profile.updated') {
+    if (env.kind === 'confirmation.created' || env.kind === 'confirmation.resolved' || env.kind === 'jobs.updated' || env.kind === 'profile.updated' || env.kind === 'conversation.update') {
       dispatchDataEvent(dispatch, env, confirmationIdsRef.current);
       return;
     }

@@ -5,6 +5,7 @@
 // 对话 / 岗位抽屉点击 `[P-n]` → 档案页定位项；档案重评结果的全局提示；
 // M3：Agent 保存建议草案 / 工具卡片「去审阅」→ 简历页「建议审阅」选中岗位；档案卡片「查看来源消息」→ 切会话并定位工具卡片；
 // 岗位抽屉 → 固定到对话的岗位（F-04-08，每条消息末尾追加引用行）；定制简历编辑器 ↔ 岗位抽屉 / 建议审阅双向入口。
+// M4：界面发起的平台写票据（抽屉 / 卡片「编辑并重新预览」出票时登记，对话页批准后由界面直接执行，ADR-015）与执行结论横幅。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -12,6 +13,7 @@ import { Briefcase, CalendarDays, FileText, FolderOpen, MessageSquare, Settings 
 import type { LucideIcon } from 'lucide-react';
 import { api, errorMessage } from './api';
 import type { PinnedJob } from './chat/pinned';
+import { PlatformWriteBanners } from './components/PlatformWriteBanners';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SessionList } from './components/SessionList';
 import { TaskPanel } from './components/TaskPanel';
@@ -20,6 +22,7 @@ import type { JobsUpdated } from './hooks/useAgentStream';
 import { useProjects } from './hooks/useProjects';
 import { useSettings } from './hooks/useSettings';
 import { useTaskStream } from './hooks/useTaskStream';
+import type { UiWriteArgs } from './messaging/write';
 import { Chat } from './pages/Chat';
 import { Interviews } from './pages/Interviews';
 import { Jobs } from './pages/Jobs';
@@ -28,7 +31,7 @@ import { SettingsPage } from './pages/Settings';
 import { RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted, type PendingParse } from './profile/autoParse';
 import { savedSuggestionFromRun, type ConversationSource, type SavedSuggestion } from './resumes/suggestions';
 import { savedTailoredFromRun } from './resumes/tailored';
-import type { JobBrief, ResumeView } from './types';
+import type { JobBrief, ResumeView, WriteOutcome } from './types';
 
 type Page = 'chat' | 'settings' | 'jobs' | 'resume' | 'interviews';
 
@@ -151,6 +154,24 @@ export function App() {
     setPage('jobs');
   }, []);
 
+  // 界面发起的平台写票据（M4，ADR-015）：抽屉 / 卡片「编辑并重新预览」出票时登记执行参数，对话页批准后由界面直接 execute；
+  // 最近一次界面执行的结论在顶部横幅显示到用户关闭或换方向
+  const [uiWriteTickets, setUiWriteTickets] = useState<Record<string, UiWriteArgs>>({});
+  const registerUiWrite = useCallback((ticketId: string, args: UiWriteArgs) => setUiWriteTickets((prev) => ({ ...prev, [ticketId]: args })), []);
+  const [writeOutcome, setWriteOutcome] = useState<WriteOutcome | null>(null);
+  const showTickets = useCallback(() => setPage('chat'), []);
+  // 票据终结（consumed / rejected / expired）后不再需要执行参数
+  const confirmations = stream.confirmations;
+  useEffect(() => {
+    setUiWriteTickets((prev) => {
+      const next = Object.fromEntries(Object.entries(prev).filter(([id]) => {
+        const status = confirmations[id]?.status;
+        return status === undefined || status === 'pending' || status === 'approved';
+      }));
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+  }, [confirmations]);
+
   // Agent 保存建议草案 / 定制简历：只跟踪实时看到的运行（历史消息重放出来的不算）。
   // 在聊天页 → 直接切到对应标签；在其他页 → 只提示，由工具卡片进入
   const toolRuns = stream.toolRuns;
@@ -213,13 +234,15 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [sourceJump, onNotice, t]);
 
-  // 换方向：固定岗位 / 选中的岗位 / 审阅与编辑目标 / 来源消息定位都只对旧方向有意义
+  // 换方向：固定岗位 / 选中的岗位 / 审阅与编辑目标 / 来源消息定位 / 平台写票据与结论都只对旧方向有意义
   useEffect(() => {
     setPinnedJob(null);
     setSelectedJobId(null);
     setReviewJobId(null);
     setTailoredResumeId(null);
     setSourceJump(null);
+    setUiWriteTickets({});
+    setWriteOutcome(null);
   }, [projects.projectId]);
 
   // 档案确认 / 拒绝后的全库重评（ADR-013）：结果与当前页面无关，全局提示一次（岗位页另有顶栏常驻提示）
@@ -294,6 +317,7 @@ export function App() {
             </button>
           </div>
         ) : null}
+        <PlatformWriteBanners tasks={tasks} outcome={writeOutcome} onDismissOutcome={() => setWriteOutcome(null)} onOpenSettings={() => setPage('settings')} />
         <div className="min-h-0 flex-1">
           {page === 'chat' ? (
             <Chat
@@ -310,6 +334,9 @@ export function App() {
               onUnpin={onUnpin}
               focusToolCallId={sourceJump?.toolCallId ?? null}
               onFocusHandled={onSourceHandled}
+              uiWriteTickets={uiWriteTickets}
+              onRegisterUiWrite={registerUiWrite}
+              onWriteOutcome={setWriteOutcome}
             />
           ) : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
@@ -324,9 +351,11 @@ export function App() {
               onProfileRef={focusProfileItemId}
               selectedJobId={selectedJobId}
               onSelect={setSelectedJobId}
-              onDiscuss={(job) => pinJob(job)}
+              onDiscuss={(job, draftText) => pinJob(job, draftText)}
               onOpenReview={openReviewByJob}
               onOpenTailored={openTailored}
+              onWriteTicket={registerUiWrite}
+              onShowTickets={showTickets}
             />
           ) : null}
           {page === 'resume' ? (
