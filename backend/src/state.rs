@@ -77,6 +77,8 @@ pub struct AppState {
     pub executor: Arc<crate::messaging::PlatformWriteExecutor>,
     /// 持久化熔断的内存镜像（`send` / `page_write`）；启动时从设置读回，重启不自动解除（ARCH §8.4）。
     pub breaker: Arc<crate::zhipin::breaker::CircuitBreaker>,
+    /// 本应用拉起的 ChromeDriver（ARCH §9.7）：页面通道附加到已登记 Chrome 前保证它可用；退出时结束。
+    pub driver: Arc<crate::browser::driver::DriverManager>,
 }
 
 impl AppState {
@@ -90,6 +92,7 @@ impl AppState {
         actual_port: u16,
         shutdown: Shutdown,
         sidecar: SidecarClient,
+        driver: Arc<crate::browser::driver::DriverManager>,
     ) -> Self {
         Self {
             cfg: Arc::new(cfg),
@@ -119,6 +122,7 @@ impl AppState {
             tailored_save_lock: Arc::new(Mutex::new(())),
             executor: Arc::new(crate::messaging::PlatformWriteExecutor::production()),
             breaker: Arc::new(crate::zhipin::breaker::CircuitBreaker::new()),
+            driver,
         }
     }
 

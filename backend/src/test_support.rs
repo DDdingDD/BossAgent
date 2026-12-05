@@ -10,10 +10,35 @@ use tower::ServiceExt;
 
 use crate::api;
 use crate::audit::AuditService;
+use crate::browser::driver::{DriverCommand, DriverOps, DriverManager};
+use crate::browser::webdriver::{DriverError, DriverStatus};
 use crate::config::EnvConfig;
 use crate::env_detect::{EnvReport, ToolReport};
 use crate::state::{AppState, Shutdown};
 use crate::storage::Db;
+
+/// 测试默认的 ChromeDriver 操作：绝不拉起真实进程。需要页面通道的测试在 `serve()` 之前把 `state.driver`
+/// 换成指向进程内 mock 的管理器（`tests/common/webdriver_mock.rs` 的 `manager()`：`with_external(mock 地址)`，
+/// 操作集同样绝不拉起进程）。
+struct NoDriver;
+
+impl DriverOps for NoDriver {
+    fn spawn(&self, _command: DriverCommand) -> futures_util::future::BoxFuture<'_, Result<u32, String>> {
+        Box::pin(async { Err("测试不拉起真实 chromedriver".to_owned()) })
+    }
+
+    fn kill(&self, _pid: u32) -> futures_util::future::BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn image_name(&self, _pid: u32) -> futures_util::future::BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn status(&self, _base: &str) -> futures_util::future::BoxFuture<'_, Result<DriverStatus, DriverError>> {
+        Box::pin(async { Err(DriverError::Unavailable("测试没有 chromedriver".to_owned())) })
+    }
+}
 
 /// 以 `dir` 为 `BOSSAGENT_HOME` 装配一个隔离的 AppState（不执行环境检测，报告为占位）。
 pub fn make_state(dir: &Path, token: Option<&str>, dev: Option<u16>, port: u16) -> AppState {
@@ -59,11 +84,18 @@ pub fn make_state_with_config(cfg: EnvConfig, port: u16) -> AppState {
             path: None,
             hint: None,
         },
+        chromedriver: ToolReport {
+            found: true,
+            version: Some("130.0.6723.70-test".into()),
+            path: None,
+            hint: None,
+        },
         all_ok: true,
     };
     let (shutdown, _rx) = Shutdown::channel();
-    // 测试默认不拉起 sidecar（需要真实进程的测试自行 spawn 并替换句柄）
-    let state = AppState::new(cfg, paths, db, audit, env_report, port, shutdown, crate::tasks::sidecar::SidecarClient::detached());
+    // 测试默认不拉起 sidecar（需要真实进程的测试自行 spawn 并替换句柄），也不拉起 chromedriver（页面通道测试注入 mock）
+    let driver = DriverManager::new(paths.home.clone(), std::sync::Arc::new(NoDriver));
+    let state = AppState::new(cfg, paths, db, audit, env_report, port, shutdown, crate::tasks::sidecar::SidecarClient::detached(), driver.into());
     // 默认指向一个版本不受支持的假包：单元测试绝不拉起本机真实 Pi（locate 命中后不再回退到全局安装）；
     // 需要真实进程的测试自行把 pi.package_dir 覆盖为 mock 包目录
     let fake = state.paths.home.join(".no-pi");

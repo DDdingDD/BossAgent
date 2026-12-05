@@ -389,6 +389,45 @@
     "loadFailed": "待核对列表加载失败：{{message}}"
   },
 
+
+  "probe": {
+    "hint": "只读探针：用当前方向的真实登录态把页面脚本的只读步骤跑一遍，报告每个候选选择器的命中数，用来固化页面脚本里的选择器。绝不点击「立即沟通 / 发送 / 换微信」、绝不发送任何内容；唯一可能的点击是岗位卡片（打开详情面板，可取消勾选），且只在按 encrypt_job_id 精确命中时。报告不含 Cookie 与消息正文。",
+    "devOnly": "仅开发构建可用：npm run dev 启动后后端才注册该接口，打包版返回 404。",
+    "noProject": "请先在左侧选择求职方向",
+    "needsLogin": "当前方向没有运行中的已登录 Chrome 实例：先登录 BOSS 再运行探针。",
+    "loadJobsFailed": "岗位列表加载失败：{{message}}",
+    "job": "岗位",
+    "pickJob": "选择岗位（最近 100 个）",
+    "jobId": "岗位 ID",
+    "jobIdPlaceholder": "或直接输入",
+    "noEncryptId": "该岗位缺少 encrypt_job_id：招呼流程无法在搜索页定位卡片，只执行到等待卡片。",
+    "flowLabel": "流程",
+    "flows": {
+      "greet": "招呼（岗位搜索页）",
+      "message": "消息（聊天页）",
+      "exchange": "换微信（聊天页）"
+    },
+    "flowHint": {
+      "greet": "岗位搜索页：按 encrypt_job_id 定位卡片 → 读卡片字段 →（可选）点卡片开详情 → 核对详情面板 → 读「立即沟通」按钮文案",
+      "message": "聊天页：只读定位该岗位的会话列表项 → 输入框就绪 → 最后一条我方消息（只报长度）→ 换微信卡片数",
+      "exchange": "聊天页：只读定位该岗位的会话列表项 → 换微信卡片数与按钮状态 → 输入框就绪"
+    },
+    "openDetail": "点岗位卡片打开详情面板",
+    "cityCode": "城市码",
+    "cityCodePlaceholder": "留空按岗位城市",
+    "run": "运行探针",
+    "running": "探针运行中…",
+    "invalidJob": "岗位 ID 必须是正整数",
+    "result": "结果 JSON（回传时请整段复制）",
+    "copy": "复制 JSON",
+    "copied": "已复制",
+    "copyFailed": "复制失败：{{message}}",
+    "summary": {
+      "ok": "全部步骤通过",
+      "failed": "{{n}} 步失败"
+    },
+    "clicks": "点击 {{n}} 次"
+  },
   "collection": {
     "login": "登录 BOSS",
     "config": "采集配置",
@@ -845,6 +884,7 @@
     "sectionAppearance": "外观",
     "sectionDesktop": "桌面",
     "sectionDiagnostics": "诊断",
+    "sectionProbe": "页面探针（开发期）",
     "sectionAudit": "最近审计记录",
     "provider": "provider",
     "providerBuiltin": "内置 provider",
@@ -879,6 +919,7 @@
     "envPi": "Pi",
     "envPython": "Python",
     "envChrome": "Chrome",
+    "envChromedriver": "ChromeDriver",
     "cdpPort": "CDP 调试端口",
     "cdpPortHint": "1024–65535，默认 9333；被其他程序占用时启动采集会提示，可在此更换。",
     "cdpPortSaved": "CDP 端口已保存",
@@ -916,6 +957,10 @@
     "sidecar": "Python sidecar",
     "running": "运行中",
     "notRunning": "未运行",
+    "chromedriver": "ChromeDriver 进程",
+    "chromedriverRunning": "运行中 · 端口 {{port}} · {{version}}",
+    "chromedriverExternal": "（沿用的外部实例）",
+    "chromedriverStopped": "未运行",
     "db": "数据库",
     "auditEmpty": "暂无审计记录",
     "openModelsDir": "打开模型配置目录",

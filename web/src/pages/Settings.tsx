@@ -1,4 +1,4 @@
-// 设置页：模型（ModelForm）· Pi 与环境 · BOSS 直聘登录态 · 平台写熔断 · 待核对 · 外观 · 桌面 · 诊断 · 审计。
+// 设置页：模型（ModelForm）· Pi 与环境 · BOSS 直聘登录态 · 平台写熔断 · 待核对 · 外观 · 桌面 · 诊断 · 页面探针（仅开发构建）· 审计。
 // API Key 只在此页的表单中提交，不经其他组件；后端 GET 只回掩码。
 // 登录态与熔断镜像来自全局任务流 `/ws/tasks`（切方向 / 任务终结时刷新），不含任何 Cookie 值。
 
@@ -21,6 +21,7 @@ import { PageHeader } from '../components/PageHeader';
 import { LoginStatusBadge, StatusBadge } from '../components/StatusBadge';
 import { AttemptReviewList } from '../components/settings/AttemptReviewList';
 import { BreakerPanel } from '../components/settings/BreakerPanel';
+import { PageProbePanel } from '../components/settings/PageProbePanel';
 
 interface SettingsProps {
   stream: ReturnType<typeof useAgentStream>;
@@ -69,6 +70,11 @@ export function SettingsPage({ stream, settings, projectId, tasks, onNotice }: S
         <Appearance settings={settings} />
         <DesktopSection onMessage={onNotice} />
         <Diagnostics status={status} onNotice={onNotice} confirmationCount={Object.keys(stream.confirmations).length} />
+        {import.meta.env.DEV ? (
+          <Section title={t('settings.sectionProbe')}>
+            <PageProbePanel projectId={projectId} loginState={tasks.loginState} />
+          </Section>
+        ) : null}
         <AuditTable confirmationCount={Object.keys(stream.confirmations).length} />
       </div>
     </div>
@@ -143,6 +149,7 @@ function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSetting
     { label: t('settings.envPi'), tool: report?.pi ?? { found: false } },
     { label: t('settings.envPython'), tool: report?.python ?? { found: false } },
     { label: t('settings.envChrome'), tool: report?.chrome ?? { found: false } },
+    { label: t('settings.envChromedriver'), tool: report?.chromedriver ?? { found: false } },
   ];
 
   return (
@@ -171,7 +178,7 @@ function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSetting
       <ul className="mt-2 divide-y divide-border rounded-md border border-border text-sm">
         {rows.map(({ label, tool }) => (
           <li key={label} className="flex items-start gap-3 px-3 py-2">
-            <span className="w-16 shrink-0 font-medium text-ink">{label}</span>
+            <span className="w-24 shrink-0 font-medium text-ink">{label}</span>
             <span className={`shrink-0 ${tool.found ? 'text-ok' : 'text-bad'}`}>{tool.found ? tool.version ?? '✓' : '✗'}</span>
             <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink-3" title={tool.path}>{tool.path ?? tool.hint ?? ''}</span>
             {tool.hint && tool.path ? <span className="text-xs text-ink-3">{tool.hint}</span> : null}
@@ -411,6 +418,14 @@ function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus
     window.bossagentDesktop?.openPath('agent/pi').catch((e) => setError(String(e)));
   };
 
+  // ChromeDriver 一行：运行中带端口与版本（沿用外部实例时标注），未运行时带上最近一次的失败原因
+  const driver = health?.chromedriver;
+  const chromedriverText = !driver
+    ? '-'
+    : driver.running
+      ? `${t('settings.chromedriverRunning', { port: driver.port ?? '-', version: driver.version ?? '-' })}${driver.owned ? '' : t('settings.chromedriverExternal')}`
+      : `${t('settings.chromedriverStopped')}${driver.error ? ` · ${driver.error}` : ''}`;
+
   const facts: { label: string; value: string }[] = [
     { label: t('settings.db'), value: health?.db ?? '-' },
     { label: t('settings.piStatus'), value: diagnostics ? t(`status.${diagnostics.status}`) : '-' },
@@ -418,7 +433,8 @@ function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus
     { label: t('settings.pid'), value: diagnostics?.pid != null ? String(diagnostics.pid) : '-' },
     { label: t('settings.protocolErrors'), value: String(diagnostics?.protocol_errors ?? 0) },
     { label: t('settings.sidecar'), value: health ? (health.sidecar.running ? `${t('settings.running')} · PID ${health.sidecar.pid ?? '-'}` : t('settings.notRunning')) : '-' },
-    { label: 'Node / Pi / Python / Chrome', value: health ? `${health.env.node ?? '-'} / ${health.env.pi ?? '-'} / ${health.env.python ?? '-'} / ${health.env.chrome ?? '-'}` : '-' },
+    { label: 'Node / Pi / Python / Chrome / ChromeDriver', value: health ? `${health.env.node ?? '-'} / ${health.env.pi ?? '-'} / ${health.env.python ?? '-'} / ${health.env.chrome ?? '-'} / ${health.env.chromedriver ?? '-'}` : '-' },
+    { label: t('settings.chromedriver'), value: chromedriverText },
   ];
 
   return (

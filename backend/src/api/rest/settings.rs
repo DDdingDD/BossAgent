@@ -11,7 +11,9 @@ use super::{ok, JsonBody};
 use crate::error::AppError;
 use crate::messaging::AUDIT_BREAKER_RESET;
 use crate::state::AppState;
-use crate::storage::repos::settings::{SettingsRepo, KEY_CDP_PORT, KEY_UI_LOCALE, KEY_UI_THEME};
+use crate::storage::repos::settings::{
+    SettingsRepo, KEY_CHROMEDRIVER_PATH, KEY_CHROMEDRIVER_PORT, KEY_CDP_PORT, KEY_UI_LOCALE, KEY_UI_THEME,
+};
 use crate::tasks::events::KIND_BREAKER_RESET;
 use crate::util::now_iso;
 use crate::zhipin::breaker::Scope;
@@ -40,7 +42,7 @@ fn key_rule(key: &str) -> Result<KeyRule, AppError> {
     use KeyRule::*;
     Ok(match key {
         "ui.locale" | "ui.theme" | "throttle.min_interval_s" | "throttle.daily_greetings" | KEY_CDP_PORT
-        | "chromedriver.port" | "chromedriver.path" | "pi.package_dir" => Writable,
+        | KEY_CHROMEDRIVER_PORT | KEY_CHROMEDRIVER_PATH | "pi.package_dir" => Writable,
         "current_project" => Managed("请使用 POST /api/projects/:id/switch 切换方向"),
         "boss.account_id" => Managed("账号绑定由登录流程维护"),
         "schema_version" | "mcp.external_token_hash" => Managed("由服务端维护"),
@@ -82,8 +84,8 @@ fn validate_value(key: &str, value: &Value) -> Result<String, AppError> {
         "ui.theme" => enum_value(key, value, THEMES),
         "throttle.min_interval_s" => int_value(key, value, 30, 3600),
         "throttle.daily_greetings" => int_value(key, value, 1, 50),
-        KEY_CDP_PORT | "chromedriver.port" => int_value(key, value, 1024, 65535),
-        "chromedriver.path" => {
+        KEY_CDP_PORT | KEY_CHROMEDRIVER_PORT => int_value(key, value, 1024, 65535),
+        KEY_CHROMEDRIVER_PATH => {
             let s = str_value(key, value)?;
             if !s.is_empty() && !std::path::Path::new(&s).is_file() {
                 return Err(AppError::validation(format!("{key} 指向的文件不存在：{s}")));
@@ -104,7 +106,7 @@ fn validate_value(key: &str, value: &Value) -> Result<String, AppError> {
 /// 存储的字符串 → 界面友好的类型化值（附录 F 的 int 键转为数字）。
 fn typed(key: &str, raw: &str) -> Value {
     match key {
-        "throttle.min_interval_s" | "throttle.daily_greetings" | KEY_CDP_PORT | "chromedriver.port" | "current_project"
+        "throttle.min_interval_s" | "throttle.daily_greetings" | KEY_CDP_PORT | KEY_CHROMEDRIVER_PORT | "current_project"
         | "schema_version" => raw.parse::<i64>().map(|n| json!(n)).unwrap_or_else(|_| json!(raw)),
         k if k.starts_with("breaker.") && k.ends_with(".open") => raw.parse::<bool>().map(|b| json!(b)).unwrap_or_else(|_| json!(raw)),
         _ => json!(raw),

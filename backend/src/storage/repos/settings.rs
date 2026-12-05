@@ -15,6 +15,10 @@ pub const KEY_UI_LOCALE: &str = "ui.locale";
 pub const KEY_UI_THEME: &str = "ui.theme";
 /// sidecar 启动 Chrome 的 CDP 端口（默认见 `browser::cdp::DEFAULT_CDP_PORT`；PUT 校验 1024–65535）。
 pub const KEY_CDP_PORT: &str = "cdp.port";
+/// 本应用拉起的 ChromeDriver 监听端口（默认见 `browser::driver::DEFAULT_DRIVER_PORT`；PUT 校验 1024–65535）。
+pub const KEY_CHROMEDRIVER_PORT: &str = "chromedriver.port";
+/// ChromeDriver 可执行文件路径覆盖：空 = 自动定位（`<HOME>/driver/chromedriver.exe` → PATH，ARCH §9.7）。
+pub const KEY_CHROMEDRIVER_PATH: &str = "chromedriver.path";
 /// 统一账号 ID（ADR-016）：仅由登录流程 `tasks::login::bind_account` 写入，PUT /settings 不可改。
 pub const KEY_BOSS_ACCOUNT_ID: &str = "boss.account_id";
 

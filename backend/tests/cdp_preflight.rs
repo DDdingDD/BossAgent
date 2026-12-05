@@ -507,7 +507,7 @@ impl Drop for KillOnDrop {
 #[cfg(windows)]
 #[tokio::test]
 async fn legacy_chrome_with_our_profile_dir_is_closed_and_port_freed() {
-    let Some(python) = bossagent_backend::env_detect::detect(None).python.path else {
+    let Some(python) = bossagent_backend::env_detect::detect_python().path else {
         eprintln!("python not found; skipping");
         return;
     };

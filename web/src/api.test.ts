@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, upload } from './api';
+import { ApiError, api, upload } from './api';
 
 interface Call {
   url: string;
@@ -67,5 +67,30 @@ describe('upload (multipart)', () => {
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).code).toBe('NETWORK');
     expect((error as ApiError).status).toBe(0);
+  });
+});
+
+describe('api.dev.pageProbe', () => {
+  it('posts the probe body as JSON with the project scope in the query', async () => {
+    const calls = stubFetch(200, { ok: true, data: { flow: 'greet', clicks: 0 } });
+
+    const report = await api.dev.pageProbe({ job_id: 12, flow: 'greet', open_detail: true }, 3);
+
+    expect(report).toEqual({ flow: 'greet', clicks: 0 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('/api/dev/page-probe?project_id=3');
+    expect(calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({ job_id: 12, flow: 'greet', open_detail: true });
+    expect(new Headers(calls[0].init.headers).get('Content-Type')).toBe('application/json');
+  });
+
+  it('omits the query without a project and maps backend errors (e.g. ChromeDriver missing)', async () => {
+    const calls = stubFetch(503, { ok: false, code: 'CHROMEDRIVER_UNAVAILABLE', message: '未找到 chromedriver.exe' });
+
+    const error = await api.dev.pageProbe({ job_id: 12, flow: 'exchange' }, undefined).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('CHROMEDRIVER_UNAVAILABLE');
+    expect(calls[0].url).toBe('/api/dev/page-probe');
   });
 });

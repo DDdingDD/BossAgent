@@ -24,6 +24,7 @@ import type {
   JobRelated,
   JobsFilterMeta,
   ModelsResponse,
+  PageProbeReport,
   PiMessage,
   PiModel,
   PiSnapshot,
@@ -31,6 +32,7 @@ import type {
   ProfileItem,
   ProfilePage,
   ProfileSummaryView,
+  ProbeFlow,
   Project,
   ProviderUpsertBody,
   ProviderView,
@@ -67,6 +69,14 @@ export interface WriteExecuteBody extends WritePreviewBody {
 
 /** REST 路径段 ↔ 票据动作名（`exchange_wechat` 的路径段是 `wechat`）。 */
 export type WritePathAction = 'greeting' | 'message' | 'wechat';
+
+/** `POST /api/dev/page-probe` 请求体：`open_detail` 缺省 true（greet 流程点岗位卡片开详情面板）；`city_code` 覆盖搜索页城市码。 */
+export interface PageProbeBody {
+  job_id: number;
+  flow: ProbeFlow;
+  open_detail?: boolean;
+  city_code?: number;
+}
 
 /** `POST /api/profile/items` 请求体（手动 / 对话来源；简历来源只能由解析工具写入）。 */
 export interface ProfileItemBody {
@@ -385,5 +395,12 @@ export const api = {
     /** 待核对补录（PRD F-09-09）：仅 `needs_manual_review` 可用；`verified` 已发送 / `not_sent` 未发送。 */
     resolve: (id: number, result: 'verified' | 'not_sent', projectId?: number) =>
       request<WriteAttemptView>(`/api/attempts/${id}/resolve${buildQuery({ project_id: projectId })}`, json({ result })),
+  },
+
+  // 只读页面探针（M4 开发期；ARCH §9.7）：仅开发构建的后端注册该路由（打包版 404）。绝不点击「立即沟通 / 发送 / 换微信」、绝不发送
+  dev: {
+    /** 需当前方向已登录（已登记 Chrome 实例）且 ChromeDriver 可用；浏览器忙 / 附加失败 → 409 / 503，不出半截报告。 */
+    pageProbe: (body: PageProbeBody, projectId?: number) =>
+      request<PageProbeReport>(`/api/dev/page-probe${buildQuery({ project_id: projectId })}`, json(body)),
   },
 };

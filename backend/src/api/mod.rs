@@ -15,9 +15,14 @@ pub mod ws;
 
 /// 组装完整 Router：`/api/*` + `/ws/*` + 打包版静态文件（运行时令牌层）与 `/mcp`（Bearer 方向 token 层）。
 pub fn build_router(state: AppState) -> Router {
+    // 只读页面探针只在开发构建（`BOSSAGENT_DEV=1`）注册（ARCH §9.7）
+    let mut api = rest::router();
+    if state.cfg.is_dev() {
+        api = api.merge(rest::dev::router());
+    }
     // 运行时令牌层只覆盖其下已有的路由与 fallback（layer 作用于此前添加的路由）。
     let mut protected = Router::new()
-        .nest("/api", rest::router())
+        .nest("/api", api)
         .route("/ws/agent", axum::routing::get(ws::agent_ws))
         .route("/ws/tasks", axum::routing::get(ws::tasks_ws));
 

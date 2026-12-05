@@ -389,6 +389,45 @@
     "loadFailed": "Failed to load the review list: {{message}}"
   },
 
+
+  "probe": {
+    "hint": "Read-only probe: runs the read-only page scripts against the real logged-in page of the current project and reports how many elements each candidate selector matches, to pin down the selectors used by the page scripts. It never clicks \"Chat now\" / \"Send\" / \"Exchange WeChat\" and never sends anything; the only possible click is the job card (opens the detail panel, can be unchecked) and only when the card is matched exactly by encrypt_job_id. The report contains no cookies and no message text.",
+    "devOnly": "Development builds only: the backend registers this route only under npm run dev; packaged builds return 404.",
+    "noProject": "Select a job-search track on the left first",
+    "needsLogin": "No running logged-in Chrome instance for this project: log in to BOSS before running the probe.",
+    "loadJobsFailed": "Failed to load jobs: {{message}}",
+    "job": "Job",
+    "pickJob": "Pick a job (latest 100)",
+    "jobId": "Job ID",
+    "jobIdPlaceholder": "or type it",
+    "noEncryptId": "This job has no encrypt_job_id: the greet flow cannot locate its card on the search page and stops at wait_for_card.",
+    "flowLabel": "Flow",
+    "flows": {
+      "greet": "Greeting (job search page)",
+      "message": "Message (chat page)",
+      "exchange": "Exchange WeChat (chat page)"
+    },
+    "flowHint": {
+      "greet": "Job search page: locate the card by encrypt_job_id → read card fields → (optional) click the card to open the detail panel → verify the panel → read the \"Chat now\" button text",
+      "message": "Chat page: locate the conversation item read-only → wait for the input → last outgoing message (length only) → exchange-card count",
+      "exchange": "Chat page: locate the conversation item read-only → exchange-card count and button state → wait for the input"
+    },
+    "openDetail": "Click the job card to open the detail panel",
+    "cityCode": "City code",
+    "cityCodePlaceholder": "Blank = job city",
+    "run": "Run probe",
+    "running": "Running probe…",
+    "invalidJob": "Job ID must be a positive integer",
+    "result": "Result JSON (copy the whole block when reporting back)",
+    "copy": "Copy JSON",
+    "copied": "Copied",
+    "copyFailed": "Copy failed: {{message}}",
+    "summary": {
+      "ok": "All steps passed",
+      "failed": "{{n}} step(s) failed"
+    },
+    "clicks": "{{n}} click(s)"
+  },
   "collection": {
     "login": "Log in to BOSS",
     "config": "Collection settings",
@@ -845,6 +884,7 @@
     "sectionAppearance": "Appearance",
     "sectionDesktop": "Desktop",
     "sectionDiagnostics": "Diagnostics",
+    "sectionProbe": "Page probe (dev only)",
     "sectionAudit": "Recent audit log",
     "provider": "Provider",
     "providerBuiltin": "Built-in provider",
@@ -879,6 +919,7 @@
     "envPi": "Pi",
     "envPython": "Python",
     "envChrome": "Chrome",
+    "envChromedriver": "ChromeDriver",
     "cdpPort": "CDP debug port",
     "cdpPortHint": "1024–65535, default 9333. If another program holds the port, collection refuses to start — change it here.",
     "cdpPortSaved": "CDP port saved",
@@ -916,6 +957,10 @@
     "sidecar": "Python sidecar",
     "running": "Running",
     "notRunning": "Not running",
+    "chromedriver": "ChromeDriver process",
+    "chromedriverRunning": "running · port {{port}} · {{version}}",
+    "chromedriverExternal": " (adopted external instance)",
+    "chromedriverStopped": "not running",
     "db": "Database",
     "auditEmpty": "No audit entries yet",
     "openModelsDir": "Open model config folder",

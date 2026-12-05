@@ -12,7 +12,6 @@ use axum::http::Method;
 use axum::http::StatusCode;
 use bossagent_backend::agent::pi_proc::ENV_WHITELIST;
 use bossagent_backend::api::rest::health;
-use bossagent_backend::env_detect::detect;
 use bossagent_backend::error::{AppError, ErrorCode};
 use bossagent_backend::tasks::sidecar::{
     DoneOutcome, JobItem, LoginState, RunningInfo, SidecarClient, SidecarCommand, SidecarEvent, WorkerTarget,
@@ -105,7 +104,7 @@ fn golden_commands_round_trip() {
 /// 只用 `FakeBackend`、不碰浏览器。本机没有 Python 时跳过。
 #[test]
 fn worker_self_test_passes() {
-    let Some(python) = bossagent_backend::env_detect::detect(None).python.path else {
+    let Some(python) = bossagent_backend::env_detect::detect_python().path else {
         eprintln!("python not found on PATH; skipping");
         return;
     };
@@ -240,7 +239,7 @@ async fn detached_client_fails_fast_and_health_reports_not_running() {
 }
 
 async fn python_available() -> Option<bossagent_backend::env_detect::ToolReport> {
-    let report = tokio::task::spawn_blocking(|| detect(None)).await.unwrap().python;
+    let report = tokio::task::spawn_blocking(bossagent_backend::env_detect::detect_python).await.unwrap();
     (report.found && report.hint.is_none() && report.path.is_some()).then_some(report)
 }
 

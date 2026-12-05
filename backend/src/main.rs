@@ -9,7 +9,7 @@ use bossagent_backend::audit::AuditService;
 use bossagent_backend::config::{EnvConfig, Paths};
 use bossagent_backend::env_detect::detect;
 use bossagent_backend::state::{AppState, Shutdown};
-use bossagent_backend::storage::repos::settings::{SettingsRepo, KEY_PI_PACKAGE_DIR};
+use bossagent_backend::storage::repos::settings::{SettingsRepo, KEY_CHROMEDRIVER_PATH, KEY_PI_PACKAGE_DIR};
 use bossagent_backend::storage::Db;
 use bossagent_backend::tasks::sidecar::SidecarClient;
 use tokio::net::TcpListener;
@@ -57,10 +57,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .ok()
         .flatten();
-    let env_report = spawn_blocking(move || detect(pi_package_dir.as_deref()))
+    let chromedriver_path = db
+        .with_conn(|c| SettingsRepo::get(c, KEY_CHROMEDRIVER_PATH))
+        .await
+        .ok()
+        .flatten();
+    let detect_home = paths.home.clone();
+    let env_report = spawn_blocking(move || detect(pi_package_dir.as_deref(), chromedriver_path.as_deref(), &detect_home))
         .await
         .context("环境检测任务失败")?;
-    for tool in [&env_report.node, &env_report.pi, &env_report.python, &env_report.chrome] {
+    for tool in [&env_report.node, &env_report.pi, &env_report.python, &env_report.chrome, &env_report.chromedriver] {
         if let Some(hint) = &tool.hint {
             tracing::warn!(target: "bossagent_backend::env", "{hint}");
         }
@@ -82,7 +88,22 @@ async fn main() -> anyhow::Result<()> {
             SidecarClient::detached()
         }
     };
-    let mut state = AppState::new(cfg, paths, db, audit, env_report, actual_port, shutdown, sidecar);
+    // ChromeDriver 由本应用启停（ARCH §9.7）；路径 / 日志 / pid 文件都在 `<HOME>` 下
+    let home = paths.home.clone();
+    let mut state = AppState::new(
+        cfg,
+        paths,
+        db,
+        audit,
+        env_report,
+        actual_port,
+        shutdown,
+        sidecar,
+        std::sync::Arc::new(bossagent_backend::browser::driver::DriverManager::new(
+            home,
+            std::sync::Arc::new(bossagent_backend::browser::driver::SystemOps),
+        )),
+    );
     tracing::info!(port = actual_port, home = %state.paths.home.display(), "BossAgent backend listening");
 
     // 启动对账（ARCH §12.5）：上次进程遗留的 queued / running / stopping 判为 failed(TASK_ORPHANED)，不自动续跑
@@ -110,6 +131,14 @@ async fn main() -> anyhow::Result<()> {
     if !legacy.is_empty() {
         let pids: Vec<u32> = legacy.iter().map(|c| c.pid).collect();
         tracing::warn!(pids = ?pids, "legacy chrome instances from previous run closed");
+    }
+    // 遗留的 chromedriver（上次进程被强杀）：只结束镜像名核对无误的 pid；随后尽力预启动（失败只记日志，health 标红）
+    if let Some(pid) = state.driver.reconcile_startup(&state.audit).await {
+        tracing::warn!(pid, "legacy chromedriver from previous run closed");
+    }
+    let driver_settings = bossagent_backend::browser::driver::settings(&state).await;
+    if let Err(e) = state.driver.ensure_started(&driver_settings).await {
+        tracing::warn!(error = %e, "chromedriver not started at startup; page channel unavailable until it is");
     }
 
     // 启动即为当前方向拉起 Pi（无方向 → Idle；失败 → Crashed 状态经 pi.state 广播，不阻断服务）
@@ -157,6 +186,10 @@ async fn main() -> anyhow::Result<()> {
     let closed = bossagent_backend::browser::cdp::shutdown_all(&state).await;
     if !closed.is_empty() {
         tracing::info!(pids = ?closed.iter().map(|c| c.pid).collect::<Vec<_>>(), "chrome instances closed");
+    }
+    // 结束本应用拉起的 chromedriver（沿用的外部实例不动，ARCH §9.7）
+    if let Some(pid) = state.driver.shutdown().await {
+        tracing::info!(pid, "chromedriver stopped");
     }
     pid_file.release();
     flush_and_exit(state, log_guard).await

@@ -21,7 +21,7 @@ pub async fn get_health(State(state): State<AppState>) -> Result<Json<Value>, Ap
         "pi": pi_health(&state).await,
         "sidecar": state.sidecar.read().await.diagnostics(),
         "chrome": chrome_health(&state).await,
-        "chromedriver": null,
+        "chromedriver": serde_json::to_value(state.driver.health().await).unwrap_or(Value::Null),
         "breaker": state.breaker.snapshot(),
         "env": env.summary(),
     })))
@@ -38,6 +38,7 @@ async fn pi_health(state: &AppState) -> Value {
 
 /// Chrome 组件：CDP 端口上有实例时为 `{port, reachable, browser, pid, project_id, registered}`，
 /// 端口空闲为 `null`。探测走 2 s 缓存（`AppState::cdp_probe`）；`project_id` / `registered` 只在登记 pid 与监听者一致时成立。
+/// `chromedriver` 段为 `browser::driver::DriverHealth`（`{running, pid, port, version, owned, error?}`）。
 async fn chrome_health(state: &AppState) -> Value {
     let port = cdp::cdp_port(state).await;
     let probe = state.cdp_probe.get(&state.http, port).await;

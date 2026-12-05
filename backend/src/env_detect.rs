@@ -1,19 +1,25 @@
-//! 环境检测：Node ≥ 22.19 · Pi 1.6.x · Python ≥ 3.10 · Chrome 桌面版（ARCH §5.1 `env_detect`、§14.1）。
+//! 环境检测：Node ≥ 22.19 · Pi 1.6.x · Python ≥ 3.10 · Chrome 桌面版 · ChromeDriver（ARCH §5.1 `env_detect`、§14.1、§9.7）。
 //!
-//! 检测会同步执行子进程，调用方须经 `spawn_blocking`。ChromeDriver 在 M4 加入。
+//! 检测会同步执行子进程，调用方须经 `spawn_blocking`。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
 
 use crate::agent::locate;
+use crate::browser::driver;
 use crate::process;
 
 pub const NODE_MIN: (u32, u32) = (22, 19);
 pub const PYTHON_MIN: (u32, u32) = (3, 10);
 /// Chrome 缺失时的指引（AC-09-1）。
 pub const CHROME_HINT: &str = "未找到 Chrome，请安装 Chrome 桌面版：https://www.google.com/chrome/";
+/// 找到 ChromeDriver 但读不到版本时的指引。
+pub const CHROMEDRIVER_VERSION_HINT: &str = "ChromeDriver 已找到但读不到版本，请确认它是与 Chrome 大版本一致的 Chrome for Testing 版本";
+/// `chromedriver --version` 的执行上限。
+const DRIVER_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolReport {
@@ -34,6 +40,8 @@ pub struct EnvReport {
     pub pi: ToolReport,
     pub python: ToolReport,
     pub chrome: ToolReport,
+    /// M4：页面通道依赖的 ChromeDriver（设置 `chromedriver.path` → `<HOME>/driver` → PATH；大版本须与 Chrome 一致）。
+    pub chromedriver: ToolReport,
     pub all_ok: bool,
 }
 
@@ -45,6 +53,7 @@ impl EnvReport {
             "pi": self.pi.version,
             "python": self.python.version,
             "chrome": self.chrome.version,
+            "chromedriver": self.chromedriver.version,
         })
     }
 }
@@ -72,19 +81,22 @@ fn with_hint(mut report: ToolReport, hint: String) -> ToolReport {
     report
 }
 
-/// 执行全部检测。`pi_package_dir` 来自设置项 `pi.package_dir`（可为空）。
-pub fn detect(pi_package_dir: Option<&str>) -> EnvReport {
+/// 执行全部检测。`pi_package_dir` 来自设置项 `pi.package_dir`、`chromedriver_path` 来自 `chromedriver.path`（均可为空）；
+/// `home` 为 `<HOME>`（ChromeDriver 的自动定位目录）。
+pub fn detect(pi_package_dir: Option<&str>, chromedriver_path: Option<&str>, home: &Path) -> EnvReport {
     let node = detect_node();
     let pi = detect_pi(pi_package_dir);
     let python = detect_python();
     let chrome = detect_chrome();
-    let all_ok = [&node, &pi, &python, &chrome].iter().all(|r| r.found && r.hint.is_none());
+    let chromedriver = detect_chromedriver(chromedriver_path, home, chrome.version.as_deref());
+    let all_ok = [&node, &pi, &python, &chrome, &chromedriver].iter().all(|r| r.found && r.hint.is_none());
     EnvReport {
         checked_at: crate::util::now_iso(),
         node,
         pi,
         python,
         chrome,
+        chromedriver,
         all_ok,
     }
 }
@@ -128,7 +140,8 @@ fn detect_pi(override_dir: Option<&str>) -> ToolReport {
     }
 }
 
-fn detect_python() -> ToolReport {
+/// 只检测 Python（sidecar 相关测试定位解释器用；其余组件走 [`detect`]）。
+pub fn detect_python() -> ToolReport {
     // `python --version` 在不同版本 / 平台上可能输出到 stdout 或 stderr；商店别名退出码非零，已被过滤。
     let found = ["python", "python3"].iter().find_map(|cmd| {
         let output = std::process::Command::new(cmd).arg("--version").output().ok().filter(|o| o.status.success())?;
@@ -173,6 +186,50 @@ fn chrome_report(path: Option<&Path>, version: impl FnOnce(&Path) -> Option<Stri
         },
         None => missing(CHROME_HINT),
     }
+}
+
+/// ChromeDriver：定位规则同 [`driver::resolve_path`]（设置 → `<HOME>/driver` → PATH），`--version` 的大版本须与 Chrome 一致。
+/// 找不到时直接用定位给出的指引作为 hint。
+fn detect_chromedriver(settings_path: Option<&str>, home: &Path, chrome_version: Option<&str>) -> ToolReport {
+    let chrome_major = chrome_version.and_then(parse_version_parts).map(|parts| parts.0);
+    chromedriver_report(driver::resolve_path(home, settings_path).map(|(path, _)| path), driver_file_version, chrome_major)
+}
+
+/// 由定位结果与版本生成报告：找不到 → 定位给出的指引；读不到版本 → [`CHROMEDRIVER_VERSION_HINT`]；
+/// 大版本与 Chrome 不一致 → 指引（仍算 found）。
+fn chromedriver_report(
+    path: Result<PathBuf, String>,
+    version: impl FnOnce(&Path) -> Option<String>,
+    chrome_major: Option<u32>,
+) -> ToolReport {
+    match path {
+        Ok(path) => {
+            let found = ToolReport {
+                found: true,
+                version: None,
+                path: Some(path.display().to_string()),
+                hint: None,
+            };
+            let Some(version) = version(&path) else {
+                return with_hint(found, CHROMEDRIVER_VERSION_HINT.to_owned());
+            };
+            let report = ToolReport { version: Some(version.clone()), ..found };
+            match (chrome_major, driver::major_of(&version)) {
+                (Some(chrome), Some(driver_major)) if chrome != driver_major => with_hint(
+                    report,
+                    format!("ChromeDriver {version} 与 Chrome 大版本 {chrome} 不一致，请下载 Chrome {chrome} 对应的 Chrome for Testing ChromeDriver"),
+                ),
+                _ => report,
+            }
+        }
+        Err(hint) => missing(hint),
+    }
+}
+
+/// `chromedriver --version` → 版本号（`ChromeDriver 130.0.6723.70 (…) `）。
+fn driver_file_version(path: &Path) -> Option<String> {
+    let text = process::run_text(process::hidden(&path.display().to_string()).arg("--version"), DRIVER_VERSION_TIMEOUT)?;
+    driver::parse_driver_version(&text)
 }
 
 /// `chrome.exe` 路径：注册表 `App Paths\chrome.exe`（HKLM / HKCU）→ `%LOCALAPPDATA%` → Program Files / Program Files (x86)。
@@ -291,10 +348,40 @@ mod tests {
 
     #[test]
     fn detect_runs_on_this_machine() {
-        let report = detect(None);
+        // ChromeDriver 以临时目录为 `<HOME>`：只可能经 PATH 命中，不读用户真实的 `<HOME>/driver`
+        let home = tempfile::tempdir().unwrap();
+        let report = detect(None, None, home.path());
         eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
         assert!(report.node.found, "测试机需要 node");
         assert_eq!(report.summary()["chrome"], json!(report.chrome.version));
+        assert_eq!(report.summary()["chromedriver"], json!(report.chromedriver.version));
+        assert_eq!(report.all_ok, [&report.node, &report.pi, &report.python, &report.chrome, &report.chromedriver].iter().all(|r| r.found && r.hint.is_none()));
+        // 没有 chromedriver（临时 HOME、PATH 上也没有）→ 未找到且指引提到 Chrome for Testing
+        if !report.chromedriver.found {
+            assert!(report.chromedriver.hint.as_deref().is_some_and(|h| h.contains("Chrome for Testing")), "{:?}", report.chromedriver.hint);
+        }
+    }
+
+    #[test]
+    fn chromedriver_report_missing_unversioned_and_major_mismatch() {
+        let missing = chromedriver_report(Err("未找到 chromedriver.exe：请下载…".to_owned()), |_| unreachable!("无路径不读版本"), Some(130));
+        assert!(!missing.found && missing.path.is_none());
+        assert_eq!(missing.hint.as_deref(), Some("未找到 chromedriver.exe：请下载…"));
+
+        let path = Path::new(r"C:\home\driver\chromedriver.exe");
+        // 找到但读不到版本：仍算 found，带指引
+        let unknown = chromedriver_report(Ok(path.to_path_buf()), |_| None, Some(130));
+        assert!(unknown.found && unknown.version.is_none() && unknown.path.as_deref().is_some());
+        assert_eq!(unknown.hint.as_deref(), Some(CHROMEDRIVER_VERSION_HINT));
+
+        // 大版本与 Chrome 不一致 → 指引；一致或 Chrome 版本未知 → 无指引
+        let mismatch = chromedriver_report(Ok(path.to_path_buf()), |_| Some("131.0.6778.204".to_owned()), Some(130));
+        assert_eq!(mismatch.version.as_deref(), Some("131.0.6778.204"));
+        assert!(mismatch.hint.as_deref().is_some_and(|h| h.contains("131.0.6778.204") && h.contains("130")), "{:?}", mismatch.hint);
+        let matched = chromedriver_report(Ok(path.to_path_buf()), |_| Some("130.0.6723.70".to_owned()), Some(130));
+        assert!(matched.found && matched.hint.is_none());
+        let no_chrome = chromedriver_report(Ok(path.to_path_buf()), |_| Some("131.0.6778.204".to_owned()), None);
+        assert!(no_chrome.hint.is_none());
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod audit;
 pub mod candidates;
 pub mod confirmations;
 pub mod conversations;
+pub mod dev;
 pub mod env;
 pub mod health;
 pub mod jobs;

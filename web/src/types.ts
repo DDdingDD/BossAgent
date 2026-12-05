@@ -275,6 +275,8 @@ export interface EnvReport {
   pi: EnvToolReport;
   python: EnvToolReport;
   chrome: EnvToolReport;
+  /** M4：页面通道依赖的 ChromeDriver（设置 `chromedriver.path` → `<HOME>/driver` → PATH；大版本须与 Chrome 一致）。 */
+  chromedriver: EnvToolReport;
   all_ok: boolean;
 }
 
@@ -291,15 +293,58 @@ export interface ChromeHealth {
   registered: boolean;
 }
 
+/** ChromeDriver 进程（M4，ARCH §9.7）：由本应用启停；`owned=false` 为启动时沿用的外部实例。 */
+export interface ChromedriverHealth {
+  running: boolean;
+  pid: number | null;
+  port: number | null;
+  version: string | null;
+  owned: boolean;
+  /** 最近一次启动失败的原因。 */
+  error?: string;
+}
+
 export interface HealthResponse {
   db: 'ok' | 'error';
   pi: { status: PiStatus; model: string | null; pid: number | null; version: string | null; protocol_errors: number };
   sidecar: { running: boolean; pid: number | null; started_at: string | null; exit: unknown; protocol_errors: number; stderr_tail: string[] };
   chrome: ChromeHealth | null;
-  chromedriver: null;
+  chromedriver: ChromedriverHealth;
   /** 平台写熔断镜像（`task.snapshot.breaker` 同一形态）；重启不会自动解除。 */
   breaker: BreakerSnapshot;
-  env: { node: string | null; pi: string | null; python: string | null; chrome: string | null };
+  env: { node: string | null; pi: string | null; python: string | null; chrome: string | null; chromedriver: string | null };
+}
+
+/* ---------- 只读页面探针（M4 开发期，ARCH §9.7）：路由仅开发构建注册 ---------- */
+
+export type ProbeFlow = 'greet' | 'message' | 'exchange';
+
+/** 一步的结果；`data` 为页面脚本返回的诊断数据（候选选择器命中数、对齐标志、URL），主动跳过的步骤带 `data.skipped`。 */
+export interface PageProbeStep {
+  step: string;
+  ok: boolean;
+  /** `错误码：消息`。 */
+  error?: string;
+  data?: Record<string, unknown>;
+  ms: number;
+}
+
+/** 探针报告：不含 Cookie 与消息正文（会话文本只上报长度）。 */
+export interface PageProbeReport {
+  flow: ProbeFlow;
+  project_id: number;
+  job_id: number;
+  job_title: string;
+  company: string;
+  city: string;
+  steps: PageProbeStep[];
+  ok: boolean;
+  /** 实际发生的点击次数（只可能是岗位卡片）。 */
+  clicks: number;
+  open_detail: boolean;
+  started_at: string;
+  finished_at: string;
+  chromedriver: ChromedriverHealth;
 }
 
 export interface AgentDiagnostics {
