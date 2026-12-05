@@ -30,20 +30,26 @@ pub const DRAFT: &str = "draft";
 pub const REVIEWED: &str = "reviewed";
 
 /// 一条 JD 要求：`text` 是 Agent 的概括，`quote` 是 JD 原文（可为空；非空时服务端核对逐字出现）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 字段说明同时进入工具参数 schema，面向 Agent。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct JdRequirement {
+    /// 要求的概括（≤ 500 字，非空）
     pub text: String,
+    /// JD 原文（≤ 500 字，逐字照抄）；可为空，非空时必须逐字出现在岗位 JD 里
     #[serde(default)]
     pub quote: String,
 }
 
 /// JD 拆解（硬性 / 优先 / 加分）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct JdRequirements {
+    /// 硬性要求（≤ 20 条）
     #[serde(default)]
     pub required: Vec<JdRequirement>,
+    /// 优先条件（≤ 20 条）
     #[serde(default)]
     pub preferred: Vec<JdRequirement>,
+    /// 加分项（≤ 20 条）
     #[serde(default)]
     pub nice_to_have: Vec<JdRequirement>,
 }

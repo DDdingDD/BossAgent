@@ -1,11 +1,11 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 18（读 / 写注解、`confirmation_id` 可选、岗位读工具与任务状态工具的参数 schema）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 23（读 / 写注解、`confirmation_id` 可选、岗位读工具与任务状态工具的参数 schema）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
 //! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` / `start_collection` /
 //! `get_task_status` / `stop_collection` 的闭环见 `mcp_collection.rs`，`search_jobs` / `get_job` 与 REST 的对照见 `mcp_jobs.rs`，
-//! 简历与档案工具的闭环见 `mcp_profile.rs`，候选与评估工具的闭环见 `mcp_candidates.rs`。
+//! 简历与档案工具的闭环见 `mcp_profile.rs`，候选与评估工具的闭环见 `mcp_candidates.rs`，建议草案与定制简历工具的闭环见 `mcp_resumes.rs`。
 
 mod common;
 
@@ -48,7 +48,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 18);
+    assert_eq!(listed.tools.len(), 23);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -320,6 +320,118 @@ async fn tools_catalogue_and_scope_rules() {
         assert_eq!(assessment["properties"][key]["items"]["type"], json!("string"), "field {key}");
     }
 
+    // 读工具 `get_resume_suggestions`：`suggestion_id` / `job_id` 二选一由工具校验（都没有 / 都给 → 400），全部可选
+    let get_resume_suggestions = by_name("get_resume_suggestions");
+    let annotations = get_resume_suggestions.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("读取建议草案"));
+    assert!(get_resume_suggestions.description.as_deref().unwrap().contains("S<n>"));
+    let schema = &get_resume_suggestions.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3, "{}", schema["properties"]);
+    for key in ["project_id", "suggestion_id", "job_id"] {
+        assert_eq!(schema["properties"][key]["type"], json!(["integer", "null"]), "property {key}");
+    }
+
+    // 读工具 `list_tailored_resumes` / `get_tailored_resume`：后者 `resume_id` 必填；外部 token 可指定 project_id
+    let list_tailored_resumes = by_name("list_tailored_resumes");
+    let annotations = list_tailored_resumes.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("定制简历列表"));
+    let schema = &list_tailored_resumes.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 2, "{}", schema["properties"]);
+    for key in ["project_id", "job_id"] {
+        assert_eq!(schema["properties"][key]["type"], json!(["integer", "null"]), "property {key}");
+    }
+    let get_tailored_resume = by_name("get_tailored_resume");
+    let annotations = get_tailored_resume.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("读取定制简历"));
+    let schema = &get_tailored_resume.input_schema;
+    assert_eq!(schema["required"], json!(["resume_id"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 2, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["resume_id"]["type"], json!("integer"));
+
+    // 写工具 `save_resume_suggestions`：`job_id` / `items` 必填，`jd_requirements` 与 confirmation_id 可选；非破坏性（只写草案，审阅在界面）
+    let save_resume_suggestions = by_name("save_resume_suggestions");
+    let annotations = save_resume_suggestions.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("保存建议草案"));
+    assert!(save_resume_suggestions.description.as_deref().unwrap().contains("confirmation_id"));
+    let schema = &save_resume_suggestions.input_schema;
+    let mut required: Vec<&str> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    required.sort();
+    assert_eq!(required, ["items", "job_id"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 4, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+    let deref = |v: &Value| -> Value {
+        let name = v["$ref"].as_str().unwrap().trim_start_matches("#/$defs/").to_owned();
+        schema["$defs"][name.as_str()].clone()
+    };
+    // `items[]`：action / suggestion / risk 必填，original / jd_quote / profile_item_ids 缺省为空；字段说明进 schema
+    let items = &schema["properties"]["items"];
+    assert_eq!(items["type"], json!("array"), "{items}");
+    let item = deref(&items["items"]);
+    let mut required: Vec<&str> = item["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    required.sort();
+    assert_eq!(required, ["action", "risk", "suggestion"]);
+    assert_eq!(item["properties"].as_object().unwrap().len(), 6, "{}", item["properties"]);
+    assert_eq!(item["properties"]["profile_item_ids"]["type"], json!("array"));
+    assert_eq!(item["properties"]["profile_item_ids"]["items"]["type"], json!("integer"));
+    assert!(item["properties"]["risk"]["description"].as_str().unwrap().contains("safe"), "参数说明进 schema");
+    // `jd_requirements`：可选对象（或 null），三档各是 {text, quote?} 数组
+    let jd_requirements = &schema["properties"]["jd_requirements"];
+    assert_eq!(jd_requirements["anyOf"][1]["type"], json!("null"), "{jd_requirements}");
+    let jd = deref(&jd_requirements["anyOf"][0]);
+    for key in ["required", "preferred", "nice_to_have"] {
+        assert_eq!(jd["properties"][key]["type"], json!("array"), "jd_requirements.{key}");
+    }
+    assert_eq!(jd["properties"].as_object().unwrap().len(), 3, "{}", jd["properties"]);
+    let requirement = deref(&jd["properties"]["required"]["items"]);
+    assert_eq!(requirement["required"], json!(["text"]));
+    assert_eq!(requirement["properties"].as_object().unwrap().len(), 2, "{}", requirement["properties"]);
+    assert!(requirement["properties"].get("quote").is_some_and(Value::is_object));
+
+    // 写工具 `save_tailored_resume`：job_id / suggestion_id / suggestion_revision / content_blocks 必填，expected_revision 与 confirmation_id 可选；非破坏性
+    let save_tailored_resume = by_name("save_tailored_resume");
+    let annotations = save_tailored_resume.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("保存定制简历"));
+    assert!(save_tailored_resume.description.as_deref().unwrap().contains("confirmation_id"));
+    assert!(save_tailored_resume.description.as_deref().unwrap().contains("expected_revision"));
+    let schema = &save_tailored_resume.input_schema;
+    let mut required: Vec<&str> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    required.sort();
+    assert_eq!(required, ["content_blocks", "job_id", "suggestion_id", "suggestion_revision"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 6, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["suggestion_revision"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["expected_revision"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+    // `content_blocks[]`：block_id / kind / text 必填，profile_item_ids 缺省为空，suggestion_item_id 可选（服务端不接收 content_hash）
+    let deref = |v: &Value| -> Value {
+        let name = v["$ref"].as_str().unwrap().trim_start_matches("#/$defs/").to_owned();
+        schema["$defs"][name.as_str()].clone()
+    };
+    let blocks = &schema["properties"]["content_blocks"];
+    assert_eq!(blocks["type"], json!("array"), "{blocks}");
+    let block = deref(&blocks["items"]);
+    let mut required: Vec<&str> = block["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    required.sort();
+    assert_eq!(required, ["block_id", "kind", "text"]);
+    assert_eq!(block["properties"].as_object().unwrap().len(), 5, "{}", block["properties"]);
+    assert_eq!(block["properties"]["profile_item_ids"]["items"]["type"], json!("integer"));
+    assert_eq!(block["properties"]["suggestion_item_id"]["type"], json!(["integer", "null"]));
+    assert!(block["properties"].get("content_hash").is_none(), "content_hash 由服务端计算");
+    assert!(block["properties"]["kind"]["description"].as_str().unwrap().contains("heading"), "参数说明进 schema");
+
     // 成功信封：structuredContent 与 content[0].text 相同
     let (is_error, env, text) = call(&client, "list_projects", json!({})).await;
     assert_eq!(is_error, Some(false));
@@ -370,10 +482,15 @@ async fn tools_catalogue_and_scope_rules() {
     let (is_error, env, _) = call(&client, "get_login_state", json!({ "project_id": 1 })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
 
-    // 写工具 `start_collection` / `stop_collection` 同样对外部 token 关闭；`get_task_status` 遵守读规则：
+    // 写工具 `start_collection` / `stop_collection` 与建议 / 定制简历写工具同样对外部 token 关闭；`get_task_status` 遵守读规则：
     // 外部 token 必须显式 project_id；Pi 方向 token 缺省任务 → task null；lines 越界 → VALIDATION
-    for tool in ["start_collection", "stop_collection"] {
-        let (is_error, env, _) = call(&ext, tool, json!({})).await;
+    for (tool, args) in [
+        ("start_collection", json!({})),
+        ("stop_collection", json!({})),
+        ("save_resume_suggestions", json!({ "job_id": 1, "items": [] })),
+        ("save_tailored_resume", json!({ "job_id": 1, "suggestion_id": 1, "suggestion_revision": 1, "content_blocks": [] })),
+    ] {
+        let (is_error, env, _) = call(&ext, tool, args).await;
         assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")), "{tool}");
     }
     let (is_error, env, _) = call(&ext, "get_task_status", json!({})).await;

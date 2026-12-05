@@ -106,16 +106,23 @@ impl EvidenceLookup for DbLookup<'_> {
 }
 
 /// 建议条目入参（MCP `save_resume_suggestions` 的一项）；取值是否合法由 [`validate_suggestion_items`] 把关。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// 字段说明同时进入工具参数 schema，面向 Agent。
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 pub struct SuggestionItemInput {
+    /// 类型：rewrite（改写）/ emphasize（强调）/ add（补充）/ needs_confirmation（待确认）
     pub action: String,
+    /// 简历原文片段（≤ 1000 字）；add / needs_confirmation 可省略
     #[serde(default)]
     pub original: String,
+    /// 建议文本（≤ 2000 字，非空）
     pub suggestion: String,
+    /// 对应的 JD 原文（≤ 500 字，逐字照抄）；非空时必须逐字出现在岗位 JD 里
     #[serde(default)]
     pub jd_quote: String,
+    /// 绑定的已确认档案项 id（get_profile 返回的 ref 里的数字，≤ 20 个）；risk=safe 时至少 1 个
     #[serde(default)]
     pub profile_item_ids: Vec<i64>,
+    /// 风险：safe（有已确认档案支撑）/ needs_confirmation（需用户确认）/ avoid（用户无法满足，不得进正文）
     pub risk: String,
 }
 
