@@ -1,7 +1,7 @@
 # MQTT 可行性 Spike（求职者侧发消息）
 
 > **状态** 待运行——脚本与单元测试已就位，真实登录态的运行与 §5 结果记录由人工完成 · **日期** 2026-12-04 · **依据** ARCH ADR-011（v0.3 评审修订）、ARCH §16 首行风险 · **范围** M1 S9.2（实施计划 D4，time-box 1–2 天） · **去向** 结论回写 ADR-011 修订 + ARCH §16 该行关闭（S9.3）
-> **代码** `backend/tests/mqtt_spike.rs`（`#[ignore]`；协议 / 解析 / 握手 / 帧读写的单元测试随常规 `cargo test` 运行）。仅测试依赖 `tokio-rustls`（ring）+ `webpki-roots`，生产依赖不变。
+> **代码** `backend/tests/mqtt_spike.rs`（`#[ignore]`；解析 / 输入校验的单元测试随常规 `cargo test` 运行）。**M4 起传输层已是生产代码**：握手 / 帧读写 `zhipin::ws`、MQTT / Protobuf 编解码 `zhipin::protocol`、握手形态与 CONNECT / PUBLISH `zhipin::mqtt`（报文字节与 tungstenite 互通的单元测试在这三个模块里）；spike 只剩 HTTPS 读、逐个形态报告、发送后的历史核验。`tokio-rustls`（ring）+ `webpki-roots` 随之进入生产依赖（ADR-029）。
 
 ## 1. 背景与要回答的问题
 
@@ -63,11 +63,12 @@ B 的变体顺序：① `mqtt, <wt2>` + 用户名 `<token>|0`（Python 求职者
   - `code 37`（以及 9 / 36）= 风控 / 挑战，**不求解**，按 §6 处理；HTTP 302 到 `security-check` 同理；
   - `判定：…` 是生产代码对该响应的判定，即 M4 实际会看到的错误。
 - `SPIKE[A·…] N. 公司 · 职位 · encryptJobId x***（L 字符） · uid K 位数字 · friendSource S` —— 会话列表，序号即 `BOSSAGENT_SPIKE_TO_INDEX`。
-- `SPIKE[B] 变体：…` → `HTTP 101 · 响应头 […] · 回显子协议 mqtt|x***（L 字符）|无` → `CONNACK rc <n>（T ms）`
-  - `rc 0` 连通；`1` 协议版本不接受；`2` client id 被拒；`3` 服务端不可用；`4` 用户名 / 密码错误；`5` 未授权。非 101 的 HTTP 状态 = 握手被拒；`等待 CONNACK 超时` = 10 s 内无回应。
-  - `回显子协议`：客户端请求了子协议而服务端 101 响应没带 `Sec-WebSocket-Protocol` 时，tungstenite 会以 `NoSubProtocol` 失败——这是本 spike 手写 WebSocket 客户端的原因。结果为 `无` → M4 不能直接用 `tokio-tungstenite::connect_async`（需自定义握手或沿用这里的客户端）；为 `mqtt` → 可直接用。
-- `SPIKE[B] 连通形态：…` —— 第一个拿到 CONNACK 0 的变体，即 M4 实现形态。
-- `SPIKE[C] PUBLISH chat：负载 N 字节 · packet id 1 · message_id …` → `收到 PUBACK（… ms）` → `第 k 次拉取历史：核验到精确外发文本`。没有 PUBACK 或历史里一直没有该文本都会如实记录。
+- `SPIKE[B] 形态 <n>：<形态说明> → <结果>`，每个形态一行，拿到 CONNACK 0 即停
+  - 成功：`HTTP 101 · 响应头 […] · 回显子协议 mqtt|x***（L 字符）|无`
+  - 失败：生产 `MqttError` 的文本——`MQTT CONNACK 拒绝（rc <n>）`（`1` 协议版本不接受；`2` client id 被拒；`3` 服务端不可用；`4` 用户名 / 密码错误；`5` 未授权）/ `MQTT 等待 CONNACK超时`（10 s 内无回应）/ `MQTT WebSocket 握手未返回 101（HTTP <s>）` = 握手被拒 / `MQTT 建连失败：…` = TCP / TLS 层未连通。101 之后的失败（CONNACK 被拒 / 超时）会在后面追加 ` · 响应头 […] · 回显子协议 …`，握手被拒的没有。
+  - `回显子协议`：生产客户端 `zhipin::ws` 不依赖服务端回显 `Sec-WebSocket-Protocol`（tungstenite 的 `connect_async` 在不回显时会以 `NoSubProtocol` 失败，所以不用它，ADR-029）。这里只记录事实，供 ADR-011 修订参考。
+- `SPIKE[B] 连通形态 <n>：<形态说明>` —— 第一个拿到 CONNACK 0 的形态；生产客户端会把它缓存在进程内，下次先试它。
+- `SPIKE[C] PUBLISH chat → 收到 packet id 一致的 PUBACK（… ms）| 平台明确拒绝（业务码 <n>）| 没有拿到可判定的 PUBACK；继续用历史核验（… ms）` → `第 k 次拉取历史：核验到精确外发文本 | N 条消息，没有精确外发文本 | 失败：…`。没有 PUBACK 或历史里一直没有该文本都会如实记录。
 - `SPIKE[结论] go | 连通可行（未发送） | 部分 | no-go`，判定规则见 §6。
 
 ## 5. 结果记录（待运行后填写）
@@ -99,5 +100,5 @@ B 的变体顺序：① `mqtt, <wt2>` + 用户名 `<token>|0`（Python 求职者
 
 ## 7. 后续
 
-- S9.3：填写 §5，把结论写成 ADR-011 修订并关闭 ARCH §16「MQTT 连通性」风险行；若 `回显子协议 无`，在 ARCH §2 / §7.12 注明 M4 不能直接用 `tokio-tungstenite::connect_async`。
-- M4 `zhipin::mqtt`（ARCH §5）：按 `连通形态` 实现，复用本文件的报文编码（单元测试已钉住字节），历史核验走 `ZhipinClient`。
+- 待人工运行后：填写 §5，把结论写成 ADR-011 修订并关闭 ARCH §16「MQTT 连通性」风险行；若所有形态都拿不到 CONNACK 0，按 §6 把 M4 的 `send_message` 默认通道改为 `page`（PRD 约定）。
+- M4 `zhipin::mqtt` 已落地（ARCH §5，ADR-029）：四种形态逐个尝试并缓存首个可用形态，所以 spike 的 `连通形态` 只用于校准认知与 ADR 记录，不需要改实现；历史核验走 `zhipin::history`。
