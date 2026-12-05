@@ -7,5 +7,6 @@ pub mod profile;
 pub mod projects;
 pub mod resumes;
 pub mod sessions;
+pub mod suggestions;
 pub mod settings;
 pub mod tasks;
