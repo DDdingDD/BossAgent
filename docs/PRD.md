@@ -1,6 +1,6 @@
 # BossAgent 需求文档（PRD）
 
-> **版本** v0.11（草案） · **日期** 2026-12-05 · **状态** 待评审 · **作者** dxy
+> **版本** v0.12（草案） · **日期** 2026-12-05 · **状态** 待评审 · **作者** dxy
 > **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
 
 ---
@@ -28,12 +28,12 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.11（草案） |
+| 文档版本 | v0.12（草案） |
 | 日期 | 2026-12-05 |
 | 状态 | 待评审 |
 | 作者 | dxy |
 | 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/rpc-commands.md`、`docs/json.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示；v0.10 登录体验修订：桌面端默认在隔离的应用内窗口完成 BOSS 官方扫码，主进程直传白名单 Cookie，临时 headless Chrome 播种方向 profile 以保留重启免登录；外部 Chrome 与 MCP 登录保留为备用，补充 Cookie 边界、取消 / 超时与临时实例清理验收口径；v0.11 M2 实现回写（实现细节见架构文档 v0.10 与 ADR-026 / ADR-027）：新增独立写工具 `save_job_assessments`（匹配分析持久化，F-05-04），工具总数 31 → 32 = 16 读 + 16 写；`upsert_profile_items` 只接受简历来源，入参改为 `resume_id` + `items[]{kind,label,detail,proficiency?,source_quote}`，`source_ref`（简历版本 + 原文字节区间）由服务端按 `source_quote` 在原文定位生成，定位不到的项逐条拒绝、其余照常写入；`get_profile` 只返回已确认项并给每项 `ref`（`[P-<id>]`），评估引用由服务端校验；`confirm_profile_items` 入参改为 `ids`；`set_candidate_status` 改为一次一个岗位（`job_id` + `status` + `note?`）；新增 `GET /api/candidates` 与 `GET /api/profile/summary`；上传成功且 Agent 就绪时由界面自动发起 `resume-match` 解析；加密 / 损坏文件 422 且不入库，扫描件标记 `needs_ocr`；解析库定为 `pdf-extract` + `docx-rs` + `encoding_rs`（§6.6）；档案变更后的全库重评由去抖调度器执行；关闭开放问题 4、5（评估已持久化、不影响排序）；AC-07-x 随 M3 |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示；v0.10 登录体验修订：桌面端默认在隔离的应用内窗口完成 BOSS 官方扫码，主进程直传白名单 Cookie，临时 headless Chrome 播种方向 profile 以保留重启免登录；外部 Chrome 与 MCP 登录保留为备用，补充 Cookie 边界、取消 / 超时与临时实例清理验收口径；v0.11 M2 实现回写（实现细节见架构文档 v0.10 与 ADR-026 / ADR-027）：新增独立写工具 `save_job_assessments`（匹配分析持久化，F-05-04），工具总数 31 → 32 = 16 读 + 16 写；`upsert_profile_items` 只接受简历来源，入参改为 `resume_id` + `items[]{kind,label,detail,proficiency?,source_quote}`，`source_ref`（简历版本 + 原文字节区间）由服务端按 `source_quote` 在原文定位生成，定位不到的项逐条拒绝、其余照常写入；`get_profile` 只返回已确认项并给每项 `ref`（`[P-<id>]`），评估引用由服务端校验；`confirm_profile_items` 入参改为 `ids`；`set_candidate_status` 改为一次一个岗位（`job_id` + `status` + `note?`）；新增 `GET /api/candidates` 与 `GET /api/profile/summary`；上传成功且 Agent 就绪时由界面自动发起 `resume-match` 解析；加密 / 损坏文件 422 且不入库，扫描件标记 `needs_ocr`；解析库定为 `pdf-extract` + `docx-rs` + `encoding_rs`（§6.6）；档案变更后的全库重评由去抖调度器执行；关闭开放问题 4、5（评估已持久化、不影响排序）；AC-07-x 随 M3；v0.12 M3 实现回写（实现细节见架构文档 v0.11 与 ADR-028）：MCP 新增 5 个工具（读 `get_resume_suggestions` / `list_tailored_resumes` / `get_tailored_resume`，写 `save_resume_suggestions` / `save_tailored_resume`），当期共注册 23 个；`get_resume_suggestions` 可按 `suggestion_id` 或 `job_id` 读取（该岗位没有草案时返回 `null`）；`save_resume_suggestions` 增加可选 `jd_requirements`（硬性 / 优先 / 加分，每条 `text` + 可选逐字 `quote`），JD 引用非空时须逐字出现在岗位 JD 中；每个岗位只保留一份建议草案，重新保存即 `revision + 1` 并清空审阅层；`save_tailored_resume` 在该岗位已有定制简历时必须带 `expected_revision`，所依据的建议必须已 `reviewed`；审阅决定整单原子写入，编辑建议文本后该条必须重新绑定档案项（rebind）才能接受，`avoid` 不可批准；界面编辑保存时与上一版完全相同的内容块豁免校验（证据已冻结），其余块严格校验；新增 REST `GET /api/suggestions`、`GET /api/suggestions/:id`、`PUT /api/suggestions/:id/decisions`、`POST /api/suggestions/:id/items/:item_id/rebind`、`GET /api/jobs/:id/suggestions`、`GET /api/tailored`、`GET /api/tailored/:id`、`PUT /api/tailored/:id`；岗位详情 `related.resumes` 带出定制简历摘要；F-04-08 固定岗位随 M3 实现（消息末尾追加 `[岗位 #id] 公司 · 职位 · 城市 · 薪资`，同时传 `pinned_job_id`，岗位不属于 Agent 当前方向 → 404 且不下发）；对话确认项的「我确认这段经历属实」入口随 M3；PDF / DOCX 导出与 F-07-06 仍为 P1；AC-03-2 / AC-03-3 / AC-07-1 ~ AC-07-8 已有自动化覆盖，真实模型端到端待人工验收 |
 
 ### 0.1 目的与范围
 
@@ -192,12 +192,12 @@ flowchart LR
 4. 用户："把前 3 个加入候选。" → Agent 对每个岗位分别调用 `set_candidate_status`（一次一个岗位，每个岗位一张确认卡片；首次调用返回 `pending` 预览）→ 确认卡片 → 用户点"同意"，UI 经运行时鉴权的 REST approve 将票据置为 `approved` 并通知 Agent → Agent 以相同参数与 `confirmation_id` 重放，服务端校验后消费票据 → 岗位库中状态更新。用户点"拒绝"时 UI 调 REST reject，票据立即变为 `rejected`，Agent 不得重放。
 
 **场景 B · 投递前准备**
-1. 岗位详情抽屉 → "与 Agent 讨论" → 右侧上下文面板固定该岗位。
+1. 岗位详情抽屉 → "与 Agent 讨论"（或"生成定制简历"）→ 对话页固定该岗位：输入框上方显示固定条（可移除），此后每条消息末尾自动附带岗位引用行（M3 实现）。
 2. 用户："帮我针对这个岗位完善简历。" → 触发 `tailor-resume` skill。
-3. Agent 读取 JD（`get_job`）与档案（`get_profile`），生成建议草案（S1–S9），调用 `save_resume_suggestions`（需确认，仅保存草案）；服务端分配并返回该版本内稳定的 `suggestion_item_id` 后进入"简历 → 建议审阅"页，其中 S5 标记"待确认"。
+3. Agent 读取 JD（`get_job`）与档案（`get_profile`），生成建议草案（S1–S9），调用 `save_resume_suggestions`（需确认，仅保存草案）；服务端分配并返回该版本内稳定的 `suggestion_item_id`。保存成功后，用户正在对话页时界面自动切到"简历 → 建议审阅"页（否则确认卡片提供「去审阅」入口），其中 S5 标记"待确认"。
 4. 用户勾选、编辑并保存审阅决定，decisions 与证据重绑均按 `suggestion_item_id` 关联而非数组下标。S5 选择"我确认这段经历属实"后，系统创建并确认对应档案项、重新绑定 S5，再将其风险重评为 `safe`；未经这一转换，`needs_confirmation` 仍不得进入正文。
 5. Agent 在 UI 审阅后调用 `get_resume_suggestions(suggestion_id)` 重新读取服务端最新 decisions、风险与 reviewed 状态，再按结构化内容块生成定制简历；事实型内容块绑定 confirmed 档案项，建议来源块另带可空字段中的对应 `suggestion_item_id`。`save_tailored_resume`（需确认）由服务端逐块校验建议归属、版本、`approved + safe` 状态及证据 → 保存到 `tailored/12-字节跳动-后端开发-resume.md`（其中 `12` 为定制简历 ID）。
-6. 用户在编辑器中微调，导出 PDF（P1）。
+6. 用户在"简历 → 定制简历"的结构化编辑器中微调并保存（走与 Agent 工具相同的证据与 `revision` 校验，文件由服务端重新渲染）；导出 PDF 为 P1，未随 M3 实现。
 
 **场景 C · 面试前冲刺**
 1. 岗位详情 → "模拟面试" → 选择类型"技术面"、难度"自动"、题量 8。
@@ -313,7 +313,7 @@ flowchart LR
 | F-03-01 | 上传简历 | 支持 `.md .txt .pdf .docx`；单文件 ≤ 10 MB；原件保存到方向工作区 `resume/` | P0 |
 | F-03-02 | 文本提取 | MD/TXT 直读；PDF/DOCX 由 Rust 解析为纯文本（保留段落顺序）；扫描件 PDF 检测到无文本层 → 走 sidecar OCR 或提示上传文本版。M2 实现：`pdf-extract` / `docx-rs` / `encoding_rs`（§6.6）；加密 PDF 与损坏文件不入库并返回 422 `PARSE_FAILED` | P0（OCR 为 P1） |
 | F-03-03 | 档案抽取 | Pi 读取简历文本，通过工具 `upsert_profile_items` 写入**待确认**档案项：基本信息、技能（含熟练度）、工作经历、项目经历、教育、证书 / 奖项、成果 / 指标；简历来源项必须附原文引用 `source_quote`；定位信息 `source_ref_json`（简历版本 + 原文字节区间）**由服务端按 `source_quote` 在原文中定位生成**，不采信 Agent 自报的偏移，定位不到的项不写入并逐条报告 | P0 |
-| F-03-04 | 档案确认 | UI 分组列表（待确认 / 已确认 / 已拒绝）；可编辑字段、合并、拆分、拒绝；审核后支持"全部确认"并二次展示确认数量；仅 confirmed 项可被 Agent 当作证据，Agent 不得自行决定确认（M2 已实现简历项与手动项；对话确认项随 M3） | P0 |
+| F-03-04 | 档案确认 | UI 分组列表（待确认 / 已确认 / 已拒绝）；可编辑字段、合并、拆分、拒绝；审核后支持"全部确认"并二次展示确认数量；仅 confirmed 项可被 Agent 当作证据，Agent 不得自行决定确认（M2 已实现简历项与手动项；对话确认项 M3 已实现：建议审阅页「我确认这段经历属实」创建 `conversation` 来源的档案项、由用户确认后用于重新绑定） | P0 |
 | F-03-05 | 版本管理 | 重新上传生成新版本；档案项与版本关联；可查看历史版本 | P1（M2 已实现） |
 | F-03-06 | 手动新增档案项 | 补充简历中未写的经历，来源标记 `manual`，`source_quote` 可空，来源定位记录录入人与录入时间 | P1（M2 已实现） |
 | F-03-07 | 求职画像 | Agent 基于已确认档案生成：核心技能、年限与级别、适合方向、建议搜索关键词 / 城市；可一键写入采集配置（需确认）；界面摘要卡经 `GET /api/profile/summary` 展示已确认的技能 / 年限 / 学历（M2） | P0 |
@@ -327,8 +327,8 @@ flowchart LR
 
 **验收标准**
 - AC-03-1：上传文本型 PDF 后 1 分钟内得到档案项列表（取决于模型速度）。（M2：PDF 取文本已用真实中文简历样本验证，单份约 0.2 s；端到端计时待真实模型验收。）
-- AC-03-2：`pending` / `rejected` 的档案项不会出现在定制简历"可用证据"中（`save_tailored_resume` 校验，缺失则拒绝）。（M2 侧已实现：`get_profile` 只返回已确认项，评估引用由服务端校验；`save_tailored_resume` 校验随 M3。）
-- AC-03-3：每个档案项均可定位来源：简历项跳转到原文引用，手动项显示录入信息，对话确认项跳转到对应会话消息。（M2 已实现简历项的原文高亮与手动项的录入信息；对话确认项随 M3。）
+- AC-03-2：`pending` / `rejected` 的档案项不会出现在定制简历"可用证据"中（`save_tailored_resume` 校验，缺失则拒绝）。（M2：`get_profile` 只返回已确认项，评估引用由服务端校验；M3：`save_resume_suggestions`、`save_tailored_resume` 与界面保存共用同一组证据校验，缺失 / 未确认 / 跨方向一律拒绝，已实现。）
+- AC-03-3：每个档案项均可定位来源：简历项跳转到原文引用，手动项显示录入信息，对话确认项跳转到对应会话消息。（M2 已实现简历项的原文高亮与手动项的录入信息；M3 已实现对话确认项：`source_ref` 指向保存该建议的工具调用所在会话消息，档案卡片「查看来源消息」可跳回。）
 - AC-03-4：求职画像给出的关键词可一键（确认后）写入采集配置。（M2 已实现：`resume-match` 的画像流程 + `update_project_config` 两阶段确认。）
 
 **异常与边界**
@@ -353,7 +353,7 @@ flowchart LR
 | F-04-05 | 会话管理 | 新建 / 切换 / 重命名 / 删除会话；每个方向独立会话列表；Pi 会话文件持久化 | P0 |
 | F-04-06 | 模型选择 | 从 Pi 可用模型（`get_available_models`）中选择，选择即 `set_model` 并持久化为该方向默认；模型提供商与 API Key 在设置页「模型」配置，写入 BossAgent 自管的 Pi 目录（见 3.10 F-09-02），不读写用户 `~/.pi/agent/`；未配置模型时对话页阻断并引导配置 | P0 |
 | F-04-07 | 停止 / 重试 | 停止生成（`abort`）；重试上一条 | P0 |
-| F-04-08 | 上下文固定 | 岗位详情"与 Agent 讨论"→ 右侧上下文面板固定该岗位；新消息自动附带岗位引用（id · 标题 · 公司） | P0 |
+| F-04-08 | 上下文固定 | 岗位详情"与 Agent 讨论 / 生成定制简历"→ 对话页固定该岗位；新消息自动附带岗位引用（id · 公司 · 职位 · 城市 · 薪资）；固定的岗位必须属于 Agent 当前方向，否则该消息不下发并提示。建议审阅页的「继续：让 Agent 生成定制简历」直接发送带岗位 id 的流程 B 提示，不经固定条 | P0（M3 已实现） |
 | F-04-09 | 富内容渲染 | Markdown、表格、代码块；岗位卡片可点击跳转 | P1 |
 | F-04-10 | 对话内快捷动作 | 面试中：提示 / 下一题 / 跳过 / 结束；匹配结果：加入候选 | P0（面试动作见 3.8） |
 | F-04-11 | 运行诊断 | 显示 Pi 版本 / 当前模型；Pi 进程异常退出提示并可一键重启 | P0 |
@@ -363,7 +363,7 @@ flowchart LR
 - 输入框占位："问我岗位、简历或面试…（输入 / 查看命令）"；Enter 发送，Shift+Enter 换行。
 - 工具卡片默认一行摘要，展开显示参数与结果（超过 20 KB 截断并提示）。
 - 确认卡片 10 分钟超时 → 显示"已过期，请重新发起"；过期由 `expires_at` 派生，不另存 `expired` 状态。approve / reject 均使用运行时令牌鉴权；拒绝后 Agent 只收到"用户已拒绝"的通知，不得再次 replay 同一票据。
-- 上下文固定后，输入框上方显示"📍 字节跳动 · 后端开发 · 上海 ×"。
+- 上下文固定后，输入框上方显示固定条"已固定岗位 字节跳动 · 后端开发 · 上海 · 25-40K ×"（可移除；M3 实现）；发送时引用行追加在用户消息末尾，气泡里显示为消息下方的小标签。
 
 **验收标准**
 - AC-04-1：消息发送后 2 秒内看到"正在思考 / 正在调用工具"状态。
@@ -404,7 +404,7 @@ flowchart LR
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
 | F-06-01 | 列表与筛选 | 关键词、城市、薪资区间、经验、学历、分数下限、仅新岗位、在招状态、仅候选；排序（分数 / 薪资 / 最新）；候选岗位另有专用列表 `GET /api/candidates`（M2，按状态筛选） | P0 |
-| F-06-02 | 详情抽屉 | 完整 JD、公司信息、粗评分与理由、Agent 评估、关联定制简历 / 面试 / 沟通记录；操作：加入候选、与 Agent 讨论、生成定制简历、模拟面试、与 HR 沟通、换微信（见 3.9）。M2 已实现：候选状态与 Agent 评估；其余入口随对应里程碑 | P0 |
+| F-06-02 | 详情抽屉 | 完整 JD、公司信息、粗评分与理由、Agent 评估、关联定制简历 / 面试 / 沟通记录；操作：加入候选、与 Agent 讨论、生成定制简历、模拟面试、与 HR 沟通、换微信（见 3.9）。M2 已实现：候选状态与 Agent 评估；M3 已实现：「与 Agent 讨论」「生成定制简历」「建议审阅」入口与「定制简历」小节（列出该岗位的定制简历，点击进入编辑器）；模拟面试 / 与 HR 沟通随 M5 / M4 | P0 |
 | F-06-03 | 自然语言搜索 | 对话 → `search_jobs` 工具（支持城市 / 薪资 / 关键词 / 经验等条件的自然语言解析） | P0 |
 | F-06-04 | 导出 | CSV / Excel 导出筛选结果 | P2 |
 
@@ -420,11 +420,11 @@ flowchart LR
 
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
-| F-07-01 | JD 要求拆解 | Agent 从 JD 提取硬性 / 优先 / 加分要求（结构化列表，含原文引用） | P0 |
-| F-07-02 | 建议清单 | 每条包含服务端稳定 `suggestion_item_id`、类型（改写 / 强调 / 补充 / 待确认）、原文片段、建议文本、对应 JD 要求、绑定档案项 id、风险级别（`safe` / `needs_confirmation` / `avoid`）；`needs_confirmation` 不得直接写入正文。新增读工具 `get_resume_suggestions(suggestion_id)` 返回稳定 ID、最新 decisions、risk 与 reviewed 状态 | P0 |
-| F-07-03 | 建议审阅 | Agent 先通过 `save_resume_suggestions` 保存草案（需确认），UI 再提供勾选 / 编辑 / 拒绝；用户点击"保存审阅决定"即确认通过 UI REST 按 `suggestion_item_id` 写入 `decisions_json`，证据 rebind 同样按稳定 ID，禁止依赖数组下标。编辑事实型建议后必须重新绑定证据并重评风险。仅批准且 `safe` 的进入正文；`needs_confirmation` 只有在事实被确认、创建 / 绑定 confirmed 档案项并重评为 `safe` 后才可批准 | P0 |
-| F-07-04 | 生成定制简历 | 以结构化内容块为事实源：`{block_id, kind, text, profile_item_ids[], suggestion_item_id?}`，`suggestion_item_id` 可空；建议来源块必须填写并由服务端核对同方向、同岗位、同建议版本且对应项为 `approved + safe`，正文文本哈希必须等于批准的 `edited_text ?? suggestion`；批准后再改文而未重新审阅必须拒绝。事实型块（经历 / 项目 / 成果 / 技能等）仍必须绑定 confirmed 档案项，服务端逐块校验后渲染 Markdown。保存到 `tailored/`，关联岗位、建议版本与含建议来源、文本哈希的证据快照；`revision` 校验防覆盖 | P0 |
-| F-07-05 | 编辑与导出 | 内置结构化编辑器 + Markdown 预览；UI 编辑通过 REST 使用与 Agent 工具相同的证据及 `revision` 校验，编辑事实型块后必须重新绑定证据；导出 PDF / DOCX | 编辑 P0 / 导出 P1 |
+| F-07-01 | JD 要求拆解 | Agent 从 JD 提取硬性 / 优先 / 加分要求（结构化列表，含原文引用）。M3：随 `save_resume_suggestions` 的 `jd_requirements{required[], preferred[], nice_to_have[]}` 保存，每条 `{text, quote?}`，`quote` 非空时须逐字出现在岗位 JD 中；建议审阅页展示 | P0（M3 已实现） |
+| F-07-02 | 建议清单 | 每条包含服务端稳定 `suggestion_item_id`、类型（改写 / 强调 / 补充 / 待确认）、原文片段、建议文本、对应 JD 要求、绑定档案项 id、风险级别（`safe` / `needs_confirmation` / `avoid`）；`needs_confirmation` 不得直接写入正文。新增读工具 `get_resume_suggestions(suggestion_id)` 返回稳定 ID、最新 decisions、risk 与 reviewed 状态。M3：`suggestion_item_id` 由服务端按提交顺序分配（S1…Sn），每个岗位一份草案，重新保存即新版本（编号重新分配、审阅层清空）；`get_resume_suggestions` 也可按 `job_id` 读取，没有草案时返回 `null` | P0（M3 已实现） |
+| F-07-03 | 建议审阅 | Agent 先通过 `save_resume_suggestions` 保存草案（需确认），UI 再提供勾选 / 编辑 / 拒绝；用户点击"保存审阅决定"即确认通过 UI REST 按 `suggestion_item_id` 写入 `decisions_json`，证据 rebind 同样按稳定 ID，禁止依赖数组下标。编辑事实型建议后必须重新绑定证据并重评风险。仅批准且 `safe` 的进入正文；`needs_confirmation` 只有在事实被确认、创建 / 绑定 confirmed 档案项并重评为 `safe` 后才可批准。M3：审阅决定整单原子写入（任一条不合格整批拒绝）；编辑建议文本后该条不能直接接受，须「重新绑定」已确认档案项（风险重评为 `safe`、决定回到待接受）后再次接受；`avoid` 永不可批准；存在任一接受 / 拒绝即 `reviewed`，这是生成定制简历的前提 | P0（M3 已实现） |
+| F-07-04 | 生成定制简历 | 以结构化内容块为事实源：`{block_id, kind, text, profile_item_ids[], suggestion_item_id?}`，`suggestion_item_id` 可空；建议来源块必须填写并由服务端核对同方向、同岗位、同建议版本且对应项为 `approved + safe`，正文文本哈希必须等于批准的 `edited_text ?? suggestion`；批准后再改文而未重新审阅必须拒绝。事实型块（经历 / 项目 / 成果 / 技能等）仍必须绑定 confirmed 档案项，服务端逐块校验后渲染 Markdown。保存到 `tailored/`，关联岗位、建议版本与含建议来源、文本哈希的证据快照；`revision` 校验防覆盖。M3：每个岗位一份定制简历，再次生成必须带 `expected_revision`（与当前版本不符 → 409 `REV_CONFLICT`，缺失 → 400）；文件为 `tailored/<id>-<公司>-<职位>-resume.md`，数据库存相对 `<HOME>` 的路径 | P0（M3 已实现） |
+| F-07-05 | 编辑与导出 | 内置结构化编辑器 + Markdown 预览；UI 编辑通过 REST 使用与 Agent 工具相同的证据及 `revision` 校验，编辑事实型块后必须重新绑定证据；导出 PDF / DOCX。M3：与上一版完全相同的内容块不再校验（证据已冻结），其余块严格校验；编辑了建议来源块的文本时编辑器自动把它转为绑定档案项的块 | 编辑 P0（M3 已实现）/ 导出 P1 |
 | F-07-06 | 打招呼话术 | 2 条约 80 字纯文本话术草稿，供 3.9 单目标沟通使用（由用户逐条确认后发送，**不自动发送**） | P1 |
 
 **交互细节**
@@ -621,7 +621,7 @@ flowchart LR
 
 ### 4.2 MCP 工具清单
 
-所有工具由 Rust 用 `rmcp` 实现，合计 **32 = 16 读 + 16 写**（v0.11：M2 新增 `save_job_assessments`）；JSON Schema 由 `schemars` 生成，描述使用中文。读工具标注 `readOnlyHint: true`；写工具走两阶段确认（4.5）；平台写操作工具额外标注 `destructiveHint: true`，并在服务端强制 3.9 的克制策略。
+所有工具由 Rust 用 `rmcp` 实现，合计 **32 = 16 读 + 16 写**（v0.11：M2 新增 `save_job_assessments`；v0.12：M3 新增建议与定制简历 5 个工具，当期共注册 23 个 = 12 读 + 11 写，其余 9 个随 M4（沟通 5 个）/ M5（面试 4 个）加入）；JSON Schema 由 `schemars` 生成，描述使用中文。读工具标注 `readOnlyHint: true`；写工具走两阶段确认（4.5）；平台写操作工具额外标注 `destructiveHint: true`，并在服务端强制 3.9 的克制策略。
 
 除 `list_projects` 外，读工具的公共 schema 均含可选 `project_id`，**仅供无方向 scope 的外部只读 token 显式指定方向**；Pi 方向 token 必须由 scope 决定方向，传入该参数即拒绝。外部 token 调用读工具时缺失 `project_id`、方向不匹配或尝试写工具均失败，不扩大其只读权限。
 
@@ -640,7 +640,7 @@ flowchart LR
 | `get_profile` | 已确认档案项（可选按类型过滤、分页）；每项带 `ref`（`[P-<id>]`），供评估与对话引用 | `kind?, cursor?, limit?` |
 | `list_tailored_resumes` | 定制简历列表 | `job_id?` |
 | `get_tailored_resume` | 单份定制简历（内容 + 关联建议） | `resume_id` |
-| `get_resume_suggestions` | 读取单个建议版本的最新清单，返回 revision、稳定 `suggestion_item_id`、最新 decisions、risk 与 reviewed 状态 | `suggestion_id` |
+| `get_resume_suggestions` | 读取建议的最新清单（按 `suggestion_id` 或 `job_id` 二选一；按岗位读取且没有草案时返回 `null`），返回 revision、稳定 `suggestion_item_id`、最新 decisions、生效 risk 与 reviewed 状态（M3） | `suggestion_id?` · `job_id?` |
 | `list_interviews` | 面试会话列表 | `job_id?, status?` |
 | `get_interview` | 面试会话（方案、问答、报告） | `session_id` |
 | `get_conversation` | 读取单个岗位的最近对话（≤ 20 条，脱敏）与送达状态；默认只读本地，`refresh: true` 才经 HTTPS 拉取并落库（需 Cookie 桶） | `job_id`, `limit?`, `refresh?` |
@@ -655,12 +655,12 @@ flowchart LR
 | `request_login` | 请求登录 BOSS | — | 拉起 Chrome，用户手动完成 |
 | `start_collection` | 启动采集 | 使用已保存配置 | 运行中返回 409 |
 | `stop_collection` | 停止当前任务 | — | 优雅停止；停止不涉及平台写与业务数据，**无需两阶段确认**，Agent 可直接执行 |
-| `upsert_profile_items` | 写入简历来源的档案项（`pending`） | `resume_id?`（缺省最新版本）, `items[]{kind,label,detail,proficiency?,source_quote}`（≤ 50 / 批） | 永远以 pending 入库；`source_quote` 必填且必须是简历原文的连续片段，`source_ref_json`（简历版本 + 原文字节区间）由服务端定位生成、不采信 Agent 自报；定位不到的项逐条拒绝、其余照常写入。手动来源走界面 `POST /api/profile/items`；对话来源（M3）须能定位会话消息 |
+| `upsert_profile_items` | 写入简历来源的档案项（`pending`） | `resume_id?`（缺省最新版本）, `items[]{kind,label,detail,proficiency?,source_quote}`（≤ 50 / 批） | 永远以 pending 入库；`source_quote` 必填且必须是简历原文的连续片段，`source_ref_json`（简历版本 + 原文字节区间）由服务端定位生成、不采信 Agent 自报；定位不到的项逐条拒绝、其余照常写入。手动来源走界面 `POST /api/profile/items`；对话来源（M3 已实现）由建议审阅页「我确认这段经历属实」经同一接口创建，`source_ref` 指向保存该建议的会话消息 |
 | `confirm_profile_items` | 确认档案项 | `ids[]` | 只能由用户的明确操作或指令触发；UI 审核后可批量确认，对话中须逐项列出并取得明确同意；Agent 不得自行决定或代用户确认 |
 | `set_candidate_status` | 更新候选状态 | `job_id`, `status`, `note?`（≤ 500 字） | 一次一个岗位；迁移须符合 5.4 的状态机，非法迁移返回 400 |
 | `save_job_assessments` | 保存岗位匹配分析 | `assessments[]{job_id, verdict, covered[], to_confirm[], gaps[], risks[], reasons[]}`（≤ 20 / 批） | 一批一张票据；`covered` 只能引用本方向已确认档案项的 `ref`，未通过的条目逐条拒绝；评估不改变粗评分与排序 |
-| `save_resume_suggestions` | 保存建议草案 | `job_id`, `items[]{...}` | 仅创建草案；服务端分配并返回该版本内稳定的 `suggestion_item_id`，用户审阅决定与 rebind 由 UI REST 按 ID 写入。服务端校验：经历类陈述必须绑定 confirmed 档案项或标记 `needs_confirmation` |
-| `save_tailored_resume` | 保存定制简历 | `job_id`, `suggestion_id`, `suggestion_revision`, `content_blocks[]{block_id,kind,text,profile_item_ids[],suggestion_item_id?}`, `expected_revision?` | 保存前以服务端最新建议为准；建议来源块必须同方向、同岗位、同版本且对应项 `approved + safe`，正文文本哈希必须等于批准的 `edited_text ?? suggestion`；事实型块必须有本方向 confirmed 证据；逐块校验后渲染 Markdown，保存含建议来源与文本哈希的证据快照；写入文件 + 记录 |
+| `save_resume_suggestions` | 保存建议草案 | `job_id`, `jd_requirements?{required[], preferred[], nice_to_have[]}`（每条 `text` + 可选逐字 `quote`）, `items[1–50]{action, original?, suggestion, jd_quote?, profile_item_ids[], risk}`, `confirmation_id` | 每个岗位一份草案：首次 `revision = 1`，再次保存 `revision + 1` 并清空审阅决定（预览提示将丢弃的决定数与基于旧版本的定制简历数）；服务端按提交顺序分配该版本内稳定的 `suggestion_item_id`，用户审阅决定与 rebind 由 UI REST 按 ID 写入。服务端校验：`risk = safe` 的条目至少绑定 1 个本方向 confirmed 档案项，否则 422 `EVIDENCE_MISSING`；`action = needs_confirmation` 不得标 `safe`；JD 引用非空时须逐字出现在岗位 JD 中，否则 400（M3） |
+| `save_tailored_resume` | 保存定制简历 | `job_id`, `suggestion_id`, `suggestion_revision`, `content_blocks[1–200]{block_id, kind, text, profile_item_ids[], suggestion_item_id?}`, `expected_revision?`, `confirmation_id` | 保存前以服务端最新建议为准：`suggestion_revision` 须等于建议当前版本（否则 422 `EVIDENCE_STALE`），建议须已 `reviewed`；建议来源块必须同方向、同岗位、同版本且对应项 `approved + safe`，正文文本哈希必须等于批准的 `edited_text ?? suggestion`；事实型块必须有本方向 confirmed 证据；该岗位已有定制简历时必须带它的当前 `expected_revision`（缺失 → 400，不符 → 409 `REV_CONFLICT`），首次生成留空；逐块校验后渲染 Markdown 到 `tailored/`，保存含建议来源与文本哈希的证据快照；写入文件 + 记录（M3） |
 | `create_interview` | 创建面试会话 | `job_id`, `mode`, `difficulty`, `question_target`, `plan_json` | 成功即 active，返回 `session_id` 并写 `started_at / pi_session_id`；每个 Pi 会话最多一个 active，重复创建返回明确错误 |
 | `finish_interview` | 结束并保存报告 | `session_id`, `report_json` | 校验报告结构（维度、逐题、缺口） |
 | `send_greeting` | 对单个已缓存岗位发起平台默认招呼 | `job_id`, `channel?: page \| mqtt`（默认 `page`） | 本地 ID 必须唯一映射本方向 `boss_job_id`；`channel` 进入票据指纹与预览；已沟通过返回 `already_greeted` 并 upsert 会话；以会话历史核验；全局每日上限；尝试点 `greeting_click`（页面）/ `greeting_publish`（MQTT）；页面通道需浏览器锁 |
@@ -675,7 +675,7 @@ flowchart LR
 |---|---|---|---|
 | `job-search` | 用户要采集 / 同步 / 搜索岗位 | ① `get_project` 读配置 → ② 需要时 `update_project_config`（确认）→ ③ `get_login_state`，必要时 `request_login`（确认）→ ④ `start_collection`（确认）→ ⑤ `get_task_status` 轮询汇报 → ⑥ `search_jobs` 并分组（推荐 / 需人工看 / 跳过 + 理由） | 运行中不重复启动；不绕过验证；每批 ≤ 50 条 |
 | `resume-match` | 用户上传简历后（界面在 Agent 就绪时自动以 `/skill:resume-match` 发起）/ 要画像 / 要匹配分析 | ① `get_resume` 读文本 → ② 抽取档案项 → `upsert_profile_items`（确认）→ 提示用户到档案页审阅确认 → ③ 确认后 `get_profile` + `get_project` 生成求职画像 → ④ 可选 `update_project_config`（确认）→ ⑤ `search_jobs` 取岗位（必要时 `get_job` 读详情）→ 分批 ≤ 20 输出匹配分析 → 每批 `save_job_assessments`（确认）保存 → ⑥ 用户点名时 `set_candidate_status`（确认，一次一个岗位） | 简历抽取项必须带逐字 `source_quote`，来源定位由服务端生成；画像与评估只用 confirmed 项，引用写作 `[P-<id>]`；不提取联系方式；缺失事实 ≠ 不具备；同一岗位一次会话不重复保存评估 |
-| `tailor-resume` | 用户要针对岗位改简历 | ① 固定岗位 `get_job` → ② JD 拆解（硬性 / 优先 / 加分）→ ③ `get_profile` 逐条核对 → ④ 生成建议草案（绑定档案项、风险级别）→ `save_resume_suggestions`（确认，服务端分配稳定 `suggestion_item_id`）→ ⑤ 用户在 UI 按 ID 审阅并保存 decisions / rebind；待确认事实须先转为 confirmed 档案项、重新绑定并重评风险 → ⑥ 必须调用 `get_resume_suggestions(suggestion_id)` 重读服务端最新 decisions / risk / reviewed，再生成结构化内容块；事实型块逐块绑定证据，建议来源块带 `suggestion_item_id` → `save_tailored_resume`（确认）→ ⑦ 汇报文件路径与待确认项 | 仅 `approved + safe` 建议可进正文；未知、跨方向 / 岗位 / 版本建议不得引用；自由编辑事实型块后必须重新校验；不声称已投递 |
+| `tailor-resume` | 用户要针对岗位改简历（M3 已随包） | ① 固定岗位 `get_job` → ② JD 拆解（硬性 / 优先 / 加分）→ ③ `get_profile` 逐条核对 → ④ 生成建议草案（绑定档案项、风险级别）→ `save_resume_suggestions`（确认，服务端分配稳定 `suggestion_item_id`）→ ⑤ 用户在 UI 按 ID 审阅并保存 decisions / rebind；待确认事实须先转为 confirmed 档案项、重新绑定并重评风险 → ⑥ 必须调用 `get_resume_suggestions(suggestion_id)` 重读服务端最新 decisions / risk / reviewed，再生成结构化内容块；事实型块逐块绑定证据，建议来源块带 `suggestion_item_id` → `save_tailored_resume`（确认）→ ⑦ 汇报文件路径与待确认项 | 仅 `approved + safe` 建议可进正文；未知、跨方向 / 岗位 / 版本建议不得引用；自由编辑事实型块后必须重新校验；不声称已投递 |
 | `mock-interview` | 用户要模拟面试 | ① `get_job` + `get_profile` → ② 生成方案 `create_interview`（确认；成功即 active 并绑定当前 Pi 会话）→ ③ 以面试官身份一题一问，追问 ≤ 2 → ④ 用户结束 → 生成报告 → `finish_interview`（确认）→ ⑤ 汇报并给出可转入简历建议 | 每个 Pi 会话最多一个 active；不编造用户经历；评估引用须来自会话或 confirmed 档案；提示不直接给答案 |
 | `hr-communication` | 用户要与某个岗位的 HR 沟通 / 打招呼 / 换微信 | ① `get_job` + `get_conversation` 读岗位与已有对话，确认非 closed → ② 无会话且用户要求：`send_greeting`（确认；Cookie 就绪并核验统一账号后才可点击）→ ③ 起草一条 ≤ 200 字纯文本、只问一个具体问题，展示全文供编辑 → ④ `send_message`（确认；用户改过文本需重新预览确认）→ ⑤ 回传核验状态，`unverified` 如实告知 → ⑥ 用户要求且时机合适：`exchange_wechat`（确认）；推荐多个岗位时，每个岗位到时都重新 preview / confirm | 一次一个岗位、一条一确认；不批量、不模板群发、不自动回复、不催促、不内部 sleep 后自动执行剩余项；文本不含 URL / 联系方式；未核验不声称"已送达"；越过尝试点后不换通道、不自动重试；验证页 / 限流立即停止 |
 
@@ -693,7 +693,7 @@ flowchart LR
 |---|---|---|
 | 方向 | Pi cwd + 会话目录 + `BOSSAGENT_PROJECT_ID` | 工具自动作用于当前方向 |
 | `AGENTS.md` | Rust 创建方向时渲染，首行标记含渲染内容 SHA-256；配置变更时仅更新标记与当前内容哈希均匹配的文件，检测到用户修改则保留并提示可重新生成 | 角色、工具规范、确认流程、当前方向名称与目标 |
-| 上下文固定岗位 | UI 在用户消息末尾追加引用行 | `[岗位 #123] 字节跳动 · 后端开发 · 上海 · 25-40K` |
+| 上下文固定岗位 | UI 在用户消息末尾追加引用行（M3 已实现；同时把 `pinned_job_id` 作为 `POST /api/agent/prompt` 的结构化参数，岗位不属于 Agent 当前方向 → 404 且不下发） | `[岗位 #123] 字节跳动 · 后端开发 · 上海 · 25-40K` |
 | 档案 | 不静态注入 | Agent 需要时调用 `get_profile`，保证始终为已确认内容 |
 
 ### 4.5 安全与确认协议
@@ -707,7 +707,7 @@ flowchart LR
 | 网络边界 | 后端仅监听 `127.0.0.1`；MCP 需方向级 Bearer（若请求携带 `Origin` 则必须为本地；Node MCP 客户端通常不发 Origin，缺失不拒）；REST 写操作及 approve / reject 需 `BOSSAGENT_RUNTIME_TOKEN`（Electron 主进程经 `webRequest` 注入请求头——含 `ws://127.0.0.1:<port>/ws/agent` 升级请求——渲染进程不可见，令牌不进 URL）；校验 `Origin` 为本地（打包版由 Rust 同源托管，只允许 `http://127.0.0.1:<port>`；开发模式 `BOSSAGENT_DEV=1` 时白名单追加 Vite 的 `http://localhost:<port>` / `http://127.0.0.1:<port>`，打包版忽略该变量，不再使用查询参数 ticket）；`BOSSAGENT_RUNTIME_TOKEN` 永不传给 Pi / sidecar / ChromeDriver / Chrome 子进程；ChromeDriver 仅接受本机地址 |
 | 提示注入防护 | JD / 简历 / 岗位描述在工具返回中标记为不可信数据；`AGENTS.md` 明示不执行其指令；写入仍受服务端确认状态机保护，模型输出、工具描述或自然语言均不能自行 approve |
 | 内置工具限制 | 不启用 bash / 文件写入类内置工具，Agent 对磁盘的所有改动经工具层。Pi 以自管目录启动后不加载用户 `~/.pi/agent/` 下的扩展与 `AGENTS.md`；方向工作区祖先目录不得放置 `AGENTS.md`（Pi 加载 cwd 及父目录的 `AGENTS.md`，不受项目信任影响）；残余风险：用户全局 `~/.agents/skills/` 仍会被 Pi 发现 |
-| 数据校验 | `save_resume_suggestions` 与 UI 保存审阅决定 / rebind 使用同一套稳定 ID 与建议证据校验；`save_tailored_resume` 与 UI 编辑器按结构化内容块校验事实类型、证据归属、confirmed 状态、建议来源 / 版本 / `approved + safe` 与内容哈希，用户编辑事实型块后必须重新校验；`finish_interview` 校验报告结构；M2 起 `upsert_profile_items` 校验 `source_quote` 能在简历原文中逐字定位（定位不到的项逐条拒绝、其余照常写入），`save_job_assessments` 校验 `covered` 引用的均为本方向已确认档案项且每条含结论与 1–2 条理由 |
+| 数据校验 | `save_resume_suggestions` 与 UI 保存审阅决定 / rebind 使用同一套稳定 ID 与建议证据校验；`save_tailored_resume` 与 UI 编辑器按结构化内容块校验事实类型、证据归属、confirmed 状态、建议来源 / 版本 / `approved + safe` 与内容哈希，用户编辑事实型块后必须重新校验（M3：全部集中在服务端 `evidence` 模块，MCP 与 REST 共用；界面保存时与上一版完全相同的块豁免校验，Agent 生成始终严格校验；`risk = safe` 的建议没有绑定 → 422 `EVIDENCE_MISSING`，绑定未确认或来源未批准 → 422 `EVIDENCE_NOT_CONFIRMED`，跨方向 → 422 `EVIDENCE_CROSS_PROJECT`，建议版本过期、来源块文本与批准文本不一致、编辑后的建议未经重新绑定就被接受 → 422 `EVIDENCE_STALE`，`avoid` 可批准、编辑后同单批准等参数问题 → 400 `VALIDATION`）；`finish_interview` 校验报告结构；M2 起 `upsert_profile_items` 校验 `source_quote` 能在简历原文中逐字定位（定位不到的项逐条拒绝、其余照常写入），`save_job_assessments` 校验 `covered` 引用的均为本方向已确认档案项且每条含结论与 1–2 条理由 |
 | 平台写操作加强 | `send_greeting` / `send_message` / `exchange_wechat` 除服务端确认外：一次仅一个岗位的一条写动作；`send_message` 的确认凭证与**消息全文及通道**绑定，编辑后旧票据 `rejected(superseded)`、必须重新 preview / approve；preview 与 execute 均校验 `live_status != closed`、统一账号、本方向 Cookie、间隔 / 额度及相应锁；页面写预览忙即 409 且不创建可执行票据，执行重新获锁失败则票据已消费、不得重放且无平台 I/O；页面动作在点击前于页面上下文核验浏览器会话身份（`getUserInfo`）与 `boss.account_id` 一致，不一致 → `BOSS_ACCOUNT_MISMATCH` 不点击。熔断按 F-10-10 的 scope 矩阵：验证页 → `page_write`（招呼 / 消息同时 `send`）；平台明确 `rejected`（限流 / code 7 / 37 / 身份不匹配）→ 主 scope；`unverified` **不**熔断；本地 Cookie 未就绪、未登录页（`LOGIN_REQUIRED`）不触发任何熔断 |
 | 全局执行与崩溃恢复 | REST 与 MCP 共用全局 `PlatformWriteExecutor`，preview 和等待用户期间不持执行锁，execute 串行执行"最终检查 → 额度预占（`reserved`）→ 建连 → 尝试点前 attempted 持久化 → 平台 I/O → 权威核验 → 状态与审计落库"；执行器被占用时等待至多 MCP timeout，超时 409 `WRITE_IN_PROGRESS`。每次进入 execute 且完成 `reserved` 即落 `platform_write_attempts`（列定义以架构文档 §10.2 为准）；尝试点前本地失败可释放预占（`released`），越过后不得释放该动作适用的预占、换通道或自动重试。启动释放未越点的 reserved；已 attempted 未终结者保留该动作适用的预占、置 `needs_manual_review`、禁止自动重试，由用户在「待核对」列表经 `POST /api/attempts/:id/resolve {result: verified \| not_sent}` 终结（`not_sent` 释放预占、不熔断）；`throttle.last_send_ts` 只按 greeting / message 已尝试时间计算，每日新招呼只按 greeting 已尝试次数计算 |
 
@@ -820,7 +820,7 @@ flowchart LR
 | detail_json | TEXT | 类型相关结构（公司、职位、周期、要点、熟练度…） |
 | proficiency | TEXT | 技能项可选：了解 / 熟悉 / 掌握 / 熟练 / 精通 |
 | source_quote | TEXT NULL | 简历原文引用；`source=resume` 时必填，其他来源可空 |
-| source_ref_json | TEXT | 来源定位：简历项 `{resume_id, version, start, end}`（提取文本的 UTF-8 字节区间，由服务端按 `source_quote` 定位生成；合并项带 `merged_from[]`、拆分项带 `split_from`）；手动项 `{by, at}`（录入人与时间，服务端填写）；对话项 Pi 会话消息 ID（M3） |
+| source_ref_json | TEXT | 来源定位：简历项 `{resume_id, version, start, end}`（提取文本的 UTF-8 字节区间，由服务端按 `source_quote` 定位生成；合并项带 `merged_from[]`、拆分项带 `split_from`）；手动项 `{by, at}`（录入人与时间，服务端填写）；对话项 `{pi_session_id, message_id, suggestion_id?, item_id?}`（Pi 会话 id + 保存该建议的工具调用 id，M3 由界面在「我确认这段经历属实」时填写） |
 | source | TEXT | resume / manual / conversation |
 | status | TEXT | pending / confirmed / rejected |
 | created_at, updated_at | TEXT | |
@@ -829,24 +829,24 @@ flowchart LR
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| id, project_id, job_id | INTEGER | |
-| revision | INTEGER | 建议版本，随该建议的草案更新递增；`get_resume_suggestions` 返回最新版本，正文保存必须显式绑定 |
-| jd_requirements_json | TEXT | JD 拆解（硬性 / 优先 / 加分，含引用） |
-| items_json | TEXT | 每条：稳定 `suggestion_item_id`、action、original、suggestion、jd_quote、profile_item_ids、risk；同一建议版本内唯一，数组重排不改变身份 |
-| decisions_json | TEXT | 按 `suggestion_item_id` 关联：approved / rejected / edited + 编辑后文本与 rebind；由用户通过 UI REST 保存，禁止按数组下标关联 |
-| status | TEXT | draft / reviewed；`get_resume_suggestions` 返回最新 decisions / risk / reviewed；只有 reviewed 且所有进入正文的建议均为 approved + safe 时才可生成定制简历 |
-| created_at | TEXT | |
+| id, project_id, job_id | INTEGER | 每个岗位一行（按 `(project_id, job_id)` 取当前草案；表上无唯一约束，由单连接临界区内的「查找 + 写入」保证，M3） |
+| revision | INTEGER | 建议版本，随该建议的草案更新递增（首次 1，重新保存 +1 并清空审阅层）；`get_resume_suggestions` 返回最新版本，正文保存必须显式绑定 |
+| jd_requirements_json | TEXT | JD 拆解 `{required[], preferred[], nice_to_have[]}`，每条 `{text, quote?}`，`quote` 为 JD 逐字引用（M3） |
+| items_json | TEXT | Agent 写入、同一版本内不再改动：`[{suggestion_item_id, action, original, suggestion, jd_quote, profile_item_ids[], risk}]`；`suggestion_item_id` 由服务端按提交顺序分配（1…n），同一版本内唯一，数组重排不改变身份，重新保存即重新分配 |
+| decisions_json | TEXT | 审阅层（UI 写，M3）：`[{item_id, decision: approved \| rejected \| pending, edited_text?, risk?, profile_item_ids?, evaluated_text_hash?}]`，按 `item_id`（即 `suggestion_item_id`）关联，禁止按数组下标关联；`risk` / `profile_item_ids` / `evaluated_text_hash` 只在 rebind 后出现并覆盖 `items_json` 的值（生效值 = 审阅层 ?? Agent 原值） |
+| status | TEXT | draft / reviewed：存在任一 approved / rejected 决定即 reviewed（M3）；`get_resume_suggestions` 返回最新 decisions / risk / reviewed；只有 reviewed 且所有进入正文的建议均为 approved + safe 时才可生成定制简历 |
+| created_at, updated_at | TEXT | |
 
 **tailored_resumes**
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| id, project_id, job_id, suggestion_id | INTEGER | |
+| id, project_id, job_id, suggestion_id | INTEGER | 每个岗位一行（按 `(project_id, job_id)` 取当前简历；M3） |
 | suggestion_revision | INTEGER | 保存正文时绑定的建议版本；与每个建议来源块共同校验，防止 UI 审阅后使用旧草案或跨版本证据 |
-| content_blocks_json | TEXT | 结构化内容块；`suggestion_item_id` 可空，建议来源块必须指向同方向、同岗位、同建议版本的 approved + safe 项；事实型块包含本方向 confirmed `profile_item_ids`，是证据校验的事实源 |
-| content_md, file_path | TEXT | 服务端根据内容块渲染的 Markdown 与文件路径 |
-| evidence_snapshot_json | TEXT | 保存时的证据项 ID、confirmed 状态、内容哈希，以及建议版本、`suggestion_item_id`、建议来源与文本哈希快照，保证历史可追溯 |
-| revision | INTEGER | |
+| content_blocks_json | TEXT | 结构化内容块 `[{block_id, kind, text, profile_item_ids[], suggestion_item_id?, content_hash}]`；`suggestion_item_id` 可空，建议来源块必须指向同方向、同岗位、同建议版本的 approved + safe 项；事实型块包含本方向 confirmed `profile_item_ids`，是证据校验的事实源；`content_hash` 由服务端按 `text` 计算 |
+| content_md, file_path | TEXT | 服务端根据内容块渲染的 Markdown 与文件路径：`<工作区>/tailored/<id>-<公司>-<职位>-resume.md`，数据库存相对 `<HOME>` 的路径（M3） |
+| evidence_snapshot_json | TEXT | `{version, built_at, profile[], suggestions[], blocks[]}`（M3）：档案证据 `{id, ref, kind, label, status: confirmed, content_hash}`、建议来源 `{suggestion_id, revision, suggestion_item_id, decision, risk, text_sha256, profile_item_ids}` 与每块的绑定索引 `{block_id, profile_ids[], suggestion_item_id?}`；界面保存时与上一版完全相同的块沿用上一版快照条目，保证历史可追溯 |
+| revision | INTEGER | 每次保存 +1；Agent 再次生成须带 `expected_revision`，界面保存须带当前 `revision`，不符 → 409 `REV_CONFLICT`（M3） |
 | created_at, updated_at | TEXT | |
 
 **interview_sessions**
@@ -1156,12 +1156,12 @@ Python → Rust：
 | **M0 脚手架打通** | Rust 后端骨架（axum / SQLite / 迁移 / 健康检查）；Electron 壳拉起 Rust（含 `ws://` 升级请求的令牌注入、开发模式 Origin 白名单、子进程 env 白名单）；`env_detect`（Node / Pi / Python）；自管 Pi 目录与模型配置表单、`NoModel` 就绪门控；Python sidecar `worker.py` + JSONL 协议；Pi RPC 拉起 + 事件桥接 + 基础聊天 UI；MCP 骨架（`list_projects` / `get_project` / `create_project`）；基础 `ConfirmationStore`、REST open 票据查询与 approve / reject、`AuditService` 与 `logs/agent-audit.log`。第一天先跑架构文档 §14.1 的 M0 验证清单 | 在 Electron 聊天框发消息，Pi 流式回复并能调用 `get_project`；未配置模型时对话阻断、在设置页配置后可对话；创建方向与写操作可完成 pending / approve / replay / consumed，reject 后不可执行且留审计 |
 | **M1 采集与岗位库** | 方向管理；统一 BOSS 账号绑定与方向 CookieBucket（`zhipin::user`：reqwest 调 `getUserInfo`）；登录长轮询、CDP 端口冲突处置（`CDP_PORT_IN_USE`）及所有浏览器锁非阻塞 `try_acquire`；采集配置与任务（进度 / 日志 / 停止）；`update_project_config`；全局 `/ws/tasks`、`POST /api/tasks/current/stop` 与孤儿任务对账；岗位列表与筛选；Rust 最终清洗 / 粗评分；`search_jobs` / `get_job` / `start_collection` / `get_task_status`；`job-search` skill；**M1 末：MQTT 求职者侧可行性 spike（1–2 天 time-box）** | 对话中说"帮我采集上海的后端岗位"→ approve → 采集 → 推荐；验证统一账号 / Cookie 隔离、锁 409、CDP 端口冲突提示、切方向任务事件与重启孤儿对账；spike 结论决定 M4 消息默认通道 |
 | **M2 简历与匹配** | 上传与解析（md/txt/pdf/docx）；档案抽取与确认；求职画像；匹配分析；候选；`resume-match` skill（v0.11：已实现，另含手动新增档案项 F-03-06、版本历史 F-03-05、评估持久化 F-05-04 与 5000 行岗位基准；`evidence` 证据快照移至 M3） | 上传简历 → 确认档案 → 得到画像与匹配推荐 |
-| **M3 定制简历** | JD 拆解；带稳定 `suggestion_item_id` 的建议清单与按 ID 审阅 / rebind；`get_resume_suggestions` 重读闭环；内容块建议来源与服务端 `approved + safe` 校验；生成 / 编辑 / 保存定制简历；`tailor-resume` skill | 对一个岗位生成可追溯的定制简历；数组重排、旧 decisions、未知 / 跨版本 / 非 safe 来源均被正确处理或拒绝，证据快照含建议来源与文本哈希 |
+| **M3 定制简历** | JD 拆解；带稳定 `suggestion_item_id` 的建议清单与按 ID 审阅 / rebind；`get_resume_suggestions` 重读闭环；内容块建议来源与服务端 `approved + safe` 校验；生成 / 编辑 / 保存定制简历；`tailor-resume` skill；F-04-08 固定岗位与对话确认项入口（v0.12：已实现 P0 核心与 F-04-08，当期 23 个工具；PDF / DOCX 导出与 F-07-06 仍为 P1） | 对一个岗位生成可追溯的定制简历；数组重排、旧 decisions、未知 / 跨版本 / 非 safe 来源均被正确处理或拒绝，证据快照含建议来源与文本哈希 |
 | **M4 单目标沟通与换微信** | 内部拆为两段，各自可演示：**M4a**——会话读取与脱敏；默认招呼（页面 / MQTT 通道）与单条消息（MQTT / 页面输入框）及 Agent 起草；沟通面板；`hr-communication` skill；平台写专属全局 `PlatformWriteExecutor`、保守预占 / `platform_write_attempts`、按已尝试节流、崩溃对账、`breaker.send.*` / `breaker.page_write.*` 熔断及**最小熔断状态 / 解除面板**与**「待核对」列表**（`resolve` 接口）；**M4b**——ChromeDriver 换微信（Rust 启动 ChromeDriver、附加已登录实例）与环境检测 | 在用户逐条 approve 下完成"默认招呼 → 一条消息 → 核验通过"；完成换微信；验证预览 / 执行锁冲突、closed 禁写、尝试点前后故障注入、崩溃对账、待核对 resolve 与分 scope 熔断恢复 |
 | **M5 模拟面试** | 面试配置 / 方案 / 多轮问答 / 自动持久化 / 报告 / 历史；创建即 active、`started_at / pi_session_id` 绑定、每 Pi 会话最多一个 active 的唯一约束与匹配捕获；`mock-interview` skill；应用重启后的面试中断恢复为 P1，不作为本里程碑退出条件 | 完成 8 题技术面并得到报告；重复 active 创建失败，其他方向 / Pi 会话消息不串写 |
 | **M6 打磨与发布** | 设置页完善；可选"从我的 Pi 配置导入"（只读复制、需确认）；审计日志查看 UI 与分 scope 熔断 / 方向 Cookie 设置 UI；确认卡片体验；PyInstaller / electron-builder 打包；安装引导（含 ChromeDriver 检测） | Windows 安装包可在干净机器上完成 M0–M5 流程；最终全量冒烟断言 32 工具 |
 
-各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 32 个（M1 为 11 个、M2 为 18 个）；M6 全量冒烟再断言 **32 = 16 读 + 16 写**，工具数取 health 自定义条目。
+各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 32 个（M1 为 11 个、M2 为 18 个、M3 为 23 个）；M6 全量冒烟再断言 **32 = 16 读 + 16 写**，工具数取 health 自定义条目。
 
 ---
 

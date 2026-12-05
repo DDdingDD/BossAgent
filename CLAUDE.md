@@ -14,7 +14,7 @@ The repository has four separately built components:
 - `crawler/`: Python JSONL sidecar; real mode preloads DrissionPage on the main thread before the stdin loop, while the self-test stays dependency-free.
 - `resources/`: Pi extension and bundled skills loaded by the backend-managed Pi process.
 
-`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M2 code implements 18 MCP tools (M1 had 11), not the planned final set of 32 (16 read + 16 write), so verify implementation in `backend/src` rather than treating every documented module as present.
+`docs/PRD.md` defines requirements and `docs/ARCHITECTURE.md` contains the detailed design, protocol contracts, ADRs, and verification records. Requirements in the PRD take precedence; follow the architecture for implementation and add/update an ADR when changing an architectural decision. The architecture also describes later milestones: the current M3 code implements 23 MCP tools (12 read + 11 write; M1 had 11, M2 18), not the planned final set of 32 (16 read + 16 write), so verify implementation in `backend/src` rather than treating every documented module as present.
 
 ## Setup and development
 
@@ -101,6 +101,10 @@ Login and collection use a single-slot serial task queue. Rust communicates with
 
 Browser login, collection, and page actions share the global browser lock. Acquisition is always non-blocking `try_acquire`, returning 409 when busy. Rust performs CDP port preflight before delegating to Python and only closes Chrome instances registered as application-owned.
 
+### Resume suggestions and tailored resumes
+
+M3 adds a review loop on top of the confirmed profile: the Agent saves one suggestion draft per job (`save_resume_suggestions`, two-phase confirmation) whose `items_json` it owns; the UI writes only the review layer `decisions_json` through REST (`PUT /api/suggestions/:id/decisions`, `POST /api/suggestions/:id/items/:item_id/rebind`); the Agent must re-read with `get_resume_suggestions` and generate content blocks from approved items (`save_tailored_resume`); the user fine-tunes them in the structured editor (`PUT /api/tailored/:id`). Rust renders the Markdown and writes it under the project workspace. The backend has no LLM: JD analysis and suggestion text come from the Agent, while every fact in a tailored resume must trace to a confirmed same-project profile item or an approved suggestion whose text is unchanged (ARCH §10.6, ADR-028).
+
 ## Change and testing invariants
 
 - Reserve the task slot before acquiring the browser lock; any concurrent task start returns `TASK_RUNNING` rather than waiting.
@@ -112,4 +116,10 @@ Browser login, collection, and page actions share the global browser lock. Acqui
 - Tests must never launch or kill the user's real Chrome or arbitrary real processes. Use a fake closer for CDP lifecycle tests and a profile path under a regular file to exercise launch failure.
 - rmcp argument-validation failures are `is_error` text results without `structuredContent`; do not use the normal structured-envelope helper when testing those failures.
 - Resume files live only under `<workspace>/resume/`, and the database stores their paths relative to the BossAgent home directory (`<HOME>`), never as absolute paths. A resume-source profile item's `source_quote` must match the resume text verbatim and its `source_ref` is always located by the server; only confirmed items are returned by `get_profile`, feed coarse scoring, and may be referenced by assessments. Tests build resumes from synthetic in-memory content: the user's real resumes in the repository-root `resume/` directory are personal samples and must never be committed, copied into tests or docs, or written to logs.
+- Tailored resume files live only under `<workspace>/tailored/`, also stored relative to `<HOME>`; the file name is fixed at the first save and reused afterwards.
+- All evidence rules for suggestion items, review decisions, and content blocks live in `backend/src/evidence` and are reached through `resumes::suggestions` / `resumes::tailored`; never re-implement them in an MCP tool or REST handler. MCP validates at preview time so illegal input never gets a ticket. REST `PUT /api/tailored/:id` passes the previous blocks so unchanged ones skip validation; MCP `save_tailored_resume` never gets that exemption.
+- Editing a suggestion's text does not change its risk: it makes the evaluation stale (`EVIDENCE_STALE` with `text_changed`) until `rebind`, which resets the decision to `pending`. `avoid` items can never be approved. Regenerating a draft bumps its revision and clears the review layer.
+- Conversation-source profile items are created only through UI REST (`source = conversation` with non-blank `source_ref.pi_session_id` and `message_id`); the Agent has no tool for them.
+- A pinned job travels both as the trailing line `[岗位 #id] 公司 · 职位 · 城市 · 薪资` and as `pinned_job_id` on `POST /api/agent/prompt`. The server checks the id against the Pi's current project (404, nothing dispatched) and never parses it from the message text. `JobRepo::get` is not project-scoped, so compare `project_id` explicitly.
+- `tests/skills.rs` asserts for every `resources/skills/<name>/SKILL.md` that the `## 使用的工具` list equals the set of catalog tool names backticked anywhere in the body (each with the right read / needs-confirmation category), that `## 共用规则` is the last `## ` heading, and that the `SKILLS` array lists every skill directory. Adding a tool, a skill, or a backticked tool mention means updating all of these.
 - Update the PRD/architecture and relevant contract tests when changing external behavior, tool schemas, event envelopes, task states, or sidecar protocol messages.
