@@ -19,6 +19,7 @@ use crate::profile::items::PENDING;
 use crate::state::AppState;
 use crate::storage::repos::jobs::{JobRepo, JobRow};
 use crate::storage::repos::suggestions::{SuggestionRepo, SuggestionRow};
+use crate::storage::repos::tailored::TailoredRepo;
 use crate::util::now_iso;
 
 /// 每档 JD 要求最多条数。
@@ -331,32 +332,29 @@ pub struct ExistingDraft {
     pub revision: i32,
     /// 将被丢弃的已做决定数（`approved` / `rejected`）。
     pub decided_items: usize,
+    /// 基于这份建议（任意版本）已生成的定制简历数：重新生成后它们所依据的版本即过期。
+    pub tailored_count: i64,
 }
 
-/// 只校验不写库：非法输入在预览阶段就报错，不出确认票据。
+/// 只校验不写库：非法输入在预览阶段就报错，不出确认票据。条目编号与保存时一致（按提交顺序 1..n）。
 pub async fn preview_save(state: &AppState, project_id: i64, input: &SaveInput) -> Result<SavePreview, AppError> {
     let input = input.clone();
-    state
-        .db
-        .with_conn(move |c| -> rusqlite::Result<Result<SavePreview, AppError>> {
-            let (job, items) = match validate_save(c, project_id, &input) {
-                Ok(out) => out,
-                Err(e) => return Ok(Err(e)),
-            };
-            let existing = SuggestionRepo::by_job(c, project_id, job.id)?;
-            let decided_items = existing.as_ref().and_then(|r| r.decisions.as_ref()).map(|d| d.iter().filter(|d| d.decision != PENDING).count()).unwrap_or(0);
-            let revision = existing.as_ref().map(|e| e.revision + 1).unwrap_or(1);
-            let items: Vec<ItemView> = items.iter().map(|item| ItemView::new(item, None)).collect();
-            Ok(Ok(SavePreview {
-                job_id: job.id,
-                job: JobBrief::from(&job),
-                existing: existing.map(|e| ExistingDraft { suggestion_id: e.id, revision: e.revision, decided_items }),
-                revision,
-                counts: Counts::of(&items),
-                items,
-            }))
-        })
-        .await?
+    state.db.with_conn(move |c| Ok(preview_in_conn(c, project_id, &input))).await?
+}
+
+fn preview_in_conn(c: &Connection, project_id: i64, input: &SaveInput) -> Result<SavePreview, AppError> {
+    let (job, items) = validate_save(c, project_id, input)?;
+    let existing = match SuggestionRepo::by_job(c, project_id, job.id)? {
+        Some(row) => {
+            let decided_items = row.decisions.as_deref().unwrap_or(&[]).iter().filter(|d| d.decision != PENDING).count();
+            let tailored_count = TailoredRepo::count_by_suggestion(c, project_id, row.id)?;
+            Some(ExistingDraft { suggestion_id: row.id, revision: row.revision, decided_items, tailored_count })
+        }
+        None => None,
+    };
+    let revision = existing.as_ref().map(|e| e.revision + 1).unwrap_or(1);
+    let items: Vec<ItemView> = items.iter().map(|item| ItemView::new(item, None)).collect();
+    Ok(SavePreview { job_id: job.id, job: JobBrief::from(&job), existing, revision, counts: Counts::of(&items), items })
 }
 
 /// 保存草案：无行 → 插入 `revision = 1`；已有 → `revision + 1`、替换条目、清空审阅层。每次保存一条审计。
@@ -408,7 +406,7 @@ fn save_in_conn(c: &Connection, project_id: i64, input: &SaveInput, ts: &str) ->
     Ok((row, job, existing.is_some(), discarded))
 }
 
-fn json_text<T: Serialize>(value: &T) -> Result<String, AppError> {
+pub(super) fn json_text<T: Serialize + ?Sized>(value: &T) -> Result<String, AppError> {
     serde_json::to_string(value).map_err(AppError::from)
 }
 
@@ -430,17 +428,17 @@ pub async fn get_row(state: &AppState, project_id: i64, id: i64) -> Result<Sugge
 
 /// 建议记录（证据链路用）：方向内没有时区分「其他方向」（`EVIDENCE_CROSS_PROJECT`）与「不存在」。
 pub async fn row_for_evidence(state: &AppState, project_id: i64, id: i64) -> Result<SuggestionRow, AppError> {
-    state
-        .db
-        .with_conn(move |c| -> rusqlite::Result<Result<SuggestionRow, AppError>> {
-            match SuggestionRepo::get(c, project_id, id)? {
-                Some(row) => Ok(Ok(row)),
-                None if SuggestionRepo::exists(c, id)? => Ok(Err(AppError::with_code(ErrorCode::EvidenceCrossProject)
-                    .with_details(json!({ "suggestion_id": id, "reason": "other_project" })))),
-                None => Ok(Err(AppError::not_found("建议不存在"))),
-            }
-        })
-        .await?
+    state.db.with_conn(move |c| Ok(row_for_evidence_in_conn(c, project_id, id))).await?
+}
+
+/// [`row_for_evidence`] 的连接内版本，供其他校验在同一临界区内复用。
+pub(super) fn row_for_evidence_in_conn(c: &Connection, project_id: i64, id: i64) -> Result<SuggestionRow, AppError> {
+    match SuggestionRepo::get(c, project_id, id)? {
+        Some(row) => Ok(row),
+        None if SuggestionRepo::exists(c, id)? => Err(AppError::with_code(ErrorCode::EvidenceCrossProject)
+            .with_details(json!({ "suggestion_id": id, "reason": "other_project" }))),
+        None => Err(AppError::not_found("建议不存在")),
+    }
 }
 
 async fn job_of(state: &AppState, job_id: i64) -> Result<JobRow, AppError> {
@@ -742,7 +740,7 @@ mod tests {
         // 审阅后重新生成：revision + 1、审阅层清空、回到 draft；预览提示将丢弃的决定数
         put_decisions(&state, project_id, view.id, 1, vec![decide(1, "approved", None), decide(3, "rejected", None)]).await.unwrap();
         let preview = preview_save(&state, project_id, &draft(job_id, &ids)).await.unwrap();
-        assert_eq!(preview.existing, Some(ExistingDraft { suggestion_id: view.id, revision: 1, decided_items: 2 }));
+        assert_eq!(preview.existing, Some(ExistingDraft { suggestion_id: view.id, revision: 1, decided_items: 2, tailored_count: 0 }));
         let again = save(&state, project_id, &draft(job_id, &ids)).await.unwrap();
         assert_eq!((again.id, again.revision, again.status.as_str(), again.counts.approved, again.counts.rejected), (view.id, 2, "draft", 0, 0));
         assert_eq!(list(&state, project_id).await.unwrap()[0].revision, 2);

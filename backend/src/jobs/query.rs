@@ -10,6 +10,7 @@ use crate::api::rest::query_u64;
 use crate::error::AppError;
 use crate::jobs::assessment::AgentAssessment;
 use crate::jobs::normalize::edu_level;
+use crate::resumes::tailored::{self, TailoredSummary};
 use crate::state::AppState;
 use crate::storage::repos::jobs::{JobRepo, JobRow};
 use crate::util::iso_at;
@@ -363,19 +364,20 @@ impl From<JobRow> for JobCard {
     }
 }
 
-/// 关联信息（ARCH §9.2「详情 / 关联」）：M2 只有候选表可读；定制简历 / 面试 / 沟通记录在接入前恒空。
+/// 关联信息（ARCH §9.2「详情 / 关联」）：M3 起填充候选与定制简历摘要；面试 / 沟通记录在接入前恒空。
 #[derive(Debug, Clone, Serialize)]
 pub struct Related {
     /// 本方向 `candidates` 表的记录 `{status, note, created_at, updated_at}`；尚未加入候选为 `null`。
     pub candidate: Option<Value>,
-    pub resumes: Vec<Value>,
+    /// 该岗位的定制简历摘要（PRD F-06-02），最近更新在前。
+    pub resumes: Vec<TailoredSummary>,
     pub interviews: Vec<Value>,
     pub conversation: Option<Value>,
 }
 
 impl Related {
-    fn new(candidate: Option<Value>) -> Self {
-        Self { candidate, resumes: Vec::new(), interviews: Vec::new(), conversation: None }
+    fn new(candidate: Option<Value>, resumes: Vec<TailoredSummary>) -> Self {
+        Self { candidate, resumes, interviews: Vec::new(), conversation: None }
     }
 }
 
@@ -392,12 +394,12 @@ pub struct JobDetail {
 }
 
 impl JobDetail {
-    fn new(mut row: JobRow, candidate: Option<Value>) -> Self {
+    fn new(mut row: JobRow, candidate: Option<Value>, resumes: Vec<TailoredSummary>) -> Self {
         // JD、福利与评估只在详情里给：先把这几列搬出来，其余字段原样转成卡片
         let description = std::mem::take(&mut row.description);
         let welfare = std::mem::take(&mut row.welfare);
         let agent_assessment = std::mem::take(&mut row.agent_assessment).and_then(|v| serde_json::from_value(v).ok());
-        Self { card: row.into(), description, welfare, related: Related::new(candidate), agent_assessment }
+        Self { card: row.into(), description, welfare, related: Related::new(candidate, resumes), agent_assessment }
     }
 }
 
@@ -420,27 +422,28 @@ pub async fn list(state: &AppState, filter: &JobFilter) -> Result<JobList, AppEr
 
 /// 详情（PRD F-02-06：查看详情后清零 `is_new`）；不属于该方向的 id 同样 404。
 pub async fn get(state: &AppState, id: i64, project_id: i64) -> Result<JobDetail, AppError> {
-    let (row, candidate) = state
+    let (row, candidate, resumes) = state
         .db
         .with_conn(move |c| {
             let Some(mut row) = JobRepo::get(c, id)?.filter(|r| r.project_id == project_id) else {
-                return Ok((None, None));
+                return Ok((None, None, Vec::new()));
             };
             let candidate = JobRepo::candidate(c, project_id, row.id)?;
+            let resumes = tailored::job_summaries(c, project_id, &row)?;
             if row.is_new {
                 JobRepo::clear_is_new(c, row.id)?;
                 row.is_new = false;
             }
-            Ok((Some(row), candidate))
+            Ok((Some(row), candidate, resumes))
         })
         .await?;
     let row = row.ok_or_else(|| AppError::not_found("岗位不存在"))?;
-    Ok(JobDetail::new(row, candidate))
+    Ok(JobDetail::new(row, candidate, resumes))
 }
 
 /// 关联信息单独读取：不动 `is_new`（界面打开详情时才清零）。
 pub async fn related(state: &AppState, id: i64, project_id: i64) -> Result<Related, AppError> {
-    let (row, candidate) = state
+    let (row, candidate, resumes) = state
         .db
         .with_conn(move |c| {
             let row = JobRepo::get(c, id)?.filter(|r| r.project_id == project_id);
@@ -448,11 +451,15 @@ pub async fn related(state: &AppState, id: i64, project_id: i64) -> Result<Relat
                 Some(r) => JobRepo::candidate(c, project_id, r.id)?,
                 None => None,
             };
-            Ok((row, candidate))
+            let resumes = match &row {
+                Some(r) => tailored::job_summaries(c, project_id, r)?,
+                None => Vec::new(),
+            };
+            Ok((row, candidate, resumes))
         })
         .await?;
     row.ok_or_else(|| AppError::not_found("岗位不存在"))?;
-    Ok(Related::new(candidate))
+    Ok(Related::new(candidate, resumes))
 }
 
 #[cfg(test)]
