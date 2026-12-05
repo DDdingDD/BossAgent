@@ -9,10 +9,14 @@ const t: TranslateFn = (key, options) => {
   return Object.keys(rest).length === 0 ? key : `${key} ${JSON.stringify(rest)}`;
 };
 
+/** 两阶段预览信封（ARCH §9.4）：`requiresConfirmation / confirmationId / preview` 在顶层；工具结果为 is_error → status 'error'。 */
 const preview = (title: string) => ({
   ok: false,
   code: 'CONFIRMATION_REQUIRED',
-  details: { requiresConfirmation: true, confirmationId: 'c1', preview: { action: 'x', title, target: {}, params: {}, impact: '', warnings: [] } },
+  message: title,
+  requiresConfirmation: true,
+  confirmationId: 'c1',
+  preview: { action: 'x', title, target: {}, params: {}, impact: '', warnings: [] },
 });
 
 describe('tool names', () => {
@@ -27,8 +31,12 @@ describe('tool names', () => {
 describe('toolSummary', () => {
   it('uses the server preview title while confirmation is pending', () => {
     const envelope = preview('解析简历档案 → 新增 12 项');
+    expect(toolSummary({ toolName: 'mcp__bossagent__upsert_profile_items', status: 'error', envelope }, t)).toBe('解析简历档案 → 新增 12 项');
     expect(toolSummary({ toolName: 'mcp__bossagent__upsert_profile_items', status: 'done', envelope }, t)).toBe('解析简历档案 → 新增 12 项');
-    expect(toolSummary({ toolName: 'mcp__bossagent__save_job_assessments', status: 'done', envelope: preview('保存岗位评估 × 3') }, t)).toBe('保存岗位评估 × 3');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_job_assessments', status: 'error', envelope: preview('保存岗位评估 × 3') }, t)).toBe('保存岗位评估 × 3');
+    // M2 的旧写法把预览放在 details 里；这种信封不再被识别为预览
+    const legacy = { ok: false, code: 'CONFIRMATION_REQUIRED', details: { requiresConfirmation: true, preview: { title: '旧' } } };
+    expect(toolSummary({ toolName: 'mcp__bossagent__upsert_profile_items', status: 'error', envelope: legacy }, t)).toBeNull();
   });
 
   it('summarises upsert results by created + updated', () => {
@@ -58,6 +66,21 @@ describe('toolSummary', () => {
     expect(toolSummary({ toolName: 'mcp__bossagent__set_candidate_status', status: 'running', args: { job_id: 5, status: 'shortlisted' } }, t)).toBe('tool.summary.setCandidate {"status":"jobs.candidate.status.shortlisted"}');
     expect(toolSummary({ toolName: 'mcp__bossagent__set_candidate_status', status: 'done', envelope: { ok: true, data: { id: 5, status: 'applied' } } }, t)).toBe('tool.summary.setCandidate {"status":"jobs.candidate.status.applied"}');
     expect(toolSummary({ toolName: 'mcp__bossagent__set_candidate_status', status: 'done' }, t)).toBeNull();
+  });
+
+  it('summarises the M3 suggestion / tailored tools', () => {
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_resume_suggestions', status: 'error', envelope: preview('保存建议草案 × 6') }, t)).toBe('保存建议草案 × 6');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_resume_suggestions', status: 'running', args: { items: [{}, {}, {}] } }, t)).toBe('tool.summary.saveSuggestions {"n":3}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_resume_suggestions', status: 'done', envelope: { ok: true, data: { id: 11, job_id: 5, revision: 1, items: [{}, {}] } } }, t)).toBe('tool.summary.saveSuggestions {"n":2}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume_suggestions', status: 'running', args: { job_id: 5 } }, t)).toBe('tool.summary.getSuggestions');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume_suggestions', status: 'done', envelope: { ok: true, data: null } }, t)).toBe('tool.summary.getSuggestionsNone');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_resume_suggestions', status: 'done', envelope: { ok: true, data: { id: 11, revision: 2, items: [{}] } } }, t)).toBe('tool.summary.getSuggestionsVersion {"version":2,"n":1}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_tailored_resume', status: 'running', args: { content_blocks: [{}, {}, {}, {}] } }, t)).toBe('tool.summary.saveTailoredResume {"n":4}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__save_tailored_resume', status: 'done', envelope: { ok: true, data: { id: 3, revision: 1, blocks: [{}, {}] } } }, t)).toBe('tool.summary.saveTailoredResume {"n":2}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_tailored_resumes', status: 'running' }, t)).toBe('tool.summary.listTailoredResumes');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_tailored_resumes', status: 'done', envelope: { ok: true, data: [{ id: 3 }] } }, t)).toBe('tool.summary.listTailoredResumesCount {"n":1}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_tailored_resume', status: 'done', envelope: { ok: true, data: { id: 3, revision: 4, blocks: [] } } }, t)).toBe('tool.summary.getTailoredResumeVersion {"version":4}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_tailored_resume', status: 'done', envelope: { ok: true, data: { id: 3, blocks: [] } } }, t)).toBe('tool.summary.getTailoredResume');
   });
 
   it('returns nothing for other tools and for failures', () => {

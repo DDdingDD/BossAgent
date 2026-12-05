@@ -118,14 +118,18 @@ export type PiAgentEvent =
 
 /* ---------- MCP 信封与确认票据 ---------- */
 
+/**
+ * BossAgent MCP 信封（ARCH §9.4）：成功 `{ok:true,data}`；失败 `{ok:false,code,message,details}`；
+ * 两阶段预览 `CONFIRMATION_REQUIRED` 的 `requiresConfirmation / confirmationId / preview` 在**顶层**（不在 details 里）。
+ */
 export interface ToolEnvelope {
   ok: boolean;
   code?: string;
   message?: string;
+  requiresConfirmation?: boolean;
+  confirmationId?: string;
+  preview?: ConfirmationPreview;
   details?: {
-    requiresConfirmation?: boolean;
-    confirmationId?: string;
-    preview?: ConfirmationPreview;
     [key: string]: unknown;
   };
   data?: unknown;
@@ -662,6 +666,97 @@ export interface AgentAssessment {
   reasons: string[];
   model: string | null;
   assessed_at: string;
+}
+
+/* ---------- 建议审阅（PRD F-07-01 / F-07-02 / F-07-03；ARCH §9.2、§10.5） ---------- */
+
+/** 建议 / 定制简历关联的岗位卡片（`JobBrief`，不含 JD）。 */
+export interface JobBrief {
+  id: number;
+  title: string;
+  company: string;
+  city: string;
+  salary_text: string;
+}
+
+/** 一条 JD 要求：`text` 为概括，`quote` 为 JD 原文（逐字，可空）。 */
+export interface JdRequirement {
+  text: string;
+  quote: string;
+}
+
+/** JD 拆解三档。 */
+export interface JdRequirements {
+  required: JdRequirement[];
+  preferred: JdRequirement[];
+  nice_to_have: JdRequirement[];
+}
+
+/** rewrite 改写 / emphasize 强调 / add 补充 / needs_confirmation 待确认。 */
+export type SuggestionAction = 'rewrite' | 'emphasize' | 'add' | 'needs_confirmation' | string;
+/** safe 有已确认档案支撑 / needs_confirmation 待确认 / avoid 不得进正文。 */
+export type SuggestionRisk = 'safe' | 'needs_confirmation' | 'avoid' | string;
+/** pending 待定 / approved 已接受 / rejected 已拒绝。 */
+export type SuggestionDecision = 'pending' | 'approved' | 'rejected' | string;
+
+/** 一条建议（`ItemView`）：Agent 原文 + 审阅层 + 生效值；`ref` 形如 `S3`。 */
+export interface SuggestionItem {
+  /** 版本内稳定的编号（界面 `S<n>`）；重新生成后重新分配。 */
+  suggestion_item_id: number;
+  ref: string;
+  action: SuggestionAction;
+  /** rewrite / emphasize 时的简历原文。 */
+  original: string;
+  suggestion: string;
+  /** 对应的 JD 原文（逐字）。 */
+  jd_quote: string;
+  /** 生效绑定的档案项 id 与 `[P-n]` 引用（重新绑定后的，否则 Agent 的）。 */
+  profile_item_ids: number[];
+  profile_refs: string[];
+  /** 生效风险：重新绑定后的评估 ?? Agent 给出的风险。 */
+  risk: SuggestionRisk;
+  decision: SuggestionDecision;
+  edited_text: string | null;
+  /** `edited_text ?? suggestion`：进入定制简历的文本必须与它逐字相同。 */
+  effective_text: string;
+  /** 评估有效（文本未在评估后改动）、风险为 safe 且有绑定；绑定是否仍已确认在保存时复核。 */
+  approvable: boolean;
+}
+
+export interface SuggestionCounts {
+  total: number;
+  approved: number;
+  rejected: number;
+  pending: number;
+  safe: number;
+  needs_confirmation: number;
+  avoid: number;
+}
+
+/** `GET /api/suggestions` 列表项（不含条目正文）；审阅决定不改 `revision`，重新生成才递增。 */
+export interface SuggestionSummary {
+  id: number;
+  project_id: number;
+  job_id: number;
+  job: JobBrief;
+  revision: number;
+  /** draft（一条都没审）/ reviewed。 */
+  status: string;
+  counts: SuggestionCounts;
+  updated_at: string;
+}
+
+export interface SuggestionView extends SuggestionSummary {
+  jd_requirements: JdRequirements;
+  items: SuggestionItem[];
+  created_at: string;
+}
+
+/** `PUT /api/suggestions/:id/decisions` 的一条：省略 `edited_text` 表示清除已保存的编辑。 */
+export interface DecisionInput {
+  item_id: number;
+  decision: SuggestionDecision;
+  edited_text?: string;
 }
 
 /* ---------- 桌面桥接（preload.cjs） ---------- */

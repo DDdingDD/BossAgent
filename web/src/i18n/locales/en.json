@@ -304,6 +304,7 @@
   "resume": {
     "title": "Resume & profile",
     "noProject": "Select or create a track on the left first.",
+    "tabs": { "profile": "Profile", "review": "Review suggestions" },
     "parse": {
       "start": "Parse resume",
       "startHint": "Send /skill:resume-match to the Agent to parse the latest resume",
@@ -385,7 +386,9 @@
       "restore": "Restore to pending",
       "split": "Split",
       "focused": "Located profile item",
-      "dismissFocus": "Dismiss"
+      "dismissFocus": "Dismiss",
+      "sourceJump": "Show source message",
+      "sourceJumpMissing": "The source message cannot be located: switch back to the chat that saved this suggestion"
     },
     "editor": {
       "createTitle": "Add profile item",
@@ -410,6 +413,8 @@
       "partTitle": "Item {{n}}",
       "addPart": "Add another item",
       "removePart": "Remove this item",
+      "confirmFactTitle": "Confirm this experience is true",
+      "confirmFactHint": "Creates a profile item sourced from the chat (From chat). It is confirmed automatically after saving and used to rebind this suggestion.",
       "saved": {
         "create": "Pending profile item added",
         "edit": "Saved",
@@ -434,6 +439,68 @@
       "empty": "This version has no text layer.",
       "highlightMissing": "The quote is not in the displayed text (it may be truncated or from another version).",
       "loadFailed": "Failed to read the text: {{message}}"
+    },
+    "review": {
+      "listTitle": "Suggestion drafts",
+      "empty": "No suggestion drafts yet: ask the Agent in the chat to tailor your resume for a job (/skill:tailor-resume)",
+      "emptyDetail": "Select a job on the left to see its suggestions",
+      "noDraft": "This job has no suggestion draft yet",
+      "loadFailed": "Failed to load suggestions: {{message}}",
+      "status": { "draft": "To review", "reviewed": "Reviewed" },
+      "progress": "{{approved}} / {{total}} accepted",
+      "revision": "Revision {{n}}",
+      "jd": {
+        "title": "JD requirements",
+        "summary": "Required {{required}} · Preferred {{preferred}} · Nice to have {{nice}}",
+        "required": "Required",
+        "preferred": "Preferred",
+        "nice_to_have": "Nice to have"
+      },
+      "action": { "rewrite": "Rewrite", "emphasize": "Emphasize", "add": "Add", "needs_confirmation": "Needs confirmation" },
+      "risk": { "safe": "Supported", "needs_confirmation": "Needs confirmation", "avoid": "Do not use" },
+      "decision": { "pending": "Pending", "approved": "Accepted", "rejected": "Rejected" },
+      "edited": "Edited",
+      "jdQuote": "JD: ",
+      "original": "Original resume text",
+      "bindings": "Evidence: ",
+      "noBindings": "No profile items bound",
+      "cantApprove": {
+        "avoid": "This requirement is a risk for you; it must not go into the resume",
+        "no_binding": "Rebind profile items first, or confirm this experience is true",
+        "not_safe": "Rebind confirmed profile items first, or confirm this experience is true",
+        "text_changed": "The text changed after evaluation: rebind or confirm this experience is true first"
+      },
+      "approve": "Accept",
+      "reject": "Reject",
+      "undo": "Undo",
+      "edit": "Edit",
+      "editTitle": "Edit suggestion {{ref}}",
+      "editHint": "After an edit the suggestion goes back to pending and must be rebound (or confirmed) before it can be accepted; restoring the original text withdraws the edit.",
+      "editText": "Suggested text",
+      "editCount": "{{n}} / {{max}} chars",
+      "rebind": "Rebind",
+      "rebindTitle": "Rebind {{ref}}",
+      "rebindHint": "Pick the confirmed profile items that support it (at least 1). The risk becomes Supported, the suggestion goes back to pending and must be accepted again.",
+      "rebindEmpty": "No confirmed profile items to bind",
+      "rebindAction": "Bind {{n}} item(s)",
+      "rebindFailed": "Failed to rebind {{ref}}: {{message}}",
+      "confirmFact": {
+        "label": "I confirm this experience is true",
+        "noSource": "The chat that saved this suggestion cannot be located: switch back to that session",
+        "done": "Experience recorded and confirmed; {{ref}} was rebound"
+      },
+      "save": "Save review decisions",
+      "saved": "Review decisions saved",
+      "savedNotice": "The Agent saved a suggestion draft for \"{{job}}\"; open it from the tool card",
+      "saveFailed": "Save failed: {{message}}",
+      "revisionChanged": "The draft was regenerated; unsaved changes were discarded. Please review again.",
+      "dirty": "{{n}} unsaved",
+      "clean": "No unsaved changes",
+      "continue": "Continue: ask the Agent for the tailored resume",
+      "generateUnsaved": "Save the review decisions first",
+      "generateNoApproved": "Accept at least one suggestion before generating the tailored resume",
+      "generateSent": "Asked the Agent to tailor the resume for \"{{job}}\"; review and confirm in the chat page",
+      "generateUnaccepted": "The Agent did not accept the request ({{disposition}}); send /skill:tailor-resume in the chat page"
     }
   },
   "chat": {
@@ -472,7 +539,8 @@
     "approvedWaitFailed": "The approval notification was not sent: {{reason}} The ticket remains approved; click “Retry notification” when the agent is ready.",
     "approvedNotifyFailed": "Failed to send the approval notification: {{message}}. The ticket remains approved; click “Retry notification” when the agent is ready.",
     "rejectedWaitFailed": "The rejection notification was not sent: {{reason}} The ticket is rejected and will not be retried automatically.",
-    "rejectedNotifyFailed": "Failed to send the rejection notification: {{message}}. The ticket is rejected and will not be retried automatically."
+    "rejectedNotifyFailed": "Failed to send the rejection notification: {{message}}. The ticket is rejected and will not be retried automatically.",
+    "sourceMissing": "The source message cannot be located: its session may have been deleted"
   },
   "tool": {
     "running": "Running",
@@ -483,6 +551,7 @@
     "duration": "{{ms}} ms",
     "needsConfirmation": "Runs only after you confirm",
     "truncated": "Content exceeds 20 KB and has been truncated.",
+    "openReview": "Review",
     "summary": {
       "upsertDone": "Parse resume → {{n}} profile items filed for review",
       "confirmDone": "Confirm profile items × {{n}}",
@@ -493,7 +562,16 @@
       "listCandidates": "Read candidate list",
       "listCandidatesCount": "Read candidate list · {{n}} items",
       "setCandidate": "Candidate status → {{status}}",
-      "saveAssessments": "Save job assessments × {{n}}"
+      "saveAssessments": "Save job assessments × {{n}}",
+      "saveSuggestions": "Save suggestion draft × {{n}} items",
+      "getSuggestions": "Read suggestion draft",
+      "getSuggestionsNone": "Read suggestion draft → none",
+      "getSuggestionsVersion": "Read suggestion draft v{{version}} · {{n}} items",
+      "saveTailoredResume": "Save tailored resume × {{n}} blocks",
+      "listTailoredResumes": "Read tailored resume list",
+      "listTailoredResumesCount": "Read tailored resume list · {{n}} resume(s)",
+      "getTailoredResume": "Read tailored resume",
+      "getTailoredResumeVersion": "Read tailored resume v{{version}}"
     }
   },
   "message": {

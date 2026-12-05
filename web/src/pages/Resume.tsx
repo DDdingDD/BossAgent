@@ -1,4 +1,5 @@
-// 简历与档案页（PRD F-03 / F-05 入口）：左栏上传 + 版本历史（F-03-05）；右栏求职画像摘要（F-03-07）+ 档案项列表（F-03-04 / F-03-06）。
+// 简历与档案页（PRD F-03 / F-05 入口）：「档案」标签 = 左栏上传 + 版本历史（F-03-05）；右栏求职画像摘要（F-03-07）+ 档案项列表（F-03-04 / F-03-06）。
+// 「建议审阅」标签 = components/resumes/ReviewPanel（M3，F-07-02 … F-07-04）。标签与选中目标提升到 App 级，便于聊天 / 抽屉深链。
 // 列表数据走 useProfile（状态 Tab + 类型筛选 + 游标翻页，`profile.updated` 到达时重拉）；写操作全部走 REST，结果经全局提示反馈。
 // 解析触发（F-03-02）：上传成功 → 登记到 App 级待解析，Pi 就绪后 App 自动发送 /skill:resume-match；
 // 未自动发出时这里显示「开始解析」；「生成求职画像」发送同一技能的流程 B。
@@ -15,18 +16,26 @@ import { ProfileItemList, type CardActions } from '../components/profile/Profile
 import { ProfileItemModal, type EditorState } from '../components/profile/ProfileItemModal';
 import { ResumeTextDrawer } from '../components/profile/ResumeTextDrawer';
 import { ResumeUploader } from '../components/profile/ResumeUploader';
+import { ReviewPanel } from '../components/resumes/ReviewPanel';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import { useProfile } from '../hooks/useProfile';
 import type { useProjects } from '../hooks/useProjects';
 import { PROFILE_PROMPT, dispositionAccepted, pendingParseForProject, type PendingParse } from '../profile/autoParse';
 import { IDS_MAX, chunk, collectIds } from '../profile/batch';
 import { BUTTON, CHIP, HINT, PRIMARY, SECTION } from '../profile/styles';
+import { conversationSourceOf, type ConversationSource } from '../resumes/suggestions';
 import type { ProfileItem, ProfileStatus, ProfileSummaryView, ResumeView } from '../types';
 import { formatTime } from '../util';
+
+export type ResumeTab = 'profile' | 'review';
+
+const RESUME_TABS: ResumeTab[] = ['profile', 'review'];
 
 interface ResumeProps {
   projects: ReturnType<typeof useProjects>;
   stream: ReturnType<typeof useAgentStream>;
+  tab: ResumeTab;
+  onTabChange: (tab: ResumeTab) => void;
   onNotice: (message: string) => void;
   /** 待解析的上传（App 级，切页不丢）；Pi 就绪后 App 自动发送。 */
   pendingParse: PendingParse | null;
@@ -38,20 +47,44 @@ interface ResumeProps {
   /** 要定位的档案项 id（对话里点击 `[P-n]`）；读取完成后经 onFocusHandled 清除。 */
   focusItemId: number | null;
   onFocusHandled: () => void;
+  /** 建议审阅要选中的岗位（工具卡片「去审阅」/ Agent 保存草案后）；处理完经 onReviewHandled 清除。 */
+  reviewJobId: number | null;
+  onReviewHandled: () => void;
+  /** 对话来源档案项的「查看来源消息」：切到对话页定位工具卡片。 */
+  onShowSourceMessage: (source: ConversationSource) => void;
+  /** 点击绑定芯片 `[P-n]`：切到档案标签定位。 */
+  onProfileRef: (id: number) => void;
 }
 
 function yearsText(years: number): string {
   return Number.isInteger(years) ? String(years) : years.toFixed(1);
 }
 
-export function Resume({ projects, stream, onNotice, pendingParse, parseSending, onParseRequested, onParseNow, focusItemId, onFocusHandled }: ResumeProps) {
+export function Resume({
+  projects,
+  stream,
+  tab,
+  onTabChange,
+  onNotice,
+  pendingParse,
+  parseSending,
+  onParseRequested,
+  onParseNow,
+  focusItemId,
+  onFocusHandled,
+  reviewJobId,
+  onReviewHandled,
+  onShowSourceMessage,
+  onProfileRef,
+}: ResumeProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
   const currentPendingParse = pendingParseForProject(pendingParse, projectId);
   const agentStatus = stream.snapshot?.status ?? 'idle';
   const canSend = agentStatus === 'ready' && stream.connection === 'open';
   const [profileSending, setProfileSending] = useState(false);
-  const [tab, setTab] = useState<ProfileStatus>('pending');
+  // 档案项列表自己的状态 Tab（待确认 / 已确认 / 已拒绝），与页面级标签（档案 / 建议审阅）区分
+  const [statusTab, setStatusTab] = useState<ProfileStatus>('pending');
   const [kind, setKind] = useState('');
   const [selected, setSelected] = useState<number[]>([]);
   const [busyIds, setBusyIds] = useState<ReadonlySet<number>>(() => new Set());
@@ -68,7 +101,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
   const [summaryNonce, setSummaryNonce] = useState(0);
   const [focusedItem, setFocusedItem] = useState<ProfileItem | null>(null);
   const updatedSeq = stream.profileUpdated?.seq ?? null;
-  const list = useProfile(projectId, { status: tab, kind }, updatedSeq, stream.dataRevision);
+  const list = useProfile(projectId, { status: statusTab, kind }, updatedSeq, stream.dataRevision);
 
   useEffect(() => {
     if (projectId === null) {
@@ -138,7 +171,7 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
       .get(focusItemId, projectId)
       .then((item) => {
         if (cancelled) return;
-        setTab(item.status);
+        setStatusTab(item.status);
         setKind('');
         setSelected([]);
         setFocusedItem(item);
@@ -206,8 +239,8 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
     }
   };
 
-  const changeTab = (next: ProfileStatus) => {
-    setTab(next);
+  const changeStatusTab = (next: ProfileStatus) => {
+    setStatusTab(next);
     setSelected([]);
   };
 
@@ -296,6 +329,10 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
     onRestore: (item) => void run([item.id], t('resume.actions.restoreDone'), () => api.profile.patch(item.id, { status: 'pending' }, projectId)),
     onSplit: (item) => setEditor({ mode: 'split', item }),
     onShowQuote: (item) => void showQuote(item),
+    onShowSource: (item) => {
+      const source = conversationSourceOf(item);
+      if (source) onShowSourceMessage(source);
+    },
   };
 
   const pendingTotal = list.counts?.pending ?? 0;
@@ -303,128 +340,150 @@ export function Resume({ projects, stream, onNotice, pendingParse, parseSending,
   return (
     <div className="flex h-full flex-col">
       <PageHeader title={t('resume.title')}>
-        {currentPendingParse ? (
-          <button
-            type="button"
-            disabled={!canSend || parseSending}
-            onClick={onParseNow}
-            className={PRIMARY}
-            title={canSend ? t('resume.parse.startHint') : t('chat.placeholderNotReady')}
-          >
-            {parseSending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-            {t('resume.parse.start')}
-          </button>
+        {tab === 'profile' ? (
+          <>
+            {currentPendingParse ? (
+              <button
+                type="button"
+                disabled={!canSend || parseSending}
+                onClick={onParseNow}
+                className={PRIMARY}
+                title={canSend ? t('resume.parse.startHint') : t('chat.placeholderNotReady')}
+              >
+                {parseSending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                {t('resume.parse.start')}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={!canSend || profileSending}
+              onClick={() => void sendProfilePrompt()}
+              className={BUTTON}
+              title={canSend ? t('resume.parse.profileHint') : t('chat.placeholderNotReady')}
+            >
+              {profileSending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              {t('resume.parse.profile')}
+            </button>
+            <button type="button" onClick={() => setEditor({ mode: 'create' })} className={BUTTON}>
+              <Plus className="h-3.5 w-3.5" />
+              {t('resume.actions.create')}
+            </button>
+          </>
         ) : null}
-        <button
-          type="button"
-          disabled={!canSend || profileSending}
-          onClick={() => void sendProfilePrompt()}
-          className={BUTTON}
-          title={canSend ? t('resume.parse.profileHint') : t('chat.placeholderNotReady')}
-        >
-          {profileSending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-          {t('resume.parse.profile')}
-        </button>
-        <button type="button" onClick={() => setEditor({ mode: 'create' })} className={BUTTON}>
-          <Plus className="h-3.5 w-3.5" />
-          {t('resume.actions.create')}
-        </button>
       </PageHeader>
-      {currentPendingParse && !canSend ? (
+      <div className="flex items-center gap-1 border-b border-border px-4 py-2" role="tablist">
+        {RESUME_TABS.map((key) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            onClick={() => onTabChange(key)}
+            className={`rounded-md px-2 py-1 text-xs ${tab === key ? 'bg-accent-soft font-medium text-accent' : 'text-ink-2 hover:bg-hover hover:text-ink'}`}
+          >
+            {t(`resume.tabs.${key}`)}
+          </button>
+        ))}
+      </div>
+      {tab === 'profile' && currentPendingParse && !canSend ? (
         <div className="mx-4 mt-2 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn">
           {t('resume.parse.waiting', { version: currentPendingParse.version, status: t(`status.${agentStatus}`) })}
         </div>
       ) : null}
-      <div className="flex min-h-0 flex-1">
-        <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-r border-border">
-          <div className="border-b border-border p-4">
-            <ResumeUploader projectId={projectId} disabled={false} onUploaded={onUploaded} />
-          </div>
-          <div className="p-4">
-            <div className="flex items-center justify-between">
-              <h3 className={SECTION}>{t('resume.upload.title')}</h3>
-              <button type="button" disabled={resumesLoading} onClick={reloadResumes} className="p-1 text-ink-3 hover:text-ink" title={t('jobs.filter.refresh')}>
-                <RefreshCw className={`h-3.5 w-3.5 ${resumesLoading ? 'animate-spin' : ''}`} />
-              </button>
+      {tab === 'review' ? (
+        <ReviewPanel projectId={projectId} stream={stream} onNotice={onNotice} reviewJobId={reviewJobId} onReviewHandled={onReviewHandled} onProfileRef={onProfileRef} />
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-r border-border">
+            <div className="border-b border-border p-4">
+              <ResumeUploader projectId={projectId} disabled={false} onUploaded={onUploaded} />
             </div>
-            {resumesError ? <div className="mt-2 text-xs text-bad">{t('resume.upload.loadFailed', { message: resumesError })}</div> : null}
-            {!resumesError && resumes.length === 0 ? (
-              <div className="mt-2 text-xs text-ink-3">{resumesLoading ? t('common.loading') : t('resume.upload.empty')}</div>
-            ) : null}
-            <ul className="mt-2 space-y-1.5">
-              {resumes.map((resume, index) => (
-                <li key={resume.id} className="rounded-lg border border-border bg-canvas p-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs text-accent">v{resume.version}</span>
-                    {index === 0 ? <span className="rounded-full bg-ok-soft px-1.5 py-0 text-[11px] text-ok">{t('resume.upload.latest')}</span> : null}
-                    <span className="ml-auto text-xs uppercase text-ink-3">{resume.format}</span>
-                  </div>
-                  <div className="mt-1 truncate text-xs text-ink-2" title={resume.file_name}>
-                    {resume.file_name}
-                  </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-3">
-                    <span>{t('resume.upload.columns.chars', { n: resume.text_chars })}</span>
-                    <span>{formatTime(resume.created_at)}</span>
-                    {resume.needs_ocr ? <span className="rounded-full bg-warn-soft px-1.5 py-0 text-[11px] text-warn">{t('resume.upload.needsOcr')}</span> : null}
-                  </div>
-                  {resume.needs_ocr ? <div className="mt-1 text-xs text-warn">{t('resume.upload.needsOcrHint')}</div> : null}
-                  <button type="button" onClick={() => setViewer({ resume, highlight: null })} className={`${BUTTON} mt-2`}>
-                    <FileText className="h-3.5 w-3.5" />
-                    {t('resume.upload.viewText')}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </aside>
+            <div className="p-4">
+              <div className="flex items-center justify-between">
+                <h3 className={SECTION}>{t('resume.upload.title')}</h3>
+                <button type="button" disabled={resumesLoading} onClick={reloadResumes} className="p-1 text-ink-3 hover:text-ink" title={t('jobs.filter.refresh')}>
+                  <RefreshCw className={`h-3.5 w-3.5 ${resumesLoading ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+              {resumesError ? <div className="mt-2 text-xs text-bad">{t('resume.upload.loadFailed', { message: resumesError })}</div> : null}
+              {!resumesError && resumes.length === 0 ? (
+                <div className="mt-2 text-xs text-ink-3">{resumesLoading ? t('common.loading') : t('resume.upload.empty')}</div>
+              ) : null}
+              <ul className="mt-2 space-y-1.5">
+                {resumes.map((resume, index) => (
+                  <li key={resume.id} className="rounded-lg border border-border bg-canvas p-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs text-accent">v{resume.version}</span>
+                      {index === 0 ? <span className="rounded-full bg-ok-soft px-1.5 py-0 text-[11px] text-ok">{t('resume.upload.latest')}</span> : null}
+                      <span className="ml-auto text-xs uppercase text-ink-3">{resume.format}</span>
+                    </div>
+                    <div className="mt-1 truncate text-xs text-ink-2" title={resume.file_name}>
+                      {resume.file_name}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-3">
+                      <span>{t('resume.upload.columns.chars', { n: resume.text_chars })}</span>
+                      <span>{formatTime(resume.created_at)}</span>
+                      {resume.needs_ocr ? <span className="rounded-full bg-warn-soft px-1.5 py-0 text-[11px] text-warn">{t('resume.upload.needsOcr')}</span> : null}
+                    </div>
+                    {resume.needs_ocr ? <div className="mt-1 text-xs text-warn">{t('resume.upload.needsOcrHint')}</div> : null}
+                    <button type="button" onClick={() => setViewer({ resume, highlight: null })} className={`${BUTTON} mt-2`}>
+                      <FileText className="h-3.5 w-3.5" />
+                      {t('resume.upload.viewText')}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </aside>
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          <section className="border-b border-border px-4 py-3">
-            <div className="flex items-center gap-2">
-              <h3 className={SECTION}>{t('resume.summary.title')}</h3>
-              <button
-                type="button"
-                onClick={() => setSummaryNonce((n) => n + 1)}
-                className="p-1 text-ink-3 hover:text-ink"
-                title={t('jobs.filter.refresh')}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
-              <span className={HINT}>{t('resume.summary.hint')}</span>
-            </div>
-            {summaryError ? <div className="mt-1 text-xs text-bad">{t('resume.summary.loadFailed', { message: summaryError })}</div> : null}
-            {!summaryError && summary === null ? <div className="mt-1 text-xs text-ink-3">{t('resume.summary.empty')}</div> : null}
-            {summary ? (
-              <dl className="mt-2 grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1 text-sm">
-                <dt className="text-ink-3">{t('resume.summary.skills')}</dt>
-                <dd className="flex min-w-0 flex-wrap gap-1">
-                  {summary.skills.length === 0 ? <span className="text-ink-3">—</span> : summary.skills.map((skill) => <span key={skill} className={CHIP}>{skill}</span>)}
-                </dd>
-                <dt className="text-ink-3">{t('resume.summary.years')}</dt>
-                <dd className="text-ink">{summary.years === null ? <span className="text-ink-3">—</span> : t('resume.summary.yearsValue', { years: yearsText(summary.years) })}</dd>
-                <dt className="text-ink-3">{t('resume.summary.education')}</dt>
-                <dd className="text-ink">{summary.education ? summary.education.label : <span className="text-ink-3">—</span>}</dd>
-              </dl>
-            ) : null}
-          </section>
-          <ProfileItemList
-            list={list}
-            tab={tab}
-            onTabChange={changeTab}
-            kind={kind}
-            onKindChange={changeKind}
-            selected={selected}
-            onToggleSelect={toggleSelect}
-            onMerge={openMerge}
-            onConfirmAll={() => setConfirmAllOpen(true)}
-            busyIds={busyIds}
-            card={card}
-            pinned={focusedItem ? { item: focusedItem, onDismiss: () => setFocusedItem(null) } : null}
-          />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <section className="border-b border-border px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h3 className={SECTION}>{t('resume.summary.title')}</h3>
+                <button
+                  type="button"
+                  onClick={() => setSummaryNonce((n) => n + 1)}
+                  className="p-1 text-ink-3 hover:text-ink"
+                  title={t('jobs.filter.refresh')}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+                <span className={HINT}>{t('resume.summary.hint')}</span>
+              </div>
+              {summaryError ? <div className="mt-1 text-xs text-bad">{t('resume.summary.loadFailed', { message: summaryError })}</div> : null}
+              {!summaryError && summary === null ? <div className="mt-1 text-xs text-ink-3">{t('resume.summary.empty')}</div> : null}
+              {summary ? (
+                <dl className="mt-2 grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1 text-sm">
+                  <dt className="text-ink-3">{t('resume.summary.skills')}</dt>
+                  <dd className="flex min-w-0 flex-wrap gap-1">
+                    {summary.skills.length === 0 ? <span className="text-ink-3">—</span> : summary.skills.map((skill) => <span key={skill} className={CHIP}>{skill}</span>)}
+                  </dd>
+                  <dt className="text-ink-3">{t('resume.summary.years')}</dt>
+                  <dd className="text-ink">{summary.years === null ? <span className="text-ink-3">—</span> : t('resume.summary.yearsValue', { years: yearsText(summary.years) })}</dd>
+                  <dt className="text-ink-3">{t('resume.summary.education')}</dt>
+                  <dd className="text-ink">{summary.education ? summary.education.label : <span className="text-ink-3">—</span>}</dd>
+                </dl>
+              ) : null}
+            </section>
+            <ProfileItemList
+              list={list}
+              tab={statusTab}
+              onTabChange={changeStatusTab}
+              kind={kind}
+              onKindChange={changeKind}
+              selected={selected}
+              onToggleSelect={toggleSelect}
+              onMerge={openMerge}
+              onConfirmAll={() => setConfirmAllOpen(true)}
+              busyIds={busyIds}
+              card={card}
+              pinned={focusedItem ? { item: focusedItem, onDismiss: () => setFocusedItem(null) } : null}
+            />
+          </div>
+
+          {viewer ? <ResumeTextDrawer resume={viewer.resume} projectId={projectId} highlight={viewer.highlight} onClose={() => setViewer(null)} /> : null}
         </div>
-
-        {viewer ? <ResumeTextDrawer resume={viewer.resume} projectId={projectId} highlight={viewer.highlight} onClose={() => setViewer(null)} /> : null}
-      </div>
+      )}
 
       {editor ? <ProfileItemModal editor={editor} projectId={projectId} onClose={() => setEditor(null)} onSaved={onSaved} /> : null}
 

@@ -17,6 +17,8 @@ export interface CardActions {
   onRestore: (item: ProfileItem) => void;
   onSplit: (item: ProfileItem) => void;
   onShowQuote: (item: ProfileItem) => void;
+  /** 对话来源项的「查看来源消息」（PRD F-07-04）；不传则卡片不显示该按钮。 */
+  onShowSource?: (item: ProfileItem) => void;
 }
 
 /** 对话里点击 `[P-n]` 定位到的档案项：固定显示在列表顶部（列表里可能还没翻到它）。 */

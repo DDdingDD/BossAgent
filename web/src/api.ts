@@ -10,6 +10,7 @@ import type {
   AuditItem,
   CandidateCard,
   CandidatePage,
+  DecisionInput,
   EnvReport,
   HealthResponse,
   JobDetail,
@@ -29,6 +30,8 @@ import type {
   ProviderView,
   ResumeText,
   ResumeView,
+  SuggestionSummary,
+  SuggestionView,
   TaskCurrentResponse,
   TaskEventsResponse,
   TaskLogsResponse,
@@ -287,5 +290,23 @@ export const api = {
       request<{ items: ProfileItem[] }>(`/api/profile/items/${id}/split${buildQuery({ project_id: projectId })}`, json({ items })),
     /** 只含已确认项；没有已确认项 → null。 */
     summary: (projectId?: number) => request<ProfileSummaryView | null>(`/api/profile/summary${buildQuery({ project_id: projectId })}`),
+  },
+
+  // 建议审阅（PRD F-07-02 / F-07-03）：审阅决定与重新绑定不改 revision（只有重新生成才递增）
+  suggestions: {
+    /** 方向内的建议草案摘要（最近更新在前）。 */
+    list: (projectId?: number) => request<SuggestionSummary[]>(`/api/suggestions${buildQuery({ project_id: projectId })}`),
+    /** 岗位当前的草案；没有 → null；岗位跨方向 404。 */
+    byJob: (jobId: number, projectId?: number) => request<SuggestionView | null>(`/api/jobs/${jobId}/suggestions${buildQuery({ project_id: projectId })}`),
+    get: (id: number, projectId?: number) => request<SuggestionView>(`/api/suggestions/${id}${buildQuery({ project_id: projectId })}`),
+    /**
+     * 保存审阅决定（整单原子）：`decision` 省略的条目沿用已有决定；`edited_text` 省略 = 清除已保存的编辑。
+     * 409 `REV_CONFLICT{expected_revision,current_revision}`（草案已重新生成）；400 / 422 带 `details.item_id`。
+     */
+    putDecisions: (id: number, body: { revision: number; decisions: DecisionInput[] }, projectId?: number) =>
+      request<SuggestionView>(`/api/suggestions/${id}/decisions${buildQuery({ project_id: projectId })}`, { ...json(body), method: 'PUT' }),
+    /** 用已确认档案项重新绑定一条建议：风险重评、决定重置为 pending（保留编辑文本）。 */
+    rebind: (id: number, itemId: number, body: { revision: number; profile_item_ids: number[] }, projectId?: number) =>
+      request<SuggestionView>(`/api/suggestions/${id}/items/${itemId}/rebind${buildQuery({ project_id: projectId })}`, json(body)),
   },
 };

@@ -1,9 +1,12 @@
 // 档案项卡片（PRD F-03-04 / AC-03-3）：`[P-id]` · 类型 · 标题（技能带熟练度）· 详情摘要 · 原文引用（点击在原文抽屉高亮）·
 // 来源（简历 vN / 手动 / 对话，含合并 / 拆分来源）· 录入时间；操作随状态变化：
 // 待确认 → 编辑 / 确认 / 拒绝 / 拆分；已确认 → 编辑 / 拒绝；已拒绝 → 编辑 / 恢复。
+// 对话来源的项多一个「查看来源消息」（PRD F-07-04）：切到保存那条建议的会话并高亮工具卡片。
 
 import { useTranslation } from 'react-i18next';
+import { MessageSquare } from 'lucide-react';
 import { detailLines, detailYears, sourceKey } from '../../profile/display';
+import { conversationSourceOf } from '../../resumes/suggestions';
 import { BUTTON, CHIP } from '../../profile/styles';
 import type { ProfileItem } from '../../types';
 import { formatTime } from '../../util';
@@ -21,6 +24,8 @@ interface ProfileItemCardProps {
   onRestore: (item: ProfileItem) => void;
   onSplit: (item: ProfileItem) => void;
   onShowQuote: (item: ProfileItem) => void;
+  /** 对话来源项的「查看来源消息」；不传则不显示该按钮。 */
+  onShowSource?: (item: ProfileItem) => void;
 }
 
 export function ProfileItemCard({
@@ -35,6 +40,7 @@ export function ProfileItemCard({
   onRestore,
   onSplit,
   onShowQuote,
+  onShowSource,
 }: ProfileItemCardProps) {
   const { t } = useTranslation();
   const lines = detailLines(item.detail);
@@ -42,6 +48,7 @@ export function ProfileItemCard({
   const origin = item.source_ref;
   const mergedFrom = Array.isArray(origin?.merged_from) ? (origin.merged_from as unknown[]).filter((v) => typeof v === 'number') : [];
   const splitFrom = typeof origin?.split_from === 'number' ? origin.split_from : null;
+  const source = item.source === 'conversation' ? conversationSourceOf(item) : null;
 
   return (
     <li className={`rounded-lg border bg-panel p-3 ${selected ? 'border-accent' : 'border-border'}`}>
@@ -114,6 +121,18 @@ export function ProfileItemCard({
             {t('resume.items.reject')}
           </button>
         )}
+        {onShowSource && item.source === 'conversation' ? (
+          <button
+            type="button"
+            disabled={busy || !source}
+            onClick={() => onShowSource(item)}
+            title={source ? t('resume.items.sourceJump') : t('resume.items.sourceJumpMissing')}
+            className={BUTTON}
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            {t('resume.items.sourceJump')}
+          </button>
+        ) : null}
       </div>
     </li>
   );

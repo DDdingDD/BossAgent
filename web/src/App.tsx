@@ -2,7 +2,8 @@
 // 数据钩子在此提升：方向决定 Agent WS 绑定（?project_id=），设置决定主题与语言；
 // 任务流 `/ws/tasks` 是全局通道，切方向不重连（AC-02-10）。
 // 页面间交接状态也在此提升（每次只挂载当前页面）：岗位页「分析新增」→ 对话输入框草稿；
-// 对话 / 岗位抽屉点击 `[P-n]` → 档案页定位项；档案重评结果的全局提示。
+// 对话 / 岗位抽屉点击 `[P-n]` → 档案页定位项；档案重评结果的全局提示；
+// M3：Agent 保存建议草案 / 工具卡片「去审阅」→ 简历页「建议审阅」选中岗位；档案卡片「查看来源消息」→ 切会话并定位工具卡片。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -20,9 +21,10 @@ import { useTaskStream } from './hooks/useTaskStream';
 import { Chat } from './pages/Chat';
 import { Interviews } from './pages/Interviews';
 import { Jobs } from './pages/Jobs';
-import { Resume } from './pages/Resume';
+import { Resume, type ResumeTab } from './pages/Resume';
 import { SettingsPage } from './pages/Settings';
 import { RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted, type PendingParse } from './profile/autoParse';
+import { savedSuggestionFromRun, type ConversationSource, type SavedSuggestion } from './resumes/suggestions';
 import type { ResumeView } from './types';
 
 type Page = 'chat' | 'settings' | 'jobs' | 'resume' | 'interviews';
@@ -101,13 +103,82 @@ export function App() {
   }, []);
   const onDraftConsumed = useCallback(() => setDraft(null), []);
 
-  // 对话消息 / 岗位抽屉里点击 `[P-n]`：切到档案页定位该项（档案页取到后即清空）
+  // 对话消息 / 岗位抽屉 / 建议卡片里点击 `[P-n]`：切到档案页「档案」标签定位该项（档案页取到后即清空）
+  const [resumeTab, setResumeTab] = useState<ResumeTab>('profile');
   const [focusItemId, setFocusItemId] = useState<number | null>(null);
   const focusProfileItemId = useCallback((id: number) => {
     setFocusItemId(id);
+    setResumeTab('profile');
     setPage('resume');
   }, []);
   const onFocusHandled = useCallback(() => setFocusItemId(null), []);
+
+  // 建议审阅的选中岗位（M3）：工具卡片「去审阅」、Agent 保存草案成功 → 切到「建议审阅」；审阅页取到后即清空
+  const [reviewJobId, setReviewJobId] = useState<number | null>(null);
+  const onReviewHandled = useCallback(() => setReviewJobId(null), []);
+  const openReview = useCallback((target: SavedSuggestion) => {
+    setResumeTab('review');
+    setReviewJobId(target.jobId);
+    setPage('resume');
+  }, []);
+
+  // Agent 保存建议草案：只跟踪实时看到的运行（历史消息重放出来的不算）。
+  // 在聊天页 → 直接切到「建议审阅」；在其他页 → 只提示，由工具卡片「去审阅」进入
+  const toolRuns = stream.toolRuns;
+  const liveRunsRef = useRef(new Set<string>());
+  useEffect(() => {
+    for (const [toolCallId, run] of Object.entries(toolRuns)) {
+      if (run.status === 'running') {
+        liveRunsRef.current.add(toolCallId);
+        continue;
+      }
+      if (!liveRunsRef.current.delete(toolCallId)) continue;
+      const saved = savedSuggestionFromRun(run);
+      if (!saved) continue;
+      if (page === 'chat') {
+        openReview(saved);
+      } else {
+        onNotice(t('resume.review.savedNotice', { job: saved.job ? `${saved.job.title} · ${saved.job.company}` : `#${saved.jobId}` }));
+      }
+    }
+  }, [toolRuns, page, openReview, onNotice, t]);
+
+  // 对话来源档案项的「查看来源消息」：先切到保存该建议的会话，再由对话页滚动并高亮对应工具卡片
+  const [sourceJump, setSourceJump] = useState<ConversationSource | null>(null);
+  const onSourceHandled = useCallback(() => setSourceJump(null), []);
+  const showSourceMessage = useCallback(
+    async (source: ConversationSource) => {
+      try {
+        const sessions = await api.sessions.list();
+        const target = sessions.find((item) => item.pi_session_id === source.sessionId) ?? null;
+        if (!target) {
+          onNotice(t('chat.sourceMissing'));
+          return;
+        }
+        if (!target.is_current) await api.sessions.switch(target.id);
+        setSourceJump(source);
+        setPage('chat');
+      } catch (e) {
+        onNotice(t('resume.actions.failed', { message: errorMessage(e) }));
+      }
+    },
+    [onNotice, t],
+  );
+  // 会话切换后消息列表里找不到该工具调用（8 秒内没有定位到）→ 撤回定位并提示
+  useEffect(() => {
+    if (!sourceJump) return undefined;
+    const timer = window.setTimeout(() => {
+      setSourceJump(null);
+      onNotice(t('chat.sourceMissing'));
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [sourceJump, onNotice, t]);
+
+  // 换方向：审阅目标与来源消息定位只对旧方向有意义
+  useEffect(() => {
+    setReviewJobId(null);
+    setSourceJump(null);
+  }, [projects.projectId]);
 
   // 档案确认 / 拒绝后的全库重评（ADR-013）：结果与当前页面无关，全局提示一次（岗位页另有顶栏常驻提示）
   const jobsUpdated = stream.jobsUpdated;
@@ -191,6 +262,9 @@ export function App() {
               draft={draft}
               onDraftConsumed={onDraftConsumed}
               onProfileRef={focusProfileItemId}
+              onOpenReview={openReview}
+              focusToolCallId={sourceJump?.toolCallId ?? null}
+              onFocusHandled={onSourceHandled}
             />
           ) : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
@@ -201,6 +275,8 @@ export function App() {
             <Resume
               projects={projects}
               stream={stream}
+              tab={resumeTab}
+              onTabChange={setResumeTab}
               onNotice={onNotice}
               pendingParse={pendingParse}
               parseSending={parseSending}
@@ -208,6 +284,10 @@ export function App() {
               onParseNow={() => void sendParse()}
               focusItemId={focusItemId}
               onFocusHandled={onFocusHandled}
+              reviewJobId={reviewJobId}
+              onReviewHandled={onReviewHandled}
+              onShowSourceMessage={(source) => void showSourceMessage(source)}
+              onProfileRef={focusProfileItemId}
             />
           ) : null}
           {page === 'interviews' ? <Interviews /> : null}

@@ -8,6 +8,7 @@ import { confirmAndAbortStreaming } from '../agentGuard';
 import { readyFailureReason, waitForReady, type ReadyWaitFailure } from '../agent/ready';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
+import type { SavedSuggestion } from '../resumes/suggestions';
 import type { Ticket } from '../types';
 import { ChatInput } from '../components/ChatInput';
 import { ConfirmationCard } from '../components/ConfirmationCard';
@@ -24,9 +25,14 @@ interface ChatProps {
   onDraftConsumed: () => void;
   /** 点击助手消息里的 `[P-n]` 引用：切到档案页定位。 */
   onProfileRef: (id: number) => void;
+  /** 工具卡片「去审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
+  onOpenReview: (target: SavedSuggestion) => void;
+  /** 档案卡片「查看来源消息」：滚动并高亮这张工具卡片；处理完回调清掉。 */
+  focusToolCallId: string | null;
+  onFocusHandled: () => void;
 }
 
-export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraftConsumed, onProfileRef }: ChatProps) {
+export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraftConsumed, onProfileRef, onOpenReview, focusToolCallId, onFocusHandled }: ChatProps) {
   const { t } = useTranslation();
   const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
   const status = snapshot?.status ?? 'idle';
@@ -229,7 +235,7 @@ export function Chat({ stream, projects, onOpenSettings, onNotice, draft, onDraf
       ) : null}
 
       <div className="min-h-0 flex-1">
-        <MessageList messages={messages} pendingMessage={pendingMessage} toolRuns={toolRuns} emptyText={t('chat.empty')} onProfileRef={onProfileRef} />
+        <MessageList messages={messages} pendingMessage={pendingMessage} toolRuns={toolRuns} emptyText={t('chat.empty')} onProfileRef={onProfileRef} onOpenReview={onOpenReview} focusToolCallId={focusToolCallId} onFocusHandled={onFocusHandled} />
       </div>
 
       {pendingTickets.length > 0 ? (

@@ -304,6 +304,7 @@
   "resume": {
     "title": "简历与档案",
     "noProject": "请先在左侧选择或创建方向。",
+    "tabs": { "profile": "档案", "review": "建议审阅" },
     "parse": {
       "start": "开始解析",
       "startHint": "向 Agent 发送 /skill:resume-match 解析最新简历",
@@ -385,7 +386,9 @@
       "restore": "恢复为待确认",
       "split": "拆分",
       "focused": "定位到的档案项",
-      "dismissFocus": "取消定位"
+      "dismissFocus": "取消定位",
+      "sourceJump": "查看来源消息",
+      "sourceJumpMissing": "定位不到来源消息：请切回保存这条建议的会话"
     },
     "editor": {
       "createTitle": "手动新增档案项",
@@ -410,6 +413,8 @@
       "partTitle": "第 {{n}} 项",
       "addPart": "再加一项",
       "removePart": "移除这一项",
+      "confirmFactTitle": "确认这段经历属实",
+      "confirmFactHint": "以对话为来源新建档案项（来源：对话确认）。保存后自动确认，并用它重新绑定这条建议。",
       "saved": {
         "create": "已新增待确认档案项",
         "edit": "已保存",
@@ -434,6 +439,68 @@
       "empty": "该版本没有文本层。",
       "highlightMissing": "引用不在当前显示的原文中（原文可能已截断或版本不同）。",
       "loadFailed": "原文读取失败：{{message}}"
+    },
+    "review": {
+      "listTitle": "建议草案",
+      "empty": "还没有建议草案：在对话里让 Agent 按岗位 JD 生成（/skill:tailor-resume）",
+      "emptyDetail": "在左侧选择岗位，查看它的建议",
+      "noDraft": "该岗位还没有建议草案",
+      "loadFailed": "建议加载失败：{{message}}",
+      "status": { "draft": "待审阅", "reviewed": "已审阅" },
+      "progress": "已接受 {{approved}} / {{total}}",
+      "revision": "第 {{n}} 版",
+      "jd": {
+        "title": "JD 要求拆解",
+        "summary": "必须 {{required}} · 优先 {{preferred}} · 加分 {{nice}}",
+        "required": "必须",
+        "preferred": "优先",
+        "nice_to_have": "加分"
+      },
+      "action": { "rewrite": "改写", "emphasize": "强调", "add": "补充", "needs_confirmation": "待确认" },
+      "risk": { "safe": "有依据", "needs_confirmation": "待确认", "avoid": "不要写" },
+      "decision": { "pending": "待定", "approved": "已接受", "rejected": "已拒绝" },
+      "edited": "已编辑",
+      "jdQuote": "对应 JD：",
+      "original": "简历原文",
+      "bindings": "依据：",
+      "noBindings": "没有绑定档案项",
+      "cantApprove": {
+        "avoid": "对你是风险项的要求，不能写进简历",
+        "no_binding": "先「重新绑定」档案项，或点「我确认这段经历属实」",
+        "not_safe": "先「重新绑定」已确认的档案项，或点「我确认这段经历属实」",
+        "text_changed": "文本在评估后改过：先「重新绑定」或「我确认这段经历属实」"
+      },
+      "approve": "接受",
+      "reject": "拒绝",
+      "undo": "撤销",
+      "edit": "编辑",
+      "editTitle": "编辑建议 {{ref}}",
+      "editHint": "编辑后这条建议回到待定，需重新绑定（或确认属实）后才能接受；改回原文即撤回编辑。",
+      "editText": "建议文本",
+      "editCount": "{{n}} / {{max}} 字",
+      "rebind": "重新绑定",
+      "rebindTitle": "重新绑定 {{ref}}",
+      "rebindHint": "勾选作为依据的已确认档案项（至少 1 个）。绑定后风险重评为「有依据」，这条建议回到待定，需重新接受。",
+      "rebindEmpty": "没有已确认的档案项可绑定",
+      "rebindAction": "绑定 {{n}} 项",
+      "rebindFailed": "{{ref}} 重新绑定失败：{{message}}",
+      "confirmFact": {
+        "label": "我确认这段经历属实",
+        "noSource": "定位不到保存这条建议的对话：请切回当时的会话",
+        "done": "已记录并确认这段经历，{{ref}} 已重新绑定"
+      },
+      "save": "保存审阅决定",
+      "saved": "审阅决定已保存",
+      "savedNotice": "Agent 已保存「{{job}}」的建议草案，可从工具卡片进入审阅",
+      "saveFailed": "保存失败：{{message}}",
+      "revisionChanged": "草案已被重新生成，未保存的改动已作废，请重新审阅",
+      "dirty": "{{n}} 条未保存",
+      "clean": "没有未保存的改动",
+      "continue": "继续：让 Agent 生成定制简历",
+      "generateUnsaved": "先保存审阅决定",
+      "generateNoApproved": "至少接受一条建议后才能生成定制简历",
+      "generateSent": "已请 Agent 为「{{job}}」生成定制简历，请到对话页查看并确认",
+      "generateUnaccepted": "Agent 未受理该请求（{{disposition}}），可到对话页手动发送 /skill:tailor-resume"
     }
   },
   "chat": {
@@ -472,7 +539,8 @@
     "approvedWaitFailed": "未发送批准通知：{{reason}}票据仍为已批准状态；请在 Agent 就绪后点击“重试通知”。",
     "approvedNotifyFailed": "批准通知发送失败：{{message}}。票据仍为已批准状态；请在 Agent 就绪后点击“重试通知”。",
     "rejectedWaitFailed": "未发送拒绝通知：{{reason}}票据已处于拒绝终态，不会自动重试。",
-    "rejectedNotifyFailed": "拒绝通知发送失败：{{message}}。票据已处于拒绝终态，不会自动重试。"
+    "rejectedNotifyFailed": "拒绝通知发送失败：{{message}}。票据已处于拒绝终态，不会自动重试。",
+    "sourceMissing": "定位不到来源消息：所在会话可能已被删除"
   },
   "tool": {
     "running": "执行中",
@@ -483,6 +551,7 @@
     "duration": "{{ms}} ms",
     "needsConfirmation": "需要你确认后才会执行",
     "truncated": "内容超过 20 KB，已截断显示。",
+    "openReview": "去审阅",
     "summary": {
       "upsertDone": "解析简历档案 → 写入 {{n}} 项待确认档案",
       "confirmDone": "确认档案项 × {{n}}",
@@ -493,7 +562,16 @@
       "listCandidates": "读取候选列表",
       "listCandidatesCount": "读取候选列表 · {{n}} 条",
       "setCandidate": "候选状态 → {{status}}",
-      "saveAssessments": "保存岗位评估 × {{n}}"
+      "saveAssessments": "保存岗位评估 × {{n}}",
+      "saveSuggestions": "保存建议草案 × {{n}} 条",
+      "getSuggestions": "读取建议草案",
+      "getSuggestionsNone": "读取建议草案 → 暂无",
+      "getSuggestionsVersion": "读取建议草案 v{{version}} · {{n}} 条",
+      "saveTailoredResume": "保存定制简历 × {{n}} 块",
+      "listTailoredResumes": "读取定制简历列表",
+      "listTailoredResumesCount": "读取定制简历列表 · {{n}} 份",
+      "getTailoredResume": "读取定制简历",
+      "getTailoredResumeVersion": "读取定制简历 v{{version}}"
     }
   },
   "message": {

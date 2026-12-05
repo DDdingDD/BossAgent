@@ -1,18 +1,22 @@
-// 档案项编辑器（PRD F-03-04 / F-03-06）：手动新增 / 编辑 / 合并 / 拆分 四种模式共用一个表单。
+// 档案项编辑器（PRD F-03-04 / F-03-06 / F-07-04）：手动新增 / 编辑 / 合并 / 拆分 四种模式共用一个表单。
 // detail 是类型相关的 JSON 对象（形状由技能约定，见 resume-match SKILL.md），这里以 JSON 文本编辑，
 // 前置校验与 Rust `validate_new` 一致：标题 1–200 字、detail 为对象且紧凑序列化 ≤ 8 KB、熟练度仅 skill 可填。
+// 「我确认这段经历属实」用带预填的 create 模式：以对话为来源建档（`source=conversation` + `source_ref`）。
 
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { LoaderCircle, Plus, X } from 'lucide-react';
 import { api, errorMessage } from '../../api';
 import { DETAIL_MAX_BYTES, LABEL_MAX_CHARS, PROFILE_KINDS, PROFICIENCIES, SPLIT_PARTS, parseDetailJson } from '../../profile/display';
+import type { ConversationPreset } from '../../resumes/suggestions';
 import { BUTTON, HINT, INPUT, LABEL, PRIMARY, SECTION, SELECT } from '../../profile/styles';
 import type { ProfileItem } from '../../types';
 import { Modal } from '../Modal';
 
+export type { ConversationPreset };
+
 export type EditorState =
-  | { mode: 'create' }
+  | { mode: 'create'; preset?: ConversationPreset }
   | { mode: 'edit'; item: ProfileItem }
   | { mode: 'merge'; items: ProfileItem[] }
   | { mode: 'split'; item: ProfileItem };
@@ -21,8 +25,8 @@ interface ProfileItemModalProps {
   editor: EditorState;
   projectId: number;
   onClose: () => void;
-  /** 保存成功（父组件关闭编辑器、刷新列表并提示）。 */
-  onSaved: (message: string) => void;
+  /** 保存成功（父组件关闭编辑器、刷新列表并提示）；create 模式带新建的项。 */
+  onSaved: (message: string, item?: ProfileItem) => void;
 }
 
 interface Part {
@@ -51,7 +55,7 @@ function initialParts(editor: EditorState): Part[] {
     case 'split':
       return [blankPart(), blankPart()];
     default:
-      return [blankPart()];
+      return editor.preset ? [{ label: editor.preset.label, proficiency: '', detailText: JSON.stringify(editor.preset.detail, null, 2) }] : [blankPart()];
   }
 }
 
@@ -64,7 +68,7 @@ function initialKind(editor: EditorState): string {
     case 'split':
       return editor.item.kind;
     default:
-      return 'skill';
+      return editor.preset?.kind ?? 'skill';
   }
 }
 
@@ -80,6 +84,7 @@ export function ProfileItemModal({ editor, projectId, onClose, onSaved }: Profil
   const kindLocked = editor.mode !== 'create';
   const isSkill = kind === 'skill';
   const editResets = editor.mode === 'edit' && editor.item.status !== 'pending';
+  const preset = editor.mode === 'create' ? editor.preset : undefined;
 
   const updatePart = (index: number, patch: Partial<Part>) => {
     setParts((prev) => prev.map((part, i) => (i === index ? { ...part, ...patch } : part)));
@@ -113,11 +118,15 @@ export function ProfileItemModal({ editor, projectId, onClose, onSaved }: Profil
     setError(null);
     try {
       let message: string;
+      let created: ProfileItem | undefined;
       switch (editor.mode) {
-        case 'create':
-          await api.profile.create({ kind, ...built[0], source: 'manual' }, projectId);
+        case 'create': {
+          // 对话来源带上定位信息；其余手动项由服务端填 `{by:"user", at}`
+          const origin = preset ? { source: 'conversation' as const, source_ref: preset.source_ref } : { source: 'manual' as const };
+          created = await api.profile.create({ kind, ...built[0], ...origin }, projectId);
           message = t('resume.editor.saved.create');
           break;
+        }
         case 'edit':
           await api.profile.patch(editor.item.id, built[0], projectId);
           message = t('resume.editor.saved.edit');
@@ -131,7 +140,7 @@ export function ProfileItemModal({ editor, projectId, onClose, onSaved }: Profil
           message = t('resume.editor.saved.split', { n: built.length });
           break;
       }
-      onSaved(message);
+      onSaved(message, created);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -184,7 +193,7 @@ export function ProfileItemModal({ editor, projectId, onClose, onSaved }: Profil
 
   return (
     <Modal
-      title={t(`resume.editor.${editor.mode}Title`)}
+      title={t(preset ? 'resume.editor.confirmFactTitle' : `resume.editor.${editor.mode}Title`)}
       onClose={onClose}
       wide
       footer={
@@ -201,6 +210,7 @@ export function ProfileItemModal({ editor, projectId, onClose, onSaved }: Profil
       }
     >
       <div className="space-y-4">
+        {preset ? <div className="text-xs text-ink-2">{t('resume.editor.confirmFactHint')}</div> : null}
         {editor.mode === 'merge' ? (
           <div className="text-xs text-ink-2">{t('resume.editor.mergeFrom', { n: editor.items.length })}：{editor.items.map((item) => item.ref).join(' ')}</div>
         ) : null}

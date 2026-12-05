@@ -1,5 +1,5 @@
 // 工具卡片的一行摘要（纯函数，Vitest 在 node 环境直接测试）：从工具名 / 参数 / BossAgent 信封里提取「做了什么」，
-// 让对话里的 M2 工具调用一眼可读（解析简历档案 → 写入 N 项、保存岗位评估 × N …）。
+// 让对话里的 M2 / M3 工具调用一眼可读（解析简历档案 → 写入 N 项、保存岗位评估 × N、保存建议草案 × N …）。
 // 预览态直接用服务端预览标题（与确认卡片同一句）；执行后按 data 的计数本地化；读工具只报版本 / 条数。
 
 import type { ToolEnvelope } from '../types';
@@ -47,14 +47,15 @@ function textOf(value: unknown): string | null {
 
 /** 需要确认的预览信封里的标题（如「解析简历档案 → 新增 12 项」）；不是预览 → null。 */
 function previewTitle(envelope: ToolEnvelope | undefined): string | null {
-  if (!envelope || envelope.details?.requiresConfirmation !== true) return null;
-  return textOf(field(envelope.details.preview, 'title'));
+  if (!envelope || envelope.requiresConfirmation !== true) return null;
+  return textOf(field(envelope.preview, 'title'));
 }
 
 export function toolSummary(input: ToolSummaryInput, t: TranslateFn): string | null {
-  if (input.status === 'error') return null;
-  const base = toolBaseName(input.toolName);
   const title = previewTitle(input.envelope);
+  // 两阶段预览是 is_error 结果（status 'error'）：摘要用服务端预览标题，真正的失败不出摘要
+  if (input.status === 'error') return title;
+  const base = toolBaseName(input.toolName);
   // 执行后的数据（`ok: true`）；预览信封的 data 为空
   const data = input.envelope?.ok ? input.envelope.data : undefined;
   switch (base) {
@@ -92,6 +93,32 @@ export function toolSummary(input: ToolSummaryInput, t: TranslateFn): string | n
       // 执行中只能报提交的条数；执行后报实际写入的条数（被拒的项不计）
       const n = lengthOf(data, 'saved') ?? lengthOf(input.args, 'assessments');
       return n === null ? null : t('tool.summary.saveAssessments', { n });
+    }
+    case 'save_resume_suggestions': {
+      if (title) return title;
+      // 执行中只能报提交的条数；执行后 data 即 SuggestionView（items 为本版本全部条目）
+      const n = lengthOf(data, 'items') ?? lengthOf(input.args, 'items');
+      return n === null ? null : t('tool.summary.saveSuggestions', { n });
+    }
+    case 'get_resume_suggestions': {
+      // 该岗位还没有草案时 data 为 null
+      if (input.envelope?.ok && data === null) return t('tool.summary.getSuggestionsNone');
+      const version = numberOf(field(data, 'revision'));
+      return version === null ? t('tool.summary.getSuggestions') : t('tool.summary.getSuggestionsVersion', { version, n: lengthOf(data, 'items') ?? 0 });
+    }
+    case 'save_tailored_resume': {
+      if (title) return title;
+      const n = lengthOf(data, 'blocks') ?? lengthOf(input.args, 'content_blocks');
+      return n === null ? null : t('tool.summary.saveTailoredResume', { n });
+    }
+    case 'list_tailored_resumes': {
+      // data 即 TailoredSummary[]（不是分页对象）
+      const list = input.envelope?.ok && Array.isArray(data) ? data : null;
+      return list === null ? t('tool.summary.listTailoredResumes') : t('tool.summary.listTailoredResumesCount', { n: list.length });
+    }
+    case 'get_tailored_resume': {
+      const version = numberOf(field(data, 'revision'));
+      return version === null ? t('tool.summary.getTailoredResume') : t('tool.summary.getTailoredResumeVersion', { version });
     }
     default:
       return null;

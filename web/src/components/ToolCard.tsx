@@ -1,11 +1,13 @@
 // 工具调用卡片：tool_execution_* 驱动的状态 + BossAgent MCP 信封结果（含"需要确认"提示）。
-// 标题行下的一行摘要来自 agent/toolSummary.ts（M2 的简历 / 档案 / 候选工具；其余工具不显示）。
+// 标题行下的一行摘要来自 agent/toolSummary.ts（M2 / M3 的简历 / 档案 / 候选 / 建议工具；其余工具不显示）。
+// `data-tool-call-id` 是「查看来源消息」的跳转锚点；保存建议草案成功后提供「去审阅」。
 
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, LoaderCircle, ShieldAlert, X } from 'lucide-react';
+import { ArrowRight, Check, ChevronDown, LoaderCircle, ShieldAlert, X } from 'lucide-react';
 import { displayToolName, toolSummary } from '../agent/toolSummary';
 import type { ToolRun } from '../hooks/useAgentStream';
+import { savedSuggestionFromRun, type SavedSuggestion } from '../resumes/suggestions';
 import { prettyJson } from '../util';
 
 const DISPLAY_LIMIT_BYTES = 20 * 1024;
@@ -25,9 +27,13 @@ interface ToolCardProps {
   /** toolCall 块中的名称（历史消息可能没有对应 run）。 */
   name?: string;
   args?: unknown;
+  /** 被定位时的高亮（从档案卡片「查看来源消息」跳过来）。 */
+  highlighted?: boolean;
+  /** 保存建议草案成功 →「去审阅」。 */
+  onOpenReview?: (target: SavedSuggestion) => void;
 }
 
-export function ToolCard({ run, name, args }: ToolCardProps) {
+export function ToolCard({ run, name, args, highlighted, onOpenReview }: ToolCardProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const rawName = run?.toolName ?? name ?? '';
@@ -35,16 +41,18 @@ export function ToolCard({ run, name, args }: ToolCardProps) {
   const status = run?.status ?? 'done';
   const isError = status === 'error';
   const envelope = run?.envelope;
-  const needsConfirmation = envelope?.details?.requiresConfirmation === true;
+  // 两阶段预览的标记在信封顶层（ARCH §9.4）
+  const needsConfirmation = envelope?.requiresConfirmation === true;
   const summary = toolSummary({ toolName: rawName, status, args: run?.args ?? args, envelope }, (key, options) => t(key, options));
-  const resultText = envelope ? prettyJson(needsConfirmation ? envelope.details?.preview ?? envelope.details : envelope.ok ? envelope.data : envelope.details ?? envelope.message) : prettyJson(run?.result ?? null);
+  const resultText = envelope ? prettyJson(needsConfirmation ? envelope.preview ?? envelope.details : envelope.ok ? envelope.data : envelope.details ?? envelope.message) : prettyJson(run?.result ?? null);
   const resultDisplay = truncateForDisplay(resultText);
   const argsDisplay = truncateForDisplay(prettyJson(run?.args ?? args));
+  const saved = onOpenReview ? savedSuggestionFromRun(run) : null;
 
   const tone = isError && !needsConfirmation ? 'border-bad/40 bg-bad-soft/40' : needsConfirmation ? 'border-warn/40 bg-warn-soft/50' : 'border-border bg-raised/60';
 
   return (
-    <div className={`rounded-lg border text-sm ${tone}`}>
+    <div data-tool-call-id={run?.toolCallId} className={`rounded-lg border text-sm transition-shadow ${tone} ${highlighted ? 'ring-2 ring-accent/70' : ''}`}>
       <button type="button" onClick={() => setOpen((v) => !v)} className="flex w-full items-start gap-2 px-3 py-2 text-left app-no-drag">
         <span className={`mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${isError && !needsConfirmation ? 'bg-bad text-white' : needsConfirmation ? 'bg-warn text-white' : 'bg-ok text-white'}`}>
           {status === 'running' ? <LoaderCircle className="h-3 w-3 animate-spin" /> : isError && !needsConfirmation ? <X className="h-3 w-3" /> : needsConfirmation ? <ShieldAlert className="h-3 w-3" /> : <Check className="h-3 w-3" />}
@@ -61,6 +69,18 @@ export function ToolCard({ run, name, args }: ToolCardProps) {
           {summary ? <span className="mt-0.5 block truncate text-xs text-ink-2">{summary}</span> : null}
         </span>
       </button>
+      {saved ? (
+        <div className="flex justify-end px-3 pb-2">
+          <button
+            type="button"
+            onClick={() => onOpenReview?.(saved)}
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-panel px-2 py-1 text-xs text-accent hover:bg-accent-soft app-no-drag"
+          >
+            {t('tool.openReview')}
+            <ArrowRight className="h-3 w-3" />
+          </button>
+        </div>
+      ) : null}
       {open && (
         <div className="space-y-2 border-t border-border/60 px-3 py-2">
           {args !== undefined || run?.args !== undefined ? (

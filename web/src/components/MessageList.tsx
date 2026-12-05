@@ -1,16 +1,21 @@
 // 消息列表：用户气泡 / 助手 Markdown（thinking 折叠、工具卡片）；流式中的助手消息带光标。
 // 助手正文里的档案项引用 `[P-n]` 由 MarkdownView 改写成应用内链接，这里在容器上委托点击 → onProfileRef（切到档案页定位）。
+// `focusToolCallId`（档案卡片「查看来源消息」）：滚动到对应的工具卡片并高亮几秒，然后回调 onFocusHandled 清掉定位状态。
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { User, Bot } from 'lucide-react';
 import { profileRefFromHref } from '../agent/profileRefs';
+import type { SavedSuggestion } from '../resumes/suggestions';
 import type { ContentBlock, PiMessage } from '../types';
 import type { ToolRun } from '../hooks/useAgentStream';
 import { MarkdownView } from './MarkdownView';
 import { ToolCard } from './ToolCard';
 import { messageText } from '../util';
+
+/** 定位高亮的持续时间。 */
+const FOCUS_HIGHLIGHT_MS = 3000;
 
 interface MessageListProps {
   messages: PiMessage[];
@@ -19,6 +24,12 @@ interface MessageListProps {
   emptyText: string;
   /** 点击助手消息里的 `[P-n]` 引用（档案项 id）。 */
   onProfileRef?: (id: number) => void;
+  /** 工具卡片「去审阅」。 */
+  onOpenReview?: (target: SavedSuggestion) => void;
+  /** 要滚动并高亮的工具卡片（`toolCallId`）；null = 无定位。 */
+  focusToolCallId?: string | null;
+  /** 定位完成（或放弃）后清掉 `focusToolCallId`。 */
+  onFocusHandled?: () => void;
 }
 
 function isSystemMessage(message: PiMessage): boolean {
@@ -35,7 +46,15 @@ function ThinkingBlock({ text }: { text: string }) {
   );
 }
 
-function AssistantContent({ message, toolRuns, streaming }: { message: PiMessage; toolRuns: Record<string, ToolRun>; streaming: boolean }) {
+interface AssistantContentProps {
+  message: PiMessage;
+  toolRuns: Record<string, ToolRun>;
+  streaming: boolean;
+  onOpenReview?: (target: SavedSuggestion) => void;
+  focusToolCallId: string | null;
+}
+
+function AssistantContent({ message, toolRuns, streaming, onOpenReview, focusToolCallId }: AssistantContentProps) {
   const { t } = useTranslation();
   if (typeof message.content === 'string') {
     return <MarkdownView text={message.content} className={streaming ? 'stream-cursor' : ''} />;
@@ -59,7 +78,7 @@ function AssistantContent({ message, toolRuns, streaming }: { message: PiMessage
             return <ThinkingBlock key={index} text={String(block.thinking ?? '')} />;
           case 'toolCall': {
             const call = block as { id: string; name: string; arguments?: unknown };
-            return <ToolCard key={index} run={toolRuns[call.id]} name={call.name} args={call.arguments} />;
+            return <ToolCard key={index} run={toolRuns[call.id]} name={call.name} args={call.arguments} onOpenReview={onOpenReview} highlighted={focusToolCallId !== null && focusToolCallId === call.id} />;
           }
           default:
             return null;
@@ -71,10 +90,12 @@ function AssistantContent({ message, toolRuns, streaming }: { message: PiMessage
   );
 }
 
-export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onProfileRef }: MessageListProps) {
+export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onProfileRef, onOpenReview, focusToolCallId, onFocusHandled }: MessageListProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  /** 正在高亮的工具卡片（定位后几秒内）。 */
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
 
   /** 委托处理应用内档案链接（MarkdownView 已阻止默认跳转；这里只负责通知）。 */
   const onContainerClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -101,7 +122,27 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [messages, pendingMessage]);
 
+  // 定位到某张工具卡片：消息 / 工具状态每次变化都重试，找到后滚动、高亮并清掉定位状态
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !focusToolCallId) return;
+    const card = Array.from(el.querySelectorAll<HTMLElement>('[data-tool-call-id]')).find((node) => node.dataset.toolCallId === focusToolCallId);
+    if (!card) return;
+    stickToBottomRef.current = false;
+    card.scrollIntoView({ block: 'center' });
+    setHighlightedId(focusToolCallId);
+    onFocusHandled?.();
+  }, [focusToolCallId, messages, toolRuns, onFocusHandled]);
+
+  // 高亮几秒后自行褪去
+  useEffect(() => {
+    if (!highlightedId) return undefined;
+    const timer = window.setTimeout(() => setHighlightedId(null), FOCUS_HIGHLIGHT_MS);
+    return () => window.clearTimeout(timer);
+  }, [highlightedId]);
+
   const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
+  const activeFocus = focusToolCallId ?? highlightedId;
 
   return (
     <div ref={containerRef} className="h-full overflow-y-auto px-6 py-4" onClick={onContainerClick}>
@@ -125,7 +166,7 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
                 <Bot className="h-4 w-4" />
               </div>
               <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-border/70 bg-panel px-4 py-3">
-                <AssistantContent message={message} toolRuns={toolRuns} streaming={false} />
+                <AssistantContent message={message} toolRuns={toolRuns} streaming={false} onOpenReview={onOpenReview} focusToolCallId={activeFocus} />
               </div>
             </div>
           ),
@@ -136,7 +177,7 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
               <Bot className="h-4 w-4" />
             </div>
             <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-border/70 bg-panel px-4 py-3">
-              <AssistantContent message={pendingMessage} toolRuns={toolRuns} streaming />
+              <AssistantContent message={pendingMessage} toolRuns={toolRuns} streaming onOpenReview={onOpenReview} focusToolCallId={activeFocus} />
             </div>
           </div>
         ) : null}
