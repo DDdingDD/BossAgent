@@ -73,9 +73,10 @@ pub async fn resolve(state: &AppState, project_id: i64, attempt_id: i64, result:
             }
             let conversation_id = match ChatMessageRepo::by_confirmation(&tx, &confirmation_id)? {
                 Some(message) => {
-                    // 已送达：内容仍未知（只有哈希），随后的同步会认领并补齐
+                    // 已送达：内容仍未知（只有哈希）时按尝试时刻记为已核验，随后的同步会认领并补齐内容与平台时间；
+                    // 待核对期间同步已经认领过（已有时间）则原样保留
                     let (delivery, sent_at) = match result {
-                        ResolveResult::Verified => (MESSAGE_VERIFIED, attempted_at.as_deref()),
+                        ResolveResult::Verified => (MESSAGE_VERIFIED, if message.sent_at.is_some() { None } else { attempted_at.as_deref() }),
                         ResolveResult::NotSent => (NOT_SENT, None),
                     };
                     ChatMessageRepo::update_delivery(&tx, message.id, delivery, None, sent_at)?;

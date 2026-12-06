@@ -9,8 +9,10 @@ use std::fmt;
 use std::time::Duration;
 
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::error::AppError;
+use crate::util::iso_at;
 use crate::zhipin::http::{DEFAULT_MAX_BYTES, ZhipinClient};
 use crate::zhipin::mask::message_text;
 use crate::zhipin::ws::mask_secret;
@@ -95,8 +97,9 @@ impl Default for VerifyPlan {
 /// 历史核验的结论（发送后的权威判定，PRD F-10-05）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {
-    /// 第 `attempt` 次拉取核验到「本人 → 目标、文本完全相同」的外发条目。
-    Verified { attempt: usize },
+    /// 第 `attempt` 次拉取核验到「本人 → 目标、文本完全相同」的外发条目；`sent_at` 是该条目的平台时间
+    /// （[`message_time_iso`]，条目没有时间字段时为 `None`）——本地外发行据此对齐平台时间，之后的历史同步才能按时间去重。
+    Verified { attempt: usize, sent_at: Option<String> },
     /// 成功拉取 `attempts` 次，历史里都没有该文本。
     NotFound { attempts: usize },
     /// 每次拉取都失败（传输 / 鉴权 / 风控），无从核验；`error` 为本地错误文本（不含 Cookie）。
@@ -163,8 +166,8 @@ impl ZhipinClient {
             match self.fetch_history(cookie, boss_id).await {
                 Ok(messages) => {
                     fetched += 1;
-                    if has_exact_outgoing_text(&messages, user_id, target_uid, text) {
-                        return VerifyOutcome::Verified { attempt };
+                    if let Some(sent_at) = exact_outgoing_sent_at(&messages, user_id, target_uid, text) {
+                        return VerifyOutcome::Verified { attempt, sent_at };
                     }
                 }
                 Err(e) => last_error = Some(e.to_string()),
@@ -247,11 +250,26 @@ pub fn message_time_ms(item: &Value) -> Option<i64> {
     KEYS.iter().find_map(|key| positive_int(&item[*key])).map(|v| if v < 10_000_000_000 { v * 1000 } else { v })
 }
 
+/// 历史条目的发送时间（ISO 8601；没有时间字段或无法解析时为 `None`）。核验与历史落库共用同一换算，两边的时间文本才逐字相同。
+pub fn message_time_iso(item: &Value) -> Option<String> {
+    message_time_ms(item)
+        .and_then(|ms| ms.checked_mul(1_000_000))
+        .and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).ok())
+        .map(iso_at)
+}
+
+fn is_exact_outgoing(m: &Value, user_id: i64, target_uid: i64, text: &str) -> bool {
+    message_side_uid(m, "from") == Some(user_id) && message_side_uid(m, "to") == Some(target_uid) && message_text(m) == Some(text)
+}
+
 /// BossKit `has_exact_outgoing_text`：from = 本人、to = 目标、文本完全相同。
 pub fn has_exact_outgoing_text(messages: &[Value], user_id: i64, target_uid: i64, text: &str) -> bool {
-    messages.iter().any(|m| {
-        message_side_uid(m, "from") == Some(user_id) && message_side_uid(m, "to") == Some(target_uid) && message_text(m) == Some(text)
-    })
+    messages.iter().any(|m| is_exact_outgoing(m, user_id, target_uid, text))
+}
+
+/// 命中 [`has_exact_outgoing_text`] 的第一条外发条目的平台时间（`None`：历史里没有，或条目没有时间字段）。
+fn exact_outgoing_sent_at(messages: &[Value], user_id: i64, target_uid: i64, text: &str) -> Option<Option<String>> {
+    messages.iter().find(|m| is_exact_outgoing(m, user_id, target_uid, text)).map(message_time_iso)
 }
 
 #[cfg(test)]
@@ -369,7 +387,7 @@ mod tests {
 
         let fast = VerifyPlan { attempts: 2, interval: Duration::ZERO };
         let outcome = client.verify_outgoing_with("wt2=x", "B1", 42, 1, "您好", fast).await;
-        assert_eq!(outcome, VerifyOutcome::Verified { attempt: 1 });
+        assert_eq!(outcome, VerifyOutcome::Verified { attempt: 1, sent_at: None }, "条目没有时间字段");
         assert_eq!(client.verify_outgoing_with("wt2=x", "B1", 42, 1, "别的话", fast).await, VerifyOutcome::NotFound { attempts: 2 });
         let outcome = client.verify_outgoing_with("wt2=x", "B2", 42, 1, "您好", fast).await;
         let VerifyOutcome::Failed { attempts, error } = outcome else { panic!("风控码应判 Failed：{outcome:?}") };
@@ -385,6 +403,23 @@ mod tests {
     async fn endless_page(RawQuery(query): RawQuery) -> Json<Value> {
         let page = query.as_deref().and_then(|q| q.strip_prefix("page=")).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
         Json(json!({ "code": 0, "zpData": { "hasMore": true, "result": [friend(page, "J1")] } }))
+    }
+
+    /// 平台时间秒 / 毫秒两种形态得到同一 ISO 文本；核验只带回命中条目的时间。
+    #[test]
+    fn message_times_accept_seconds_and_milliseconds_and_share_one_iso_form() {
+        let seconds = json!({ "from": { "uid": 42 }, "to": { "uid": 1 }, "text": "您好", "time": 1_700_049_600i64 });
+        let millis = json!({ "from": { "uid": 42 }, "to": { "uid": 1 }, "text": "您好", "createTime": 1_700_049_600_000i64 });
+        let untimed = json!({ "from": { "uid": 42 }, "to": { "uid": 1 }, "text": "您好" });
+        let sent_at = message_time_iso(&seconds);
+        assert_eq!(sent_at, message_time_iso(&millis));
+        let sent_at = sent_at.expect("platform time");
+        assert!(sent_at.starts_with("2023-11-15T"), "{sent_at}");
+        assert_eq!(message_time_iso(&untimed), None);
+        assert_eq!(exact_outgoing_sent_at(&[seconds], 42, 1, "您好"), Some(Some(sent_at.clone())));
+        assert_eq!(exact_outgoing_sent_at(&[untimed], 42, 1, "您好"), Some(None), "条目没有时间字段");
+        assert_eq!(exact_outgoing_sent_at(std::slice::from_ref(&millis), 42, 2, "您好"), None, "收件人不同");
+        assert_eq!(exact_outgoing_sent_at(&[millis], 42, 1, "别的话"), None, "文本不同");
     }
 
     #[tokio::test]

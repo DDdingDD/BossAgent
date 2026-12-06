@@ -1,6 +1,7 @@
 //! 消息的页面通道（ARCH §7.12、§9.7、§11.6；PRD F-10-03 / AC-10-9 / 10 / 13 / 20 / 24）：打开聊天页 → 身份探针 → 在会话列表里
 //! 按 `boss_job_id` / `encrypt_job_id` 定位目标会话并点开 → 等输入框 → T2（`message_send_click`）→ 页面内逐字输入并点击「发送」
-//! → 好友列表定位收件人 + 平台历史精确核验；会话列表项只按文本兜底命中 / 对话头部不是目标岗位 / 输入框缺失 → 点前 `released`；
+//! → 好友列表定位收件人 + 平台历史精确核验；浏览器被采集任务占用 → 409 `BROWSER_BUSY` + 点前 `released`（不附加）；
+//! 会话列表项只按文本兜底命中 / 对话头部不是目标岗位 / 输入框缺失 → 点前 `released`；
 //! 写脚本没发出 / 核验失败 → `unverified`（待核对，不重试、不熔断）；点击后落在验证页 → `rejected` 并熔断两个 scope。
 //! WebDriver 只连进程内 mock（不附加任何真实 Chrome），平台只连 BOSS / MQTT mock。
 
@@ -9,6 +10,7 @@ mod common;
 use axum::http::StatusCode;
 use bossagent_backend::browser::message::CHAT_URL;
 use bossagent_backend::browser::scripts;
+use bossagent_backend::browser_lock::{LockKind, Owner};
 use bossagent_backend::messaging::execute::WARNING_UNVERIFIED;
 use bossagent_backend::messaging::WriteAction;
 use bossagent_backend::state::AppState;
@@ -211,6 +213,28 @@ async fn page_failures_before_the_attempt_point_release_without_typing_or_trippi
     assert_eq!(f.driver().records().actions, 1);
     assert!(setting(&st, KEY_LAST_SEND_TS).await.is_none());
     assert!(no_breaker(&st).await);
+
+    // 浏览器被采集任务占用（AC-10-11）：预览通过后执行 → 409 BROWSER_BUSY，票据已消费、尝试行 released，不附加、不输入
+    let f = setup_page(scripts(2, vec![history(vec![]), history(vec![])]), MqttScript::default()).await;
+    let st = f.state();
+    let (pid, job_id) = (f.project_id, f.job_id);
+    let (status, body) = preview(&st, pid, job_id, WriteAction::SendMessage, Some(json!({ "text": TEXT, "channel": "page" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = ticket_of(&body);
+    assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
+    let collection = st.browser_lock.try_acquire(Owner::new(LockKind::Collection, pid, Some(99), None), &st.task_events).unwrap();
+    let args = json!({ "confirmation_id": id, "text": TEXT, "channel": "page" });
+    let (status, body) = execute(&st, pid, job_id, WriteAction::SendMessage, args.clone()).await;
+    assert_eq!((status, body["code"].as_str(), body["details"]["holder"]["kind"].as_str()), (StatusCode::CONFLICT, Some("BROWSER_BUSY"), Some("collection")), "{body}");
+    let row = the_attempt(&st, pid).await;
+    assert_eq!((row.status.as_str(), row.error_code.as_deref(), row.attempt_point.as_deref(), row.detail_json.clone()), (RELEASED, Some("BROWSER_BUSY"), None, json!({ "reason": "browser_busy" })));
+    assert_eq!(execute(&st, pid, job_id, WriteAction::SendMessage, args).await.0, StatusCode::GONE, "票据已消费，不得重放");
+    assert!(f.driver().records().scripts.is_empty(), "没有附加、没有碰页面");
+    assert!(chat_rows(&st, pid, job_id).await.is_empty(), "没有越过 T2");
+    assert!(setting(&st, KEY_LAST_SEND_TS).await.is_none(), "点前失败退还预占");
+    assert!(no_breaker(&st).await);
+    drop(collection);
+    assert!(st.browser_lock.holder().is_none());
 }
 
 /// 预览（页面通道）→ 批准 → 执行，返回 execute 响应（供断言非 200 的情形）。

@@ -66,8 +66,8 @@ pub async fn preview(state: &AppState, project_id: i64, args: &WriteArgs) -> Res
 }
 
 /// 目标已达成的情况（预览与执行共用）：已招呼过 / 已换微信 → 直接返回；`already_sent` 窗口内有同文外发行 → 把该行标为
-/// `already_sent` 并返回。窗口：同一会话、同一 `text_sha256`、时间 ≥ 现在 − [`ALREADY_SENT_WINDOW_S`]；`not_sent` / `rejected`
-/// 的行不算；时间无法判定的行按窗口内处理（宁可拦住重复发送）。
+/// `already_sent` 并返回。窗口：同一会话、同一 `text_sha256`、时间 ≥ 现在 − [`ALREADY_SENT_WINDOW_S`]（平台写留下的行按本地
+/// 尝试的预占时间，平台同步来的行按消息时间）；`not_sent` / `rejected` 的行不算；时间无法判定的行按窗口内处理（宁可拦住重复发送）。
 pub(super) async fn already_outcome(
     state: &AppState,
     project_id: i64,
@@ -118,13 +118,11 @@ async fn mark_already_sent(state: &AppState, conversation_id: i64, args: &WriteA
                 if matches!(row.delivery_state.as_str(), NOT_SENT | REJECTED) {
                     continue;
                 }
-                let at = match &row.sent_at {
-                    Some(at) => parse_iso(at),
-                    // 本地 pending / unverified 行以关联尝试的预占时间为准
-                    None => match row.confirmation_id.as_deref().and_then(|id| AttemptRepo::by_confirmation(c, id).ok().flatten()) {
-                        Some(attempt) => parse_iso(&attempt.reserved_at),
-                        None => None,
-                    },
+                // 平台写留下的行以本地尝试的预占时间为准（窗口是按本机时钟算的，外发行上的平台时间不受本机时钟偏差影响）；
+                // 平台同步来的行（没有尝试）用平台时间
+                let at = match row.confirmation_id.as_deref().and_then(|id| AttemptRepo::by_confirmation(c, id).ok().flatten()) {
+                    Some(attempt) => parse_iso(&attempt.reserved_at),
+                    None => row.sent_at.as_deref().and_then(parse_iso),
                 };
                 if at.is_none_or(|t| t.unix_timestamp() >= cutoff) {
                     hit = Some(row);

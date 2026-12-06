@@ -491,6 +491,7 @@ async fn already_greeted_on_page(state: &AppState, run: &Run<'_>) -> Result<Writ
             error_code: None,
             detail: json!({ "reason": "chat_button_already_greeted" }),
             message: None,
+            message_sent_at: None,
             mark: Mark::Greeting { friend: friend.as_ref() },
         },
     )
@@ -509,6 +510,7 @@ async fn already_exchanged_on_page(state: &AppState, run: &Run<'_>, cards: u64) 
             error_code: None,
             detail: json!({ "reason": "exchange_cards_present", "cards": cards }),
             message: None,
+            message_sent_at: None,
             mark: Mark::Exchange { state: WECHAT_ALREADY_EXCHANGED },
         },
     )
@@ -527,6 +529,7 @@ async fn exchange_verified(state: &AppState, run: &Run<'_>, before: u64, after: 
             error_code: None,
             detail: with_extra(json!({ "verify": "exchange_cards", "before": before, "after": after }), extra),
             message: None,
+            message_sent_at: None,
             mark: Mark::Exchange { state: WECHAT_EXCHANGE_VERIFIED },
         },
     )
@@ -660,6 +663,7 @@ async fn mqtt_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, A
                         error_code: None,
                         detail: json!({ "reason": "already_in_friend_list" }),
                         message: None,
+                        message_sent_at: None,
                         mark: Mark::Greeting { friend: Some(friend) },
                     },
                 )
@@ -748,6 +752,7 @@ async fn rejected(
             error_code: Some(ErrorCode::PlatformRejected.as_str()),
             detail: detail.clone(),
             message: Some((REJECTED, None)),
+            message_sent_at: None,
             // 换微信没有平台接口可查：会话行记 failed（平台拒绝归 failed）
             mark: match run.args.action {
                 WriteAction::ExchangeWechat => Mark::Exchange { state: WECHAT_FAILED },
@@ -783,7 +788,7 @@ async fn unverified(state: &AppState, run: &Run<'_>, detail: Value) -> Result<Wr
         WriteAction::ExchangeWechat => Mark::Exchange { state: UNVERIFIED },
         _ => Mark::None,
     };
-    let settled = settle(state, run, Settle { status: NEEDS_REVIEW, result: Some(RESULT_UNVERIFIED), error_code: None, detail, message, mark }).await?;
+    let settled = settle(state, run, Settle { status: NEEDS_REVIEW, result: Some(RESULT_UNVERIFIED), error_code: None, detail, message, message_sent_at: None, mark }).await?;
     complete(state, run, settled, OutcomeStatus::Unverified, vec![WARNING_UNVERIFIED.to_owned(), WARNING_REVIEW.to_owned()]).await
 }
 
@@ -822,6 +827,7 @@ async fn verify_greeting(state: &AppState, run: &Run<'_>, cookie: &str, extra: &
                             error_code: None,
                             detail: with_extra(json!({ "verify": "friend_list" }), extra),
                             message: None,
+                            message_sent_at: None,
                             mark: Mark::Greeting { friend: Some(&friend) },
                         },
                     )
@@ -851,12 +857,12 @@ async fn verify_message(
     text: &str,
     extra: &Value,
 ) -> Result<WriteOutcome, AppError> {
-    let verified = match state
+    let (verified, sent_at) = match state
         .zhipin
         .verify_outgoing_with(cookie, target_id, run.ctx.user.user_id, target_uid, text, state.executor.limits().verify)
         .await
     {
-        VerifyOutcome::Verified { attempt } => attempt,
+        VerifyOutcome::Verified { attempt, sent_at } => (attempt, sent_at),
         VerifyOutcome::NotFound { attempts } => {
             return unverified(state, run, with_extra(json!({ "verify": "history_not_found", "attempts": attempts }), extra)).await
         }
@@ -874,6 +880,8 @@ async fn verify_message(
             error_code: None,
             detail: with_extra(json!({ "verify": "history", "attempt": verified }), extra),
             message: Some((MESSAGE_VERIFIED, Some(&content))),
+            // 平台条目的时间：之后的历史同步按它去重，不会再插一条平台副本
+            message_sent_at: sent_at,
             mark: Mark::Message,
         },
     )
@@ -887,8 +895,10 @@ struct Settle<'a> {
     result: Option<&'static str>,
     error_code: Option<&'a str>,
     detail: Value,
-    /// 外发消息行：(送达状态, 脱敏内容)。`sent_at` 取本事务时间（仅 [`Mark::Message`]）。
+    /// 外发消息行：(送达状态, 脱敏内容)（仅 [`Mark::Message`]）。
     message: Option<(&'static str, Option<&'a str>)>,
+    /// 外发消息行与「最近一条消息」的时间：核验命中平台条目时取平台时间（之后的历史同步按它去重），没有则取本事务时间。
+    message_sent_at: Option<String>,
     mark: Mark<'a>,
 }
 
@@ -910,7 +920,7 @@ struct Settled {
 
 /// T3 事务：终结尝试行、推进外发消息行与会话行，然后发事件与审计。
 async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<Settled, AppError> {
-    let Settle { status, result, error_code, detail, message, mark } = settle;
+    let Settle { status, result, error_code, detail, message, message_sent_at, mark } = settle;
     let (project_id, job_id, attempt_id, conversation_id) = (run.ctx.project_id, run.ctx.job.id, run.row.id, run.ctx.conversation_id);
     let confirmation_id = run.row.confirmation_id.clone();
     // 事务闭包须为 `'static`：引用型字段先转成拥有所有权的值
@@ -935,11 +945,11 @@ async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<S
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             AttemptRepo::finish(&tx, attempt_id, status, result, error_code.as_deref(), Some(&detail_text), &at)?;
-            let sent_at = is_message.then_some(at.as_str());
+            let sent_at = message_sent_at.or_else(|| is_message.then(|| at.clone()));
             if let Some(state) = delivery_state
                 && let Some(row) = ChatMessageRepo::by_confirmation(&tx, &confirmation_id)?
             {
-                ChatMessageRepo::update_delivery(&tx, row.id, state, content.as_deref(), sent_at)?;
+                ChatMessageRepo::update_delivery(&tx, row.id, state, content.as_deref(), sent_at.as_deref())?;
             }
             let conversation = if is_greeting {
                 let id = match &friend {
@@ -957,7 +967,7 @@ async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<S
                 ConversationRepo::get(&tx, project_id, id)?
             } else if is_message {
                 let Some(id) = conversation_id else { return Err(rusqlite::Error::InvalidQuery) };
-                ConversationRepo::set_last_message(&tx, id, OUTGOING, &at)?;
+                ConversationRepo::set_last_message(&tx, id, OUTGOING, sent_at.as_deref().unwrap_or(&at))?;
                 ConversationRepo::get(&tx, project_id, id)?
             } else if let Some(wechat_state) = wechat_state {
                 let Some(id) = conversation_id else { return Err(rusqlite::Error::InvalidQuery) };
@@ -1010,7 +1020,7 @@ async fn release(state: &AppState, run: &Run<'_>, err: AppError, detail: Value) 
 async fn release_with(state: &AppState, run: &Run<'_>, err: AppError, detail: Value, mark: Mark<'_>) -> Result<WriteOutcome, AppError> {
     tracing::warn!(attempt_id = run.row.id, code = err.code.as_str(), "platform write released before attempt point");
     let code = err.code.as_str();
-    match settle(state, run, Settle { status: RELEASED, result: None, error_code: Some(code), detail, message: None, mark }).await {
+    match settle(state, run, Settle { status: RELEASED, result: None, error_code: Some(code), detail, message: None, message_sent_at: None, mark }).await {
         Ok(settled) => announce(state, run, &settled).await,
         Err(e) => tracing::error!(attempt_id = run.row.id, error = %e, "releasing attempt failed"),
     }

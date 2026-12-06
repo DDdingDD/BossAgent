@@ -10,10 +10,11 @@ use axum::http::{Method, StatusCode};
 use bossagent_backend::bus::KIND_CONVERSATION_UPDATE;
 use bossagent_backend::messaging::execute::WARNING_UNVERIFIED;
 use bossagent_backend::messaging::WriteAction;
+use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::attempts::{COMPLETED, NEEDS_REVIEW, RELEASED, RESULT_REJECTED, RESULT_UNVERIFIED, RESULT_VERIFIED};
 use bossagent_backend::storage::repos::conversations::{ALREADY_SENT, MESSAGE_VERIFIED, OUTGOING, REJECTED, UNVERIFIED};
 use bossagent_backend::tasks::events::{KIND_ATTEMPT_UPDATE, KIND_BREAKER_TRIPPED};
-use bossagent_backend::util::sha256_hex;
+use bossagent_backend::util::{iso_at, sha256_hex};
 use bossagent_backend::zhipin::breaker::Scope;
 use bossagent_backend::zhipin::history::{FRIEND_LIST_PATH, HISTORY_PATH};
 use bossagent_backend::zhipin::mask::mask_text;
@@ -27,6 +28,7 @@ use common::writes::{
     preview, run, setting, setup, setup_with, ticket_of, wind_back_throttle, ACCOUNT_ID, BOSS_ID, HR_UID, T0, WT2,
 };
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 const TEXT: &str = "您好，请问这个岗位的团队目前有几位 Rust 工程师？";
 
@@ -43,7 +45,7 @@ fn echo(text: &str) -> Value {
 
 #[tokio::test]
 async fn a_message_publishes_over_mqtt_and_is_verified_through_history() {
-    let f = setup(scripts(3, vec![history(vec![]), history(vec![]), echo(TEXT)]), MqttScript::default()).await;
+    let f = setup(scripts(4, vec![history(vec![]), history(vec![]), echo(TEXT), echo(TEXT)]), MqttScript::default()).await;
     let st = f.state();
     let (pid, job_id) = (f.project_id, f.job_id);
     let mut task_rx = st.task_events.subscribe();
@@ -94,9 +96,15 @@ async fn a_message_publishes_over_mqtt_and_is_verified_through_history() {
     assert_eq!(chats.len(), 1);
     assert_eq!((chats[0].direction.as_str(), chats[0].source.as_str(), chats[0].delivery_state.as_str()), (OUTGOING, "user", MESSAGE_VERIFIED));
     assert_eq!(
-        (chats[0].content.as_str(), chats[0].confirmation_id.as_deref(), chats[0].text_sha256.as_deref(), chats[0].sent_at.as_deref()),
-        (mask_text(TEXT).as_str(), Some(row.confirmation_id.as_str()), Some(sha256_hex(TEXT.as_bytes()).as_str()), row.finished_at.as_deref())
+        (chats[0].content.as_str(), chats[0].confirmation_id.as_deref(), chats[0].text_sha256.as_deref()),
+        (mask_text(TEXT).as_str(), Some(row.confirmation_id.as_str()), Some(sha256_hex(TEXT.as_bytes()).as_str()))
     );
+    // 外发行的时间是平台条目的时间（不是本地落库时刻）：之后同步读到同一条平台消息时按时间去重
+    assert_eq!(chats[0].sent_at.as_deref(), Some(iso_at(OffsetDateTime::from_unix_timestamp(T0).unwrap()).as_str()));
+    assert_ne!(chats[0].sent_at.as_deref(), row.finished_at.as_deref());
+    let (status, body) = rest(&st, Method::POST, &format!("/api/jobs/{job_id}/conversation/sync?project_id={pid}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["messages"].as_array().expect("messages").len(), 1, "同一条平台消息不再插副本：{body}");
     // 节流：消息只占间隔，不计入每日招呼
     assert!(setting(&st, KEY_LAST_SEND_TS).await.is_some());
     assert!(setting(&st, &greeting_count_key()).await.is_none());
@@ -110,8 +118,9 @@ async fn a_message_publishes_over_mqtt_and_is_verified_through_history() {
     assert_eq!(records.publishes.len(), 1);
     assert_eq!((records.publishes[0].topic.as_str(), records.publishes[0].qos, records.publishes[0].text.as_deref()), (CHAT_TOPIC, 1, Some(TEXT)));
 
-    // 请求计数（按当前实现记录）：预览 = 好友列表 + 历史 + getUserInfo；执行 = getUserInfo + 前置同步（好友列表 + 历史）+ wt2 + 好友列表 + 核验
-    assert_eq!((f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(HISTORY_PATH), f.boss.hits_for(WT_PATH), f.boss.hits_for(USER_INFO_PATH)), (3, 3, 1, 2));
+    // 请求计数（按当前实现记录）：预览 = 好友列表 + 历史 + getUserInfo；执行 = getUserInfo + 前置同步（好友列表 + 历史）+ wt2 + 好友列表 + 核验；
+    // 随后的 REST 同步 = 好友列表 + 历史
+    assert_eq!((f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(HISTORY_PATH), f.boss.hits_for(WT_PATH), f.boss.hits_for(USER_INFO_PATH)), (4, 4, 1, 2));
 
     // 审计：attempt id / 通道 / text_sha256 / 核验详情，不含正文与登录态；响应里同样没有
     let writes = audit(&st, "platform.write").await;
@@ -326,4 +335,71 @@ async fn the_same_text_within_five_minutes_is_already_sent_without_a_new_attempt
     let (status, body) = preview(&st, pid, job_id, WriteAction::SendMessage, Some(json!({ "text": "换个问题再问一次" }))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     ticket_of(&body);
+}
+
+/// 平台历史里「此刻」的外发条目：真实平台上发送时刻与越过尝试点只差一次网络往返。
+fn echo_now(text: &str) -> Value {
+    history(vec![item(ACCOUNT_ID, HR_UID, json!({ "text": text, "time": OffsetDateTime::now_utc().unix_timestamp() }))])
+}
+
+/// REST 同步一次，返回同步后的消息行数。
+async fn sync(st: &AppState, pid: i64, job_id: i64) -> usize {
+    let (status, body) = rest(st, Method::POST, &format!("/api/jobs/{job_id}/conversation/sync?project_id={pid}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["messages"].as_array().expect("messages").len()
+}
+
+fn iso(ts: i64) -> String {
+    iso_at(OffsetDateTime::from_unix_timestamp(ts).unwrap())
+}
+
+#[tokio::test]
+async fn a_resolved_message_row_is_completed_by_the_sync_instead_of_duplicated() {
+    // 核验的 3 次拉取里平台历史都还没有这条消息 → unverified，外发行只有哈希（内容与时间都空）
+    let f = setup(scripts(12, vec![history(vec![]); 5]), MqttScript::default()).await;
+    let st = f.state();
+    let (pid, job_id) = (f.project_id, f.job_id);
+    let body = run(&st, pid, job_id, WriteAction::SendMessage, json!({ "text": TEXT })).await;
+    assert_eq!(body["data"]["status"], json!("unverified"), "{body}");
+    let first = attempts(&st, pid).await.remove(0).id;
+    let chats = chat_rows(&st, pid, job_id).await;
+    assert_eq!((chats.len(), chats[0].delivery_state.as_str(), chats[0].content.as_str(), chats[0].sent_at.is_none()), (1, UNVERIFIED, "", true), "外发行只有哈希");
+
+    // ① 用户在 App 里确认已送达：补录后的同步读到平台上的这条消息 → 认领同一行（补内容、采用平台时间）
+    let echo = echo_now(TEXT);
+    let first_time = echo["zpData"]["messages"][0]["time"].as_i64().unwrap();
+    f.boss.push(HISTORY_PATH, echo);
+    let (status, body) = rest(&st, Method::POST, &format!("/api/attempts/{first}/resolve?project_id={pid}"), Some(&json!({ "result": "verified" }))).await;
+    assert_eq!((status, body["data"]["status"].as_str(), body["data"]["result"].as_str()), (StatusCode::OK, Some(COMPLETED), Some(RESULT_VERIFIED)), "{body}");
+    let chats = chat_rows(&st, pid, job_id).await;
+    assert_eq!((chats.len(), chats[0].delivery_state.as_str(), chats[0].content.as_str()), (1, MESSAGE_VERIFIED, mask_text(TEXT).as_str()), "认领而不是再插一条平台行");
+    assert_eq!(chats[0].sent_at.as_deref(), Some(iso(first_time).as_str()), "采用平台时间");
+
+    // ② 另一条消息同样没有核验到；用户还没补录时平台上出现了它 → 同步照常认领（尝试仍留在待核对列表里）
+    let second_text = "请问这个岗位可以远程吗？";
+    wind_back_throttle(&st, 120).await;
+    let body = run(&st, pid, job_id, WriteAction::SendMessage, json!({ "text": second_text })).await;
+    assert_eq!(body["data"]["status"], json!("unverified"), "{body}");
+    let second = attempts(&st, pid).await.remove(0).id;
+    let echo = echo_now(second_text);
+    let second_time = echo["zpData"]["messages"][0]["time"].as_i64().unwrap();
+    f.boss.push(HISTORY_PATH, echo.clone());
+    assert_eq!(sync(&st, pid, job_id).await, 2, "两条消息各一行");
+    let second_hash = sha256_hex(second_text.as_bytes());
+    let row = chat_rows(&st, pid, job_id).await.into_iter().find(|row| row.text_sha256.as_deref() == Some(second_hash.as_str())).expect("第二条外发行");
+    assert_eq!((row.delivery_state.as_str(), row.content.as_str(), row.sent_at.as_deref()), (MESSAGE_VERIFIED, mask_text(second_text).as_str(), Some(iso(second_time).as_str())));
+    assert_eq!(attempts(&st, pid).await[0].status.as_str(), NEEDS_REVIEW, "同步认领不代替用户补录");
+
+    // 同一条平台消息再次同步：按时间去重；补录「已送达」时已被认领的行保留平台时间，之后也不变
+    f.boss.push(HISTORY_PATH, echo.clone());
+    assert_eq!(sync(&st, pid, job_id).await, 2, "同一条平台消息不重复入库");
+    let (status, body) = rest(&st, Method::POST, &format!("/api/attempts/{second}/resolve?project_id={pid}"), Some(&json!({ "result": "verified" }))).await;
+    assert_eq!((status, body["data"]["status"].as_str()), (StatusCode::OK, Some(COMPLETED)), "{body}");
+    f.boss.push(HISTORY_PATH, echo);
+    assert_eq!(sync(&st, pid, job_id).await, 2);
+    assert_eq!(
+        chat_rows(&st, pid, job_id).await.iter().map(|row| (row.content.as_str(), row.delivery_state.as_str(), row.sent_at.as_deref().map(str::to_owned))).collect::<Vec<_>>(),
+        [(mask_text(TEXT).as_str(), MESSAGE_VERIFIED, Some(iso(first_time))), (mask_text(second_text).as_str(), MESSAGE_VERIFIED, Some(iso(second_time)))]
+    );
+    assert_eq!(f.mqtt.records().publishes.len(), 2);
 }

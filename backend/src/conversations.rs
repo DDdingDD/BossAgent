@@ -1,6 +1,6 @@
 //! 会话读取与同步的唯一入口（PRD F-10-01 / F-10-05 / F-10-08；ARCH §10.2）：列表 / 详情默认只读本地库；同步经方向 Cookie 桶
 //! 读平台好友列表（按 `encrypt_job_id` 定位 HR）与聊天历史后落库。内容一律先脱敏（[`crate::zhipin::mask`]）再入库与外发，
-//! `boss_remote_id` 不进任何视图；平台写执行器留下的 outgoing `pending` 行由同步按 `text_sha256` 认领（ARCH §10.2）。
+//! `boss_remote_id` 不进任何视图；平台写执行器留下的 outgoing 行由同步按 `text_sha256` 认领（[`claim_rank`]，ARCH §10.2）。
 //! 会话行的四个来源（发送招呼、`refresh` 读取、REST 同步、平台写前置同步）都走这里的 [`sync_job_row`]。
 
 use std::collections::HashMap;
@@ -8,20 +8,21 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::error::{AppError, ErrorCode};
 use crate::jobs::query::JobFilter;
 use crate::resumes::suggestions::JobBrief;
 use crate::state::AppState;
 use crate::storage::repos::conversations::{
-    ChatMessageRepo, ChatMessageRow, ConversationRepo, ConversationRow, INCOMING, MESSAGE_VERIFIED, OUTGOING, PENDING, UNVERIFIED,
+    ALREADY_SENT, ChatMessageRepo, ChatMessageRow, ConversationRepo, ConversationRow, INCOMING, MESSAGE_VERIFIED, NOT_SENT, OUTGOING,
+    PENDING, REJECTED, UNVERIFIED,
 };
 use crate::storage::repos::jobs::{JobRepo, JobRow};
 use crate::storage::repos::settings::{KEY_BOSS_ACCOUNT_ID, SettingsRepo};
-use crate::util::{iso_at, now_iso, sha256_hex};
+use crate::util::{now_iso, sha256_hex};
 use crate::zhipin::cookies::CookieBucket;
-use crate::zhipin::history::{Friend, message_is_outgoing, message_time_ms};
+use crate::zhipin::history::{Friend, message_is_outgoing, message_time_iso, message_time_ms};
 use crate::zhipin::mask::{mask_message, mask_text, message_text};
 
 /// 详情里返回的最近消息条数缺省值（ARCH §9.2：≤ 20 条）。
@@ -369,7 +370,9 @@ struct HistoryItem {
     outgoing: bool,
     content: String,
     sent_at: Option<String>,
-    /// 外发行原文的哈希：认领本地 `pending` 行的依据。
+    /// 平台时间（Unix 秒）：按时间吻合认领本地外发行的依据。
+    ts: Option<i64>,
+    /// 外发行原文的哈希：认领本地外发行的依据。
     text_sha256: Option<String>,
 }
 
@@ -378,17 +381,50 @@ impl HistoryItem {
     fn parse(item: &Value, my_uid: i64) -> Option<Self> {
         let content = mask_message(item)?;
         let outgoing = message_is_outgoing(item, my_uid)?;
-        let sent_at = message_time_ms(item)
-            .and_then(|ms| ms.checked_mul(1_000_000))
-            .and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).ok())
-            .map(iso_at);
+        let sent_at = message_time_iso(item);
+        let ts = message_time_ms(item).map(|ms| ms / 1_000);
         let text_sha256 = outgoing.then(|| message_text(item).map(|text| sha256_hex(text.as_bytes()))).flatten();
-        Some(Self { outgoing, content, sent_at, text_sha256 })
+        Some(Self { outgoing, content, sent_at, ts, text_sha256 })
     }
 }
 
-/// 历史落库（单一事务）：按时间升序 → 去重（同方向 / 同内容 / 同时间）→ 外发行按 `text_sha256` 认领尚未确认送达的本地
-/// `pending` / `unverified` 行（补内容与时间）或插入平台行 → 更新最近消息。`greeting_sent_at` 不在这里写（只由发送招呼写）。
+/// 本地外发行与平台历史条目的时间差在此之内视为同一条消息：本地记的是越过尝试点 / 核验时刻，平台记的是服务器时刻，
+/// 正常只差一次网络往返与本机时钟误差。同一收件人 5 分钟内的相同文本会被判 `already_sent` 不再发送（AC-10-19），
+/// 所以按 2 分钟认领时至多只有一行能和时间吻合。
+const CLAIM_TOLERANCE_S: i64 = 120;
+/// 不靠时间吻合的认领档位：排在所有时间吻合的行之后。
+const CLAIM_UNTIMED_RANK: i64 = CLAIM_TOLERANCE_S + 1;
+/// 人工补录「已送达」后内容仍空白的行的档位（时间对不上也认：本机时钟偏差不该让它永远补不齐）：排在最后。
+const CLAIM_BLANK_RANK: i64 = CLAIM_UNTIMED_RANK + 1;
+
+/// 这条平台外发条目能否认领本地行 `row`（同会话、同 `text_sha256`），以及优先级（越小越先）。
+/// 已判定没发出去的结局（`not_sent` / `rejected` / `already_sent`）永不认领；时间与平台条目吻合的行按时间差排；
+/// 本地没有时间的行、平台条目没有时间时尚未确认送达的行（`pending` / `unverified`）排在其后，内容仍空白的行最后。
+/// 已核验、有内容且时间对不上的行是另一条内容相同的消息：另插一条平台行，不改写它。
+fn claim_rank(row: &ChatMessageRow, item_ts: Option<i64>) -> Option<i64> {
+    if matches!(row.delivery_state.as_str(), NOT_SENT | REJECTED | ALREADY_SENT) {
+        return None;
+    }
+    let row_ts = row.sent_at.as_deref().and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()).map(|t| t.unix_timestamp());
+    match (row_ts, item_ts) {
+        (Some(row_ts), Some(item_ts)) => {
+            let delta = (row_ts - item_ts).abs();
+            if delta <= CLAIM_TOLERANCE_S {
+                Some(delta)
+            } else if row.content.is_empty() {
+                Some(CLAIM_BLANK_RANK)
+            } else {
+                None
+            }
+        }
+        _ if row_ts.is_none() || row.content.is_empty() || matches!(row.delivery_state.as_str(), PENDING | UNVERIFIED) => Some(CLAIM_UNTIMED_RANK),
+        _ => None,
+    }
+}
+
+/// 历史落库（单一事务）：按时间升序 → 去重（同方向 / 同内容 / 同时间）→ 外发行按 `text_sha256` 认领本地行（时间吻合的优先，
+/// 其次尚未确认送达或没有时间的行，最后是内容仍空白的行；补内容与平台时间）或插入平台行 → 更新最近消息。已核验的外发行带
+/// 平台时间（[`crate::messaging::execute`]），所以同一条消息再次同步时直接按时间去重。`greeting_sent_at` 不在这里写（只由发送招呼写）。
 pub async fn store_history(state: &AppState, conversation_id: i64, my_uid: i64, items: &[Value]) -> Result<usize, AppError> {
     let mut parsed: Vec<HistoryItem> = items.iter().filter_map(|item| HistoryItem::parse(item, my_uid)).collect();
     // 时间未知的保持平台顺序排在最后；同一 ISO 偏移下文本序即时间序
@@ -410,7 +446,9 @@ pub async fn store_history(state: &AppState, conversation_id: i64, my_uid: i64, 
                     let claimable = match &item.text_sha256 {
                         Some(hash) => ChatMessageRepo::outgoing_by_hash(&tx, conversation_id, hash)?
                             .into_iter()
-                            .find(|row| row.sent_at.is_none() || matches!(row.delivery_state.as_str(), PENDING | UNVERIFIED)),
+                            .filter_map(|row| claim_rank(&row, item.ts).map(|rank| (rank, row)))
+                            .min_by_key(|(rank, _)| *rank)
+                            .map(|(_, row)| row),
                         None => None,
                     };
                     match claimable {
@@ -500,6 +538,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::util::iso_at;
 
     #[test]
     fn history_item_is_masked_direction_aware_and_hashed_only_for_outgoing() {
@@ -520,5 +559,54 @@ mod tests {
         assert!(HistoryItem::parse(&json!({ "from": { "uid": 7 }, "to": { "uid": 8 }, "text": "x" }), 42).is_none());
         assert!(HistoryItem::parse(&json!({ "text": "x" }), 42).is_none());
         assert!(HistoryItem::parse(&json!("x"), 42).is_none());
+    }
+
+    fn row(state: &str, sent_at: Option<&str>) -> ChatMessageRow {
+        let sent_at = sent_at.map(|s| OffsetDateTime::parse(s, &Rfc3339).unwrap()).map(iso_at);
+        ChatMessageRow {
+            id: 1,
+            conversation_id: 1,
+            direction: OUTGOING.to_owned(),
+            source: "platform".to_owned(),
+            content: "您好".to_owned(),
+            delivery_state: state.to_owned(),
+            confirmation_id: None,
+            text_sha256: None,
+            sent_at,
+        }
+    }
+
+    /// 平台条目的时间（Unix 秒）。
+    const ITEM_TS: i64 = 1_700_020_000;
+
+    #[test]
+    fn claim_rank_prefers_a_matching_time_then_unconfirmed_or_untimed_rows_and_never_final_negatives() {
+        let at = |ts: i64| OffsetDateTime::from_unix_timestamp(ts).unwrap();
+        let iso = |ts: i64| iso_at(at(ts));
+        // 时间吻合：按时间差排；已核验的行也可以被认领（补内容 / 采用平台时间）
+        assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS))), Some(ITEM_TS)), Some(0));
+        assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS + 90))), Some(ITEM_TS)), Some(90));
+        assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS - 90))), Some(ITEM_TS)), Some(90));
+        // 时间对不上的已核验行是另一条内容相同的消息
+        assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS + CLAIM_TOLERANCE_S + 1))), Some(ITEM_TS)), None);
+        assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS - 3_600))), Some(ITEM_TS)), None);
+        // 人工补录后内容仍空白的行：时间对不上也认，但排在本地没有时间的行之后
+        let mut blank = row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS - 3_600)));
+        blank.content = String::new();
+        assert_eq!(claim_rank(&blank, Some(ITEM_TS)), Some(CLAIM_BLANK_RANK));
+        blank.content = "您好".to_owned();
+        assert_eq!(claim_rank(&blank, Some(ITEM_TS)), None);
+        // 本地没有时间的行（越过尝试点后尚未确认送达的 pending / unverified 行）：排在其后
+        assert_eq!(claim_rank(&row(PENDING, None), Some(ITEM_TS)), Some(CLAIM_UNTIMED_RANK));
+        assert_eq!(claim_rank(&row(UNVERIFIED, None), None), Some(CLAIM_UNTIMED_RANK));
+        // 平台条目没有时间：只认没有时间的行与尚未确认送达的行
+        assert_eq!(claim_rank(&row(PENDING, None), None), Some(CLAIM_UNTIMED_RANK));
+        assert_eq!(claim_rank(&row(UNVERIFIED, Some(&iso(ITEM_TS))), None), Some(CLAIM_UNTIMED_RANK));
+        assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS))), None), None);
+        // 已判定没发出去的结局永不认领
+        for state in [NOT_SENT, REJECTED, ALREADY_SENT] {
+            assert_eq!(claim_rank(&row(state, None), Some(ITEM_TS)), None, "{state}");
+            assert_eq!(claim_rank(&row(state, Some(&iso(ITEM_TS))), None), None, "{state}");
+        }
     }
 }

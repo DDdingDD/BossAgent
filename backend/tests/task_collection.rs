@@ -633,6 +633,15 @@ async fn start_validates_config_login_state_and_contended_resources() {
     assert!(st.tasks.current().is_none(), "早期失败释放槽位");
     drop(guard);
 
+    // 页面写持着浏览器（M4，AC-10-11）：采集与登录任务同样立即 409，不排队、不通知 sidecar、槽位不遗留
+    let guard = st.browser_lock.try_acquire(Owner::new(LockKind::PageWrite, pid, None, None), &st.task_events).unwrap();
+    let (status, body) = start(st, pid).await;
+    assert_eq!((status, body["code"].clone(), body["details"]["holder"]["kind"].clone()), (StatusCode::CONFLICT, json!("BROWSER_BUSY"), json!("page_write")), "{body}");
+    let (status, body) = rest(st, Method::POST, "/api/tasks/login", Some(&json!({}))).await;
+    assert_eq!((status, body["code"].clone(), body["details"]["holder"]["kind"].clone()), (StatusCode::CONFLICT, json!("BROWSER_BUSY"), json!("page_write")), "{body}");
+    assert!(st.tasks.current().is_none(), "早期失败释放槽位");
+    drop(guard);
+
     // 方向不存在 404；project_id 非法 400
     let (status, _) = rest(st, Method::POST, "/api/tasks/collection", Some(&json!({ "project_id": 9999 }))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
