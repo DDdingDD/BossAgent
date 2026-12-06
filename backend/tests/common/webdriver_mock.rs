@@ -1,9 +1,12 @@
 //! 回环 WebDriver mock：替代真实 chromedriver + Chrome 页面。生产 [`WebDriver`] 客户端在测试里只连这里，
 //! 绝不连真实 chromedriver，更不附加真实 Chrome。按脚本首行标记 `/*bossagent:<name>*/` 路由 `execute/sync|async`，
-//! 每个脚本有一个「健康页面」的默认返回值，测试可按脚本名注入一次性覆盖（指定返回值 / 延迟 / 挂起 / chromedriver 错误）；
-//! 记录新建会话的能力、导航 URL、执行过的脚本与参数、Actions 点击次数与 DELETE 次数供断言。
+//! 每个脚本有一个「健康页面」的默认返回值，测试可注入一次性覆盖（指定返回值 / 延迟 / 挂起 / chromedriver 错误）：
+//! 键是脚本名 / `new_session` / `actions`，或带限定的 `name#<参数子串>`（第一个参数含该子串，只干扰某一个点击目标）、
+//! `name#<序号>`（只干扰第 N 次调用，如「点击之后页面变成验证页」）。记录新建会话的能力、导航 URL、执行过的脚本与参数、
+//! Actions 点击次数与 DELETE 次数供断言。
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,11 +58,27 @@ struct Shared {
     overrides: Mutex<Vec<(String, Reply)>>,
     /// 当前页面 URL（初始为聊天页；由导航更新，`detect_page_state` 据此判断登录页 / 安全验证页）。
     page_url: Mutex<String>,
+    /// 页面身份探针回报的账号（`read_page_identity` 默认值）。
+    identity_account: Mutex<i64>,
+    /// 每个脚本 / 端点被调用的次数（供 `name#<序号>` 覆盖）。
+    calls: Mutex<HashMap<String, usize>>,
 }
 
 impl Shared {
     fn new() -> Self {
-        Self { page_url: Mutex::new("https://www.zhipin.com/web/geek/chat".to_owned()), ..Default::default() }
+        Self {
+            page_url: Mutex::new("https://www.zhipin.com/web/geek/chat".to_owned()),
+            identity_account: Mutex::new(1001),
+            ..Default::default()
+        }
+    }
+
+    /// `name` 的第几次调用（从 1 起）。
+    fn next_call(&self, name: &str) -> usize {
+        let mut calls = self.calls.lock().unwrap();
+        let call = calls.entry(name.to_owned()).or_default();
+        *call += 1;
+        *call
     }
 }
 
@@ -106,7 +125,7 @@ impl WebDriverMock {
         DriverManager::new(PathBuf::new(), Arc::new(NoSpawn)).with_external(&self.base)
     }
 
-    /// 为 `name`（脚本名 / `new_session` / `actions`）排入一次性覆盖。
+    /// 为 `name`（脚本名 / `new_session` / `actions`，可带 `#<参数子串>` / `#<序号>` 限定）排入一次性覆盖。
     pub fn override_reply(&self, name: &str, reply: Reply) {
         self.shared.overrides.lock().unwrap().push((name.to_owned(), reply));
     }
@@ -114,6 +133,11 @@ impl WebDriverMock {
     /// 让 `detect_page_state` 报告别的 URL（模拟重定向到安全验证页 / 登录页；下一次导航会把它覆盖）。
     pub fn report_page_url(&self, url: &str) {
         *self.shared.page_url.lock().unwrap() = url.to_owned();
+    }
+
+    /// 页面身份探针回报的账号（缺省 1001）；与全局 `boss.account_id` 不一致即 `BOSS_ACCOUNT_MISMATCH`。
+    pub fn set_identity_account(&self, account_id: i64) {
+        *self.shared.identity_account.lock().unwrap() = account_id;
     }
 
     pub fn records(&self) -> Records {
@@ -168,9 +192,22 @@ impl DriverOps for NoSpawn {
     }
 }
 
-fn take_override(shared: &Shared, name: &str) -> Option<Reply> {
+/// 取出下一个适用于本次 `(name, args)` 的覆盖（按排入顺序消费）。
+fn take_override(shared: &Shared, name: &str, args: &[Value], call: usize) -> Option<Reply> {
     let mut overrides = shared.overrides.lock().unwrap();
-    let index = overrides.iter().position(|(n, _)| n == name)?;
+    let first = args.first().map(Value::to_string).unwrap_or_default();
+    let index = overrides
+        .iter()
+        .position(|(key, _)| match key.split_once('#') {
+            Some((script, selector)) => {
+                script == name
+                    && match selector.parse::<usize>() {
+                        Ok(number) => number == call,
+                        Err(_) => first.contains(selector),
+                    }
+            }
+            None => key == name,
+        })?;
     Some(overrides.remove(index).1)
 }
 
@@ -179,7 +216,7 @@ fn error_body(error: &str) -> Value {
 }
 
 /// 「健康页面」的默认返回值（真实页面结构的简化版；选择器候选计数固定）。
-fn default_value(shared: &Shared, name: &str) -> Value {
+fn default_value(shared: &Shared, name: &str, args: &[Value]) -> Value {
     match name {
         "detect_page_state" => {
             let url = shared.page_url.lock().unwrap().clone();
@@ -192,7 +229,7 @@ fn default_value(shared: &Shared, name: &str) -> Value {
                 "title": "BOSS直聘",
             })
         }
-        "read_page_identity" => json!({ "ok": true, "code": 0, "accountId": 1001 }),
+        "read_page_identity" => json!({ "ok": true, "code": 0, "accountId": *shared.identity_account.lock().unwrap() }),
         "wait_for_card" => json!({
             "found": true, "byText": false, "timeout": false,
             "href": "https://www.zhipin.com/job_detail/e-1.html", "count": 1, "cardCount": 15,
@@ -214,14 +251,24 @@ fn default_value(shared: &Shared, name: &str) -> Value {
             "href": "https://www.zhipin.com/job_detail/e-1.html", "chatButton": true, "candidates": { ".job-detail-container": 1 },
         }),
         "read_chat_button" => json!({
-            "found": true, "selector": ".btn-startchat", "text": "立即沟通", "ka": "chat", "disabled": false, "visible": true,
-            "alreadyGreeted": false, "candidates": { ".btn-startchat": 1, ".op-btn-chat": 0 },
+            "found": true, "selector": ".btn-startchat", "clickSelector": "[data-bossagent-chat=\"1\"]", "text": "立即沟通", "ka": "chat",
+            "disabled": false, "visible": true, "alreadyGreeted": false, "candidates": { ".btn-startchat": 1, ".op-btn-chat": 0 },
         }),
-        "open_chat_page" => json!({
-            "aligned": true, "how": "jobId", "listSelector": ".user-list li", "itemCount": 12,
-            "itemText": "某公司 · Rust 开发 · 您好，我对这个职位很感兴趣", "selectedTitle": "某公司", "selectedJobTitle": "Rust 开发",
-            "inputCandidates": { ".chat-input": 1 }, "candidates": { ".user-list li": 12 }, "timeout": false,
+        "detect_greeting_dialog" => json!({
+            "present": false, "selector": null, "candidates": { ".dialog-wrap": 0, ".dialog-container": 0, "[role=\"dialog\"]": 0 },
         }),
+        "type_and_send_chat" => json!({ "sent": true }),
+        "open_chat_page" => {
+            // 会话列表项按 boss_job_id 命中；mark = true 时脚本给命中项打标记并返回定位选择器
+            let mark = args.get(5).and_then(Value::as_bool).unwrap_or(false);
+            json!({
+                "aligned": true, "how": "bossJobId", "listSelector": ".user-list li", "itemCount": 12,
+                "itemText": "某公司 · Rust 开发 · 您好，我对这个职位很感兴趣",
+                "itemSelector": if mark { Some(json!("[data-bossagent-target=\"1\"]")) } else { None },
+                "selectedTitle": "李女士", "selectedJobTitle": "Rust 开发工程师",
+                "inputCandidates": { ".chat-input": 1 }, "candidates": { ".user-list li": 12 }, "timeout": false,
+            })
+        }
         "wait_for_chat_input" => json!({
             "timeout": false, "inputFound": true, "sendFound": true, "inputSelector": ".chat-input", "sendSelector": ".btn-send",
             "candidates": { ".chat-input": 1, ".btn-send": 1 },
@@ -255,7 +302,8 @@ async fn ok_value() -> (StatusCode, Json<Value>) {
 
 async fn new_session(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
     shared.records.lock().unwrap().new_sessions.push(body);
-    match take_override(&shared, "new_session") {
+    let call = shared.next_call("new_session");
+    match take_override(&shared, "new_session", &[], call) {
         Some(Reply::Error(code, error)) => {
             (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(error_body(error)))
         }
@@ -289,9 +337,11 @@ async fn timeouts(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) ->
 }
 
 async fn actions(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    // 每次请求 = 一次真实点击动作（被 chromedriver 拒绝而回退 DOM click 的那一次也计入）
     shared.records.lock().unwrap().actions += 1;
     let _ = body;
-    match take_override(&shared, "actions") {
+    let call = shared.next_call("actions");
+    match take_override(&shared, "actions", &[], call) {
         Some(Reply::Error(code, error)) => {
             (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(error_body(error)))
         }
@@ -310,17 +360,18 @@ async fn execute_async(State(shared): State<Arc<Shared>>, Json(body): Json<Value
 async fn execute(shared: &Arc<Shared>, body: Value) -> (StatusCode, Json<Value>) {
     let name = body["script"].as_str().and_then(scripts::marker_of).unwrap_or("unknown").to_owned();
     let args = body["args"].as_array().cloned().unwrap_or_default();
-    shared.records.lock().unwrap().scripts.push((name.clone(), args));
-    match take_override(shared, &name) {
+    shared.records.lock().unwrap().scripts.push((name.clone(), args.clone()));
+    let call = shared.next_call(&name);
+    match take_override(shared, &name, &args, call) {
         Some(Reply::Value(value)) => (StatusCode::OK, Json(json!({ "value": value }))),
         Some(Reply::Error(code, error)) => {
             (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(error_body(error)))
         }
         Some(Reply::Delay(delay)) => {
             tokio::time::sleep(delay).await;
-            (StatusCode::OK, Json(json!({ "value": default_value(shared, &name) })))
+            (StatusCode::OK, Json(json!({ "value": default_value(shared, &name, &args) })))
         }
         Some(Reply::Hang) => std::future::pending::<(StatusCode, Json<Value>)>().await,
-        None => (StatusCode::OK, Json(json!({ "value": default_value(shared, &name) }))),
+        None => (StatusCode::OK, Json(json!({ "value": default_value(shared, &name, &args) }))),
     }
 }

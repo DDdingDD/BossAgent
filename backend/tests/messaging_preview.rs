@@ -1,4 +1,4 @@
-//! 平台写预览与 UI 执行入口（REST）：未批准不产生任何平台 I/O、页面通道在 ChromeDriver 接入前恒 `released`、
+//! 平台写预览与 UI 执行入口（REST）：未批准不产生任何平台 I/O、页面通道没有已登记的 Chrome 实例时在尝试点之前 `released`、
 //! 各类拒绝不发票据、浏览器锁忙时页面预览不发可执行票据、重放参数必须与预览逐字一致、票据一次性
 //! （PRD AC-10-1 / 11 / 12 / 17 / 18 / 22；ARCH §10.2、§11.6）。全程只打进程内 BOSS / MQTT mock，不碰任何 Chrome。
 
@@ -65,11 +65,14 @@ async fn a_page_greeting_waits_for_approval_and_releases_before_the_attempt_poin
     assert_eq!(f.boss.hits_for(USER_INFO_PATH), 1);
     assert!(attempts(&st, pid).await.is_empty());
 
-    // 批准后执行：页面通道尚未接入 ChromeDriver → 尝试点之前 released，不扣额度、不熔断
+    // 批准后执行：页面通道没有已登记的 Chrome 实例（本装配不登记）→ 附加之前 released，不扣额度、不熔断、没有任何 WebDriver 请求
     let (status, body) = approve(&st, &id).await;
     assert_eq!((status, body["data"]["status"].as_str()), ok_code(StatusCode::OK, "approved"));
     let (status, body) = execute(&st, pid, job_id, WriteAction::SendGreeting, json!({ "confirmation_id": id })).await;
-    assert_eq!((status, body["code"].as_str()), ok_code(StatusCode::SERVICE_UNAVAILABLE, "CHROMEDRIVER_UNAVAILABLE"));
+    assert_eq!(
+        (status, body["code"].as_str(), body["details"]["reason"].as_str()),
+        (StatusCode::CONFLICT, Some("LOGIN_REQUIRED"), Some("no_browser_instance"))
+    );
     // 任务总线：reserved → released
     let first = common::next_task_event(&mut task_rx, KIND_ATTEMPT_UPDATE).await;
     let second = common::next_task_event(&mut task_rx, KIND_ATTEMPT_UPDATE).await;
@@ -78,16 +81,16 @@ async fn a_page_greeting_waits_for_approval_and_releases_before_the_attempt_poin
     assert_eq!(second.payload["id"], first.payload["id"]);
     assert_eq!(
         (second.payload["action"].clone(), second.payload["job_title"].clone(), second.payload["company"].clone(), second.payload["error_code"].clone()),
-        (json!("send_greeting"), json!("Rust 开发工程师"), json!("字节跳动"), json!("CHROMEDRIVER_UNAVAILABLE"))
+        (json!("send_greeting"), json!("Rust 开发工程师"), json!("字节跳动"), json!("LOGIN_REQUIRED"))
     );
     let rows = attempts(&st, pid).await;
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(
         (row.status.as_str(), row.result.as_deref(), row.error_code.as_deref(), row.attempt_point.as_deref(), row.channel.as_str(), row.account_id.as_deref()),
-        (RELEASED, None, Some("CHROMEDRIVER_UNAVAILABLE"), None, "page", Some("42"))
+        (RELEASED, None, Some("LOGIN_REQUIRED"), None, "page", Some("42"))
     );
-    assert_eq!(row.detail_json, json!({ "reason": "chromedriver_not_available" }));
+    assert_eq!(row.detail_json, json!({ "reason": "no_browser_instance", "login_state": "missing" }));
     assert_eq!(row.text_hash.as_deref(), Some(sha256_hex(DEFAULT_GREETING_TEXT.as_bytes()).as_str()));
     assert_eq!(first.payload["id"], json!(row.id));
     assert!(setting(&st, "throttle.last_send_ts").await.is_none(), "尝试点之前不扣额度");
@@ -102,7 +105,7 @@ async fn a_page_greeting_waits_for_approval_and_releases_before_the_attempt_poin
         json!({
             "action": "send_greeting", "channel": "page", "job_id": job_id, "company": "字节跳动", "title": "Rust 开发工程师",
             "attempt_id": 1, "status": "released", "result": null, "attempt_point": null,
-            "detail": { "reason": "chromedriver_not_available" }, "text_sha256": sha256_hex(DEFAULT_GREETING_TEXT.as_bytes()),
+            "detail": { "reason": "no_browser_instance", "login_state": "missing" }, "text_sha256": sha256_hex(DEFAULT_GREETING_TEXT.as_bytes()),
         })
     );
     assert_eq!(audit(&st, "confirmation.consume").await.len(), 1);

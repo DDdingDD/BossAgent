@@ -10,11 +10,16 @@
     return r.width > 0 && r.height > 0;
   };
   const byJobId = (id) => document.querySelector("a[href*='/job_detail/" + id + "']") || document.querySelector("a[href*='" + id + "']");
+  // 同一选择器的多个命中里优先取可见的（隐藏的旧节点可能是上一次渲染留下的）；都不可见才取第一个
   const bySelector = (list) => {
     const sels = Array.isArray(list) ? list : [list];
     for (const sel of sels) {
-      const el = document.querySelector(sel);
-      if (el) return el;
+      let first = null;
+      for (const el of document.querySelectorAll(sel)) {
+        if (!first) first = el;
+        if (visible(el)) return el;
+      }
+      if (first) return first;
     }
     return null;
   };

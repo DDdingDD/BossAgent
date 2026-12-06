@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::browser::driver::DriverHealth;
+use crate::browser::greet::{jobs_url, search_city};
 use crate::browser::page::{self, Identity, PageState};
 use crate::browser::scripts;
 use crate::browser::webdriver::{DriverError, Session};
@@ -20,11 +21,8 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::storage::repos::jobs::JobRow;
 use crate::util::now_iso;
-use crate::zhipin::cities::{CITIES, city_code};
 
 pub const AUDIT_PROBE: &str = "page.probe";
-/// 求职者岗位列表页。
-const JOBS_URL: &str = "https://www.zhipin.com/web/geek/jobs/";
 /// 聊天页。
 const CHAT_URL: &str = "https://www.zhipin.com/web/geek/chat";
 /// 页面内等待类脚本的期限。
@@ -100,18 +98,6 @@ pub struct ProbeReport {
     pub started_at: String,
     pub finished_at: String,
     pub chromedriver: DriverHealth,
-}
-
-/// 岗位搜索页 URL：`query` = 岗位标题，`city` = 岗位城市码（识别不出 → 全国）。
-pub fn jobs_url(title: &str, code: i64) -> String {
-    reqwest::Url::parse_with_params(JOBS_URL, [("query", title.to_owned()), ("city", code.to_string())])
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| JOBS_URL.to_owned())
-}
-
-/// 搜索页的城市码：调用方指定 → 岗位城市 → 全国。
-fn search_city(requested: Option<i64>, job_city: &str) -> i64 {
-    requested.or_else(|| city_code(job_city)).unwrap_or(CITIES[0].code)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -419,20 +405,6 @@ async fn greet(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn jobs_url_encodes_query_and_city() {
-        assert_eq!(
-            jobs_url("Rust 开发", 101020100),
-            "https://www.zhipin.com/web/geek/jobs/?query=Rust+%E5%BC%80%E5%8F%91&city=101020100"
-        );
-        assert_eq!(jobs_url("rust", 100010000), "https://www.zhipin.com/web/geek/jobs/?query=rust&city=100010000");
-        // 城市码：调用方指定 → 岗位城市 → 全国
-        assert_eq!(search_city(Some(101280600), "上海"), 101280600);
-        assert_eq!(search_city(None, "上海"), 101020100);
-        assert_eq!(search_city(None, "不存在的城市"), 100010000);
-        assert_eq!(search_city(None, ""), 100010000);
-    }
 
     #[test]
     fn message_texts_are_reported_as_lengths_only() {

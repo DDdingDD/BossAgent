@@ -41,6 +41,10 @@ script!(WAIT_FOR_CHAT_INPUT, "wait_for_chat_input", "scripts/wait_for_chat_input
 script!(READ_EXCHANGE_STATE, "read_exchange_state", "scripts/read_exchange_state.js");
 // ✱ 只读：当前会话最后一条本人发出的消息。
 script!(READ_LAST_OUTGOING, "read_last_outgoing", "scripts/read_last_outgoing.js");
+// ✱ 只读：点「立即沟通」后是否弹出招呼语弹窗，并给出弹窗内「发送」按钮的定位选择器。
+script!(DETECT_GREETING_DIALOG, "detect_greeting_dialog", "scripts/detect_greeting_dialog.js");
+// ✱ 写：页面消息通道——把文本逐字写入输入框并点击「发送」（只在尝试点 message_send_click 之后执行）。
+script!(TYPE_AND_SEND_CHAT, "type_and_send_chat", "scripts/type_and_send_chat.js");
 // 只读：薪资私有区数字解码。
 script!(DECODE_SALARY, "decode_salary", "scripts/decode_salary.js");
 
@@ -59,10 +63,12 @@ pub const ALL: &[(&str, &str)] = &[
     ("wait_for_chat_input", WAIT_FOR_CHAT_INPUT),
     ("read_exchange_state", READ_EXCHANGE_STATE),
     ("read_last_outgoing", READ_LAST_OUTGOING),
+    ("detect_greeting_dialog", DETECT_GREETING_DIALOG),
+    ("type_and_send_chat", TYPE_AND_SEND_CHAT),
     ("decode_salary", DECODE_SALARY),
 ];
 
-/// 会真实写入平台的脚本（输入并发送消息）；只读探针断言从不执行它们。
+/// 会真实写入平台的脚本（输入并发送消息）；只读探针断言从不执行它们，页面流程只在越过尝试点之后执行它们。
 pub const WRITE_SCRIPTS: &[&str] = &["type_and_send_chat"];
 
 /// 脚本首行标记里的名字；没有标记为 `None`。

@@ -17,6 +17,9 @@ use super::args::{Caller, Channel, WriteAction, WriteArgs};
 use super::events::{audit_platform_write, publish_attempt, publish_conversation, WriteAttemptView};
 use super::preview::already_outcome;
 use super::{check_account, check_breaker, ensure_open, throttle_refusal, trip_breaker};
+use crate::browser::page::{Clicked, Dialog};
+use crate::browser::webdriver::Session;
+use crate::browser::{greet, message, page};
 use crate::browser_lock::{LockKind, Owner};
 use crate::conversations::{self, cookie_header, require_job, ConversationDetail, HISTORY_LIMIT};
 use crate::error::{AppError, ErrorCode};
@@ -32,6 +35,7 @@ use crate::storage::repos::conversations::{
 };
 use crate::storage::repos::jobs::JobRow;
 use crate::util::{iso_at, now_iso, sha256_hex};
+use crate::zhipin::breaker::Scope;
 use crate::zhipin::cookies::CookieBucket;
 use crate::zhipin::history::{positive_int, Friend, VerifyOutcome, VerifyPlan};
 use crate::zhipin::mask::mask_text;
@@ -270,16 +274,230 @@ async fn reserve<'a>(state: &AppState, ctx: Context<'a>, args: &'a WriteArgs, ti
     Ok(Run { ctx, args, row, reservation, text_hash })
 }
 
-/// 页面通道（S3 占位：ChromeDriver 尚未接入）。浏览器锁忙 → `released + BROWSER_BUSY`；否则 `released + CHROMEDRIVER_UNAVAILABLE`。
+/// 页面通道（ARCH §7.11 / §7.12、§9.7、§11.6）：浏览器锁（忙 → `released + BROWSER_BUSY`）→ 附加已登记的 Chrome →
+/// 页面步骤与身份探针 → T2 → 真实点击 → 权威核验。会话失效（`invalid session id`）只在尝试点之前重建一次。
 async fn page_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, AppError> {
     let guard = match state.browser_lock.try_acquire(Owner::new(LockKind::PageWrite, run.ctx.project_id, None, None), &state.task_events) {
         Ok(guard) => guard,
         Err(e) => return release(state, run, e, json!({ "reason": "browser_busy" })).await,
     };
-    let err = AppError::new(ErrorCode::ChromedriverUnavailable, "页面通道暂不可用：ChromeDriver 尚未接入");
-    let result = release(state, run, err, json!({ "reason": "chromedriver_not_available" })).await;
+    let result = page_locked(state, run).await;
     drop(guard);
     result
+}
+
+/// 持浏览器锁期间的页面流程。
+async fn page_locked(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, AppError> {
+    // 换微信的页面流程在 M4b 接入；在此之前仍在尝试点之前 released
+    if run.args.action == WriteAction::ExchangeWechat {
+        let err = AppError::new(ErrorCode::ChromedriverUnavailable, "换微信的页面流程尚未接入");
+        return release(state, run, err, json!({ "reason": "exchange_not_available" })).await;
+    }
+    let mut session = match page::attach(state, run.ctx.project_id).await {
+        Ok(session) => session,
+        Err(e) => {
+            let detail = error_detail(&e, "attach_failed");
+            return release(state, run, e, detail).await;
+        }
+    };
+    let mut prepared = prepare_page(state, &session, run).await;
+    if let Err(e) = &prepared
+        && e.details["reason"].as_str() == Some("invalid_session_id")
+    {
+        // 会话失联：只在这里（尝试点之前）关掉并重建一次，不另起 Chrome
+        tracing::warn!(attempt_id = run.row.id, "webdriver session lost before the attempt point; rebuilding once");
+        session.close().await;
+        session = match page::attach(state, run.ctx.project_id).await {
+            Ok(session) => session,
+            Err(e) => {
+                let detail = error_detail(&e, "attach_failed");
+                return release(state, run, e, detail).await;
+            }
+        };
+        prepared = prepare_page(state, &session, run).await;
+    }
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            session.close().await;
+            return page_failure(state, run, e).await;
+        }
+    };
+    if let Prepared::AlreadyGreeted = prepared {
+        let result = already_greeted_on_page(state, run).await;
+        session.close().await;
+        return result;
+    }
+    // T2：越过尝试点（持久化 `attempted` 之后才真实点击）
+    match commit_attempt(state, run).await {
+        Ok(true) => {}
+        Ok(false) => {
+            session.close().await;
+            return Err(AppError::internal("尝试已不在 reserved 状态（可能已被启动对账终结），未点击"));
+        }
+        Err(e) => {
+            session.close().await;
+            return release(state, run, e, json!({ "reason": "commit_failed" })).await;
+        }
+    }
+    let row = reload(state, run).await?;
+    let view = WriteAttemptView::of(&row, Some(&run.ctx.job));
+    publish_attempt(state, &view);
+    state.executor.set_active(Some(view.to_value()));
+    let clicked = match &prepared {
+        Prepared::Greeting { target } => greet::send(&session, target).await,
+        Prepared::Message { send_selector } => {
+            message::send(&session, run.args.effective_text().unwrap_or_default(), send_selector.as_deref()).await
+        }
+        Prepared::AlreadyGreeted => return Err(AppError::internal("页面已判定招呼过，不应越过尝试点")),
+    };
+    session.close().await;
+    match clicked {
+        Ok(Clicked::VerifyPage { url }) => {
+            rejected(state, run, json!({ "reason": "verify_page", "url": url }), "verify_page", "点击后进入安全验证页", &[Scope::PageWrite]).await
+        }
+        Ok(Clicked::Done { fallback, dialog }) => verify_page_write(state, run, fallback, dialog).await,
+        Ok(Clicked::NotPerformed { reason }) => unverified(state, run, json!({ "click": "not_performed", "reason": reason })).await,
+        Err(e) => unverified(state, run, json!({ "click": "failed", "error": e.code.as_str() })).await,
+    }
+}
+
+/// 尝试点之前页面准备完毕的形态。
+enum Prepared {
+    /// 页面已判定招呼发过（按钮是「继续沟通 / 已沟通」）。
+    AlreadyGreeted,
+    /// 「立即沟通」可以点击：`target` 是限定在命中元素上的定位参数。
+    Greeting { target: Value },
+    /// 输入框与发送按钮就绪：`send_selector` 传给写脚本。
+    Message { send_selector: Option<String> },
+}
+
+/// 尝试点之前的页面步骤（ARCH §10.2 步骤 6 的顺序）：导航 → 页面守卫 → 身份探针（不一致时零点击）→ 定位与点击 →
+/// 按钮 / 输入框状态。错误里 `details.reason = invalid_session_id` 的由调用方重建会话后再来一次。
+async fn prepare_page(state: &AppState, session: &Session, run: &Run<'_>) -> Result<Prepared, AppError> {
+    match run.args.action {
+        WriteAction::SendGreeting => {
+            greet::open(session, &run.ctx.job).await?;
+            check_page_identity(state, session).await?;
+            greet::before(session, &run.ctx.job).await?;
+            Ok(match greet::button(session).await? {
+                greet::ChatButton::Ready { target } => Prepared::Greeting { target },
+                greet::ChatButton::AlreadyGreeted => Prepared::AlreadyGreeted,
+            })
+        }
+        WriteAction::SendMessage => {
+            message::open(session).await?;
+            check_page_identity(state, session).await?;
+            let input = message::before(session, &run.ctx.job).await?;
+            Ok(Prepared::Message { send_selector: input.send_selector })
+        }
+        WriteAction::ExchangeWechat => Err(AppError::internal("换微信不走这条页面流程")),
+    }
+}
+
+/// 页面身份探针（ARCH §11.6）：明确不一致 → `BOSS_ACCOUNT_MISMATCH`（调用方熔断主 scope）；未登录 → `COOKIE_EXPIRED`；
+/// 探针失败 → 本地错误 `PLATFORM_UNAVAILABLE`，都不越过尝试点。
+async fn check_page_identity(state: &AppState, session: &Session) -> Result<(), AppError> {
+    page::identity_error(&page::read_identity(session).await, page::bound_account(state).await)
+}
+
+/// 页面按钮已是「继续沟通 / 已沟通」（AC-10-9 / AC-10-20）：没有平台写入，尝试行 `released + already_greeted`；
+/// 平台好友列表里配对到会话时以它为准落库（含 HR 信息），否则沿用 / 补建本地行。
+async fn already_greeted_on_page(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, AppError> {
+    let friend = platform_friend(state, &run.ctx.cookie, &run.ctx.job).await.ok().flatten();
+    let settled = settle(
+        state,
+        run,
+        Settle {
+            status: RELEASED,
+            result: Some(RESULT_ALREADY_GREETED),
+            error_code: None,
+            detail: json!({ "reason": "chat_button_already_greeted" }),
+            message: None,
+            mark: Mark::Greeting { friend: friend.as_ref() },
+        },
+    )
+    .await?;
+    complete(state, run, settled, OutcomeStatus::AlreadyGreeted, vec!["该岗位已建立会话（页面上已是「继续沟通 / 已沟通」），未重复发送".to_owned()]).await
+}
+
+/// 点击已发出之后：招呼以好友列表核验；消息先在好友列表里定位收件人，再以平台历史精确核验。点击诊断并入尝试行详情。
+async fn verify_page_write(state: &AppState, run: &Run<'_>, fallback: bool, dialog: Dialog) -> Result<WriteOutcome, AppError> {
+    let extra = Clicked::Done { fallback, dialog }.detail();
+    match run.args.action {
+        WriteAction::SendGreeting => verify_greeting(state, run, &run.ctx.cookie, &extra).await,
+        WriteAction::SendMessage => {
+            let friend = match platform_friend(state, &run.ctx.cookie, &run.ctx.job).await {
+                Ok(friend) => friend,
+                Err(e) => return unverified(state, run, with_extra(json!({ "verify": "friend_list_failed", "error": e.to_string() }), &extra)).await,
+            };
+            let Some(friend) = friend else {
+                return unverified(state, run, with_extra(json!({ "verify": "friend_list_not_found" }), &extra)).await;
+            };
+            let text = run.args.effective_text().unwrap_or_default();
+            verify_message(state, run, &run.ctx.cookie, friend.uid, &friend.encrypt_boss_id, text, &extra).await
+        }
+        WriteAction::ExchangeWechat => Err(AppError::internal("换微信不走这条页面流程")),
+    }
+}
+
+/// 平台好友列表里该岗位的会话（按 `encrypt_job_id`）；岗位没有 `encrypt_job_id` → `None`，拉取失败 → 原错误。
+async fn platform_friend(state: &AppState, cookie: &str, job: &JobRow) -> Result<Option<Friend>, AppError> {
+    let Some(encrypt_job_id) = job.encrypt_job_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(state.zhipin.fetch_friend_list(cookie).await?.find(encrypt_job_id).cloned())
+}
+
+/// 把页面点击的诊断（回退 / 弹窗）并入核验详情（核验详情自己的键优先）。
+fn with_extra(mut detail: Value, extra: &Value) -> Value {
+    if let (Some(detail), Some(extra)) = (detail.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            detail.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+    detail
+}
+
+/// 尝试点之前的页面失败：验证页 → 熔断 `page_write`（招呼 / 消息另加 `send`）；明确身份不一致 → 熔断主 scope；
+/// 其余（登录页 / 没有已登记实例 / ChromeDriver 不可用 / 节点未找到 / 按钮不可用）不熔断。一律 `released`。
+async fn page_failure(state: &AppState, run: &Run<'_>, err: AppError) -> Result<WriteOutcome, AppError> {
+    let (scopes, reason) = match err.code {
+        ErrorCode::VerifyPage => (page_verify_scopes(run.args.action), "verify_page"),
+        ErrorCode::BossAccountMismatch => (vec![run.args.action.main_scope()], "page_identity_mismatch"),
+        _ => (Vec::new(), ""),
+    };
+    for scope in scopes {
+        if let Err(e) = trip_breaker(state, scope, reason).await {
+            tracing::error!(error = %e, "page write failed before the attempt point but breaker trip failed");
+        }
+    }
+    let detail = error_detail(&err, "page_step_failed");
+    release(state, run, err, detail).await
+}
+
+/// 页面落在验证页时要熔断的 scope（§11.6：招呼 / 消息 `page_write + send`，换微信只有 `page_write`）。
+fn page_verify_scopes(action: WriteAction) -> Vec<Scope> {
+    match action.main_scope() {
+        Scope::Send => vec![Scope::PageWrite, Scope::Send],
+        scope => vec![scope],
+    }
+}
+
+/// 错误的 `details` → 尝试行的 `detail_json`：没有原因键时按错误码补一个（其余用 `fallback`）。
+fn error_detail(err: &AppError, fallback: &str) -> Value {
+    let mut detail = err.details.clone();
+    if let Some(map) = detail.as_object_mut()
+        && !map.contains_key("reason")
+    {
+        let reason = match err.code {
+            ErrorCode::BossAccountMismatch => "account_mismatch",
+            ErrorCode::LoginRequired => "login_required",
+            _ => fallback,
+        };
+        map.insert("reason".to_owned(), json!(reason));
+    }
+    detail
 }
 
 /// MQTT 通道（ADR-029）：口令 → 好友列表（定位收件人 / 点前已建立会话判定）→ CONNECT / CONNACK → T2 → PUBLISH → PUBACK → 核验。
@@ -381,19 +599,28 @@ async fn mqtt_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, A
     let outcome = session.publish_text(&target, text).await;
     session.disconnect().await;
     match outcome {
-        PublishOutcome::Rejected { code } => rejected(state, run, code).await,
+        PublishOutcome::Rejected { code } => {
+            rejected(state, run, json!({ "code": code }), &format!("publish_rejected:{code}"), &format!("业务码 {code}"), &[]).await
+        }
         PublishOutcome::Unknown => unverified(state, run, json!({ "verify": "publish_unknown", "reason": "no_puback" })).await,
         PublishOutcome::Acked => match args.action {
-            WriteAction::SendGreeting => verify_greeting(state, run, cookie).await,
-            WriteAction::SendMessage => verify_message(state, run, cookie, target.uid, &target_id, text).await,
+            WriteAction::SendGreeting => verify_greeting(state, run, cookie, &json!({})).await,
+            WriteAction::SendMessage => verify_message(state, run, cookie, target.uid, &target_id, text, &json!({})).await,
             WriteAction::ExchangeWechat => Err(AppError::internal("exchange_wechat 不支持 MQTT 通道")),
         },
     }
 }
 
-/// 平台明确拒绝（点击 / PUBLISH 本身的业务码）：`completed + rejected`，熔断主 scope。
-async fn rejected(state: &AppState, run: &Run<'_>, code: i64) -> Result<WriteOutcome, AppError> {
-    let detail = json!({ "code": code });
+/// 平台明确拒绝（只来自点击 / PUBLISH 本身的业务响应，或点击后落在安全验证页）：`completed + rejected`，
+/// 熔断主 scope 与 `also`（§11.6：验证页另加 `page_write`）。`detail` 进尝试行，`label` 进返回给用户的提示。
+async fn rejected(
+    state: &AppState,
+    run: &Run<'_>,
+    detail: Value,
+    reason: &str,
+    label: &str,
+    also: &[Scope],
+) -> Result<WriteOutcome, AppError> {
     let settled = settle(
         state,
         run,
@@ -407,15 +634,22 @@ async fn rejected(state: &AppState, run: &Run<'_>, code: i64) -> Result<WriteOut
         },
     )
     .await?;
-    if let Err(e) = trip_breaker(state, run.args.action.main_scope(), &format!("publish_rejected:{code}")).await {
-        tracing::error!(error = %e, "platform write rejected but breaker trip failed");
+    let main = run.args.action.main_scope();
+    let mut scopes: Vec<Scope> = also.to_vec();
+    if !scopes.contains(&main) {
+        scopes.push(main);
+    }
+    for scope in scopes {
+        if let Err(e) = trip_breaker(state, scope, reason).await {
+            tracing::error!(error = %e, "platform write rejected but breaker trip failed");
+        }
     }
     complete(
         state,
         run,
         settled,
         OutcomeStatus::Rejected,
-        vec![format!("平台明确拒绝了这次发送（业务码 {code}），发送通道已暂停，请在设置中确认并解除")],
+        vec![format!("平台明确拒绝了这次发送（{label}），发送通道已暂停，请在设置中确认并解除")],
     )
     .await
 }
@@ -432,8 +666,8 @@ async fn unverified(state: &AppState, run: &Run<'_>, detail: Value) -> Result<Wr
     complete(state, run, settled, OutcomeStatus::Unverified, vec![WARNING_UNVERIFIED.to_owned(), WARNING_REVIEW.to_owned()]).await
 }
 
-/// 招呼核验：好友列表里出现该岗位的会话即已送达。
-async fn verify_greeting(state: &AppState, run: &Run<'_>, cookie: &str) -> Result<WriteOutcome, AppError> {
+/// 招呼核验：好友列表里出现该岗位的会话即已送达。`extra` 是页面点击的诊断（MQTT 传空对象），并入尝试行详情。
+async fn verify_greeting(state: &AppState, run: &Run<'_>, cookie: &str, extra: &Value) -> Result<WriteOutcome, AppError> {
     match run.ctx.job.encrypt_job_id.as_deref().filter(|id| !id.is_empty()) {
         Some(encrypt_job_id) => {
             let plan = state.executor.limits().verify;
@@ -465,7 +699,7 @@ async fn verify_greeting(state: &AppState, run: &Run<'_>, cookie: &str) -> Resul
                             status: COMPLETED,
                             result: Some(RESULT_VERIFIED),
                             error_code: None,
-                            detail: json!({ "verify": "friend_list" }),
+                            detail: with_extra(json!({ "verify": "friend_list" }), extra),
                             message: None,
                             mark: Mark::Greeting { friend: Some(&friend) },
                         },
@@ -478,15 +712,15 @@ async fn verify_greeting(state: &AppState, run: &Run<'_>, cookie: &str) -> Resul
                     if let Some(error) = failure {
                         detail = json!({ "verify": "friend_list_failed", "error": error });
                     }
-                    unverified(state, run, detail).await
+                    unverified(state, run, with_extra(detail, extra)).await
                 }
             }
         }
-        None => unverified(state, run, json!({ "verify": "no_encrypt_job_id" })).await,
+        None => unverified(state, run, with_extra(json!({ "verify": "no_encrypt_job_id" }), extra)).await,
     }
 }
 
-/// 消息核验：平台历史里出现「本人 → 目标、文本完全相同」的外发条目。
+/// 消息核验：平台历史里出现「本人 → 目标、文本完全相同」的外发条目。`extra` 同 [`verify_greeting`]。
 async fn verify_message(
     state: &AppState,
     run: &Run<'_>,
@@ -494,6 +728,7 @@ async fn verify_message(
     target_uid: i64,
     target_id: &str,
     text: &str,
+    extra: &Value,
 ) -> Result<WriteOutcome, AppError> {
     let verified = match state
         .zhipin
@@ -501,8 +736,12 @@ async fn verify_message(
         .await
     {
         VerifyOutcome::Verified { attempt } => attempt,
-        VerifyOutcome::NotFound { attempts } => return unverified(state, run, json!({ "verify": "history_not_found", "attempts": attempts })).await,
-        VerifyOutcome::Failed { attempts, error } => return unverified(state, run, json!({ "verify": "history_failed", "attempts": attempts, "error": error })).await,
+        VerifyOutcome::NotFound { attempts } => {
+            return unverified(state, run, with_extra(json!({ "verify": "history_not_found", "attempts": attempts }), extra)).await
+        }
+        VerifyOutcome::Failed { attempts, error } => {
+            return unverified(state, run, with_extra(json!({ "verify": "history_failed", "attempts": attempts, "error": error }), extra)).await
+        }
     };
     let content = mask_text(text);
     let settled = settle(
@@ -512,7 +751,7 @@ async fn verify_message(
             status: COMPLETED,
             result: Some(RESULT_VERIFIED),
             error_code: None,
-            detail: json!({ "verify": "history", "attempt": verified }),
+            detail: with_extra(json!({ "verify": "history", "attempt": verified }), extra),
             message: Some((MESSAGE_VERIFIED, Some(&content))),
             mark: Mark::Message,
         },
@@ -646,7 +885,7 @@ async fn release(state: &AppState, run: &Run<'_>, err: AppError, detail: Value) 
 async fn commit_attempt(state: &AppState, run: &Run<'_>) -> Result<bool, AppError> {
     let Run { ctx, args, row, reservation, text_hash, .. } = run;
     let (attempt_id, conversation_id) = (row.id, ctx.conversation_id);
-    let (point, source) = (args.action.attempt_point(Channel::Mqtt).as_str(), ctx.caller.message_source());
+    let (point, source) = (args.action.attempt_point(args.channel).as_str(), ctx.caller.message_source());
     let is_message = args.action == WriteAction::SendMessage;
     let (reservation, text_hash, confirmation_id) = (reservation.clone(), text_hash.clone(), row.confirmation_id.clone());
     // `attempted_at` 与节流里的 `last_send_ts` 取同一时刻：补录「未发送」时按 `attempted_at` 精确退还

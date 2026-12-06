@@ -73,7 +73,7 @@ pub enum DriverError {
     Failure { status: u16, error: String, message: String },
     /// 请求或脚本超时。
     Timeout(String),
-    /// 会话已失效：调用方只可在尝试点之前重建会话。
+    /// 会话已失效：调用方只可在尝试点之前重建会话（`to_app_error` 带 `details.reason = invalid_session_id`）。
     InvalidSessionId,
 }
 
@@ -99,12 +99,15 @@ impl DriverError {
         matches!(self, DriverError::InvalidSessionId)
     }
 
-    /// 调用方直接对外返回时的错误码：连不上 / 不是 ChromeDriver → `CHROMEDRIVER_UNAVAILABLE`，其余 → `PLATFORM_UNAVAILABLE`。
+    /// 调用方直接对外返回时的错误码：连不上 / 不是 ChromeDriver → `CHROMEDRIVER_UNAVAILABLE`，其余 → `PLATFORM_UNAVAILABLE`
+    /// （会话失效带 `details.reason = invalid_session_id`，页面流程据此在尝试点之前重建会话）。
     pub fn to_app_error(&self) -> AppError {
         match self {
             DriverError::Unavailable(message) | DriverError::NotDriver(message) => {
                 AppError::new(ErrorCode::ChromedriverUnavailable, message.clone())
             }
+            DriverError::InvalidSessionId => AppError::new(ErrorCode::PlatformUnavailable, self.to_string())
+                .with_details(json!({ "reason": "invalid_session_id" })),
             _ => AppError::new(ErrorCode::PlatformUnavailable, self.to_string()),
         }
     }
@@ -593,7 +596,12 @@ mod tests {
         );
         assert!(DriverError::InvalidSessionId.is_invalid_session());
         assert_eq!(DriverError::NotDriver("x".to_owned()).to_app_error().code, ErrorCode::ChromedriverUnavailable);
-        assert_eq!(DriverError::InvalidSessionId.to_app_error().code, ErrorCode::PlatformUnavailable);
+        let invalid = DriverError::InvalidSessionId.to_app_error();
+        assert_eq!(
+            (invalid.code, invalid.details["reason"].as_str()),
+            (ErrorCode::PlatformUnavailable, Some("invalid_session_id"))
+        );
+        assert_eq!(DriverError::Timeout("x".to_owned()).to_app_error().details, json!({}));
     }
 
     #[tokio::test]

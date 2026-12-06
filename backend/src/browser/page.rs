@@ -4,7 +4,9 @@
 //! - [`page_guard`]：URL 含 `/web/user` → `COOKIE_EXPIRED`（不熔断）；`/passport/zp/verify` 或正文「安全验证」→ `VERIFY_PAGE`
 //!   （调用方按 §11.6 熔断）；
 //! - [`read_identity`]：页面内请求 `getUserInfo`，与全局 `boss.account_id` 比对——明确不一致 → `BOSS_ACCOUNT_MISMATCH`
-//!   （调用方熔断主 scope）；探针失败 → 本地错误 `PLATFORM_UNAVAILABLE`（不熔断）。
+//!   （调用方熔断主 scope）；探针失败 → 本地错误 `PLATFORM_UNAVAILABLE`（不熔断）；
+//! - [`Clicked`]：尝试点之后一次页面动作的结论（已发出 / 未发出 / 落在安全验证页），[`greet`](crate::browser::greet) 与
+//!   [`message`](crate::browser::message) 共用。
 //!
 //! 详情里只放页面 URL（截断）与原因键，不放 Cookie、页面正文或消息内容。
 
@@ -82,8 +84,52 @@ pub fn classify(value: &Value) -> PageSnapshot {
     }
 }
 
-fn short_url(url: &str) -> String {
+pub fn short_url(url: &str) -> String {
     url.chars().take(URL_MAX_CHARS).collect()
+}
+
+/// 尝试点之后一次页面写入动作的结论（招呼点击与消息发送共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clicked {
+    /// 动作已发出：`fallback` = Actions 被 chromedriver 拒绝后回退了 DOM `click()`；`dialog` = 招呼语弹窗的处理情况。
+    Done { fallback: bool, dialog: Dialog },
+    /// 动作没有发出（目标没有可点击的坐标 / 写脚本没找到输入框或发送按钮）；`reason` 是脚本给出的固定词汇。
+    NotPerformed { reason: String },
+    /// 动作之后页面落在安全验证页：按平台拒绝处理（调用方熔断）。
+    VerifyPage { url: String },
+}
+
+/// 点「立即沟通」之后招呼语弹窗的处理情况。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialog {
+    /// 没有弹窗（消息发送恒为此值）。
+    None,
+    /// 有弹窗但没找到「发送」按钮：没有点击。
+    Present,
+    /// 点了弹窗里的「发送」（按平台默认招呼语发送）；`false` = 点击没有发出。
+    Clicked(bool),
+}
+
+impl Dialog {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Dialog::None => "none",
+            Dialog::Present => "present",
+            Dialog::Clicked(true) => "clicked",
+            Dialog::Clicked(false) => "click_failed",
+        }
+    }
+}
+
+impl Clicked {
+    /// 进尝试行 `detail_json` 的诊断（只有标志与固定词汇，不含页面文本）。
+    pub fn detail(&self) -> Value {
+        match self {
+            Clicked::Done { fallback, dialog } => json!({ "fallback_click": fallback, "dialog": dialog.as_str() }),
+            Clicked::NotPerformed { reason } => json!({ "click": "not_performed", "reason": reason }),
+            Clicked::VerifyPage { .. } => json!({ "click": "verify_page" }),
+        }
+    }
 }
 
 /// 当前页面状态（只读）。
@@ -197,6 +243,21 @@ mod tests {
         assert_eq!(classify(&json!({ "bodyLength": -1 })).body_length, 0);
         assert_eq!(no_browser_instance().code, ErrorCode::LoginRequired);
         assert_eq!(no_browser_instance().details["reason"], "no_browser_instance");
+        // 点击结论的诊断：只有标志与固定词汇
+        let done = Clicked::Done { fallback: true, dialog: Dialog::Clicked(true) };
+        assert_eq!(done.detail(), json!({ "fallback_click": true, "dialog": "clicked" }));
+        assert_eq!(
+            Clicked::NotPerformed { reason: "input_not_found".to_owned() }.detail(),
+            json!({ "click": "not_performed", "reason": "input_not_found" })
+        );
+        assert_eq!(
+            Clicked::VerifyPage { url: "https://www.zhipin.com/passport/zp/verify".to_owned() }.detail(),
+            json!({ "click": "verify_page" })
+        );
+        assert_eq!(
+            (Dialog::None.as_str(), Dialog::Present.as_str(), Dialog::Clicked(false).as_str()),
+            ("none", "present", "click_failed")
+        );
     }
 
     #[test]

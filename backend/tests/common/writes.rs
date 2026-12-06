@@ -1,6 +1,6 @@
 //! 平台写测试装配：方向 + 岗位 + 已绑定账号的 Cookie 桶 + 脚本化 BOSS mock + 回环 MQTT mock，以及
-//! preview → approve → execute 的 REST 小工具与库内断言读取。MQTT 只连 [`common::mqtt_mock`]，绝不连真实平台；
-//! 页面通道在本阶段恒 `CHROMEDRIVER_UNAVAILABLE`，也不会碰任何 Chrome。
+//! preview → approve → execute 的 REST 小工具与库内断言读取。MQTT 只连 [`common::mqtt_mock`]、WebDriver 只连
+//! [`common::webdriver_mock`]（[`setup_page`] 另登记一个假的「已登录 Chrome」实例），绝不连真实平台，也不碰任何 Chrome。
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
+use bossagent_backend::browser::instance::BrowserInstance;
 use bossagent_backend::messaging::{Channel, PlatformWriteExecutor, WriteAction, WriteLimits};
 use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::attempts::{AttemptRepo, AttemptRow, NewAttempt, NEEDS_REVIEW, RELEASED, RESULT_UNVERIFIED};
@@ -24,6 +25,7 @@ use super::fake_sidecar;
 use super::jobs;
 use super::mcp::{bind, create_project_via_rest, rest, serve, Server, TOKEN};
 use super::mqtt_mock::{MqttMock, MqttScript};
+use super::webdriver_mock::WebDriverMock;
 use serde_json::{json, Value};
 
 /// `encryptBossId`：只在平台响应与库内出现，不得进入任何 REST 响应、事件与审计。
@@ -37,6 +39,8 @@ pub const WT2: &str = "wt2-secret-value";
 pub const T0: i64 = 1_700_049_600;
 /// MQTT 单步等待（握手 / PUBACK）。
 pub const MQTT_WAIT: Duration = Duration::from_millis(500);
+/// 已登记 Chrome 实例的假 pid（mock chromedriver 不会去连它的 CDP 端口）。
+pub const CDP_PID: u32 = 4242;
 
 pub struct Fixture {
     pub server: Server,
@@ -46,11 +50,18 @@ pub struct Fixture {
     pub ids: BTreeMap<&'static str, i64>,
     pub boss: Arc<BossMock>,
     pub mqtt: Arc<MqttMock>,
+    /// 页面通道装配（[`setup_page`]）时才有：进程内 WebDriver mock。
+    pub driver: Option<WebDriverMock>,
 }
 
 impl Fixture {
     pub fn state(&self) -> AppState {
         self.server.state.clone()
+    }
+
+    /// 页面通道装配的 WebDriver mock。
+    pub fn driver(&self) -> &WebDriverMock {
+        self.driver.as_ref().expect("setup_page 装配")
     }
 }
 
@@ -59,17 +70,35 @@ pub async fn setup(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScript) ->
     setup_with(scripts, mqtt_script, Duration::from_secs(5), MQTT_WAIT).await
 }
 
+/// 同 [`setup`]，另加页面通道所需的「已登录 Chrome」实例登记 + 指向进程内 WebDriver mock 的 ChromeDriver 管理器
+/// （页面身份探针回报已绑定的账号 [`ACCOUNT_ID`]）。没有登记实例的装配（[`setup`]）页面通道恒 `LOGIN_REQUIRED`。
+pub async fn setup_page(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScript) -> Fixture {
+    setup_inner(scripts, mqtt_script, Duration::from_secs(5), MQTT_WAIT, true).await
+}
+
 /// 方向 + 六条岗位（`j1` 带 HR 平台标识）+ 账号 42 绑定 + Cookie 桶（含 wt2）+ BOSS / MQTT mock；执行器指向 mock broker。
 pub async fn setup_with(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScript, executor_wait: Duration, mqtt_wait: Duration) -> Fixture {
+    setup_inner(scripts, mqtt_script, executor_wait, mqtt_wait, false).await
+}
+
+async fn setup_inner(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScript, executor_wait: Duration, mqtt_wait: Duration, page: bool) -> Fixture {
     // mock 客户端与执行器必须在 serve 之前装进 state：真实监听的 `/ws/tasks` 快照读的是服务任务里那份克隆，
-    // 事后再换 `executor` / `zhipin` 只对 oneshot 的 `rest()` 可见
+    // 事后再换 `executor` / `zhipin` / `driver` 只对 oneshot 的 `rest()` 可见
     let dir = tempfile::tempdir().expect("temp home");
+    let profile = dir.path().join("ws").join(".chrome_profile");
     let (listener, port) = bind().await;
     let mut state = bossagent_backend::test_support::make_state(dir.path(), Some(TOKEN), Some(5173), port);
     let (boss, zhipin) = spawn_boss_with(scripts).await;
     state.zhipin = Arc::new(zhipin);
     let mqtt = Arc::new(MqttMock::start(mqtt_script).await);
     state.executor = executor_for(&mqtt, executor_wait, mqtt_wait);
+    let driver = if page {
+        let driver = WebDriverMock::start().await;
+        state.driver = driver.manager().into();
+        Some(driver)
+    } else {
+        None
+    };
     let server = serve(dir, state, listener);
     let st = &server.state;
     let project_id = create_project_via_rest(st, "后端").await["id"].as_i64().unwrap();
@@ -81,7 +110,14 @@ pub async fn setup_with(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScrip
     let mut bucket = CookieBucket::from_export(project_id, vec![fake_sidecar::cookie("wt2", WT2, None)], "now").unwrap();
     bucket.account_id = Some(ACCOUNT_ID);
     st.cookies.put(bucket);
-    Fixture { server, project_id, job_id, ids, boss, mqtt }
+    if let Some(driver) = &driver {
+        driver.set_identity_account(ACCOUNT_ID);
+        let cdp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdp_port = cdp.local_addr().unwrap().port();
+        drop(cdp);
+        st.browsers.register(BrowserInstance::new(cdp_port, CDP_PID, project_id, profile));
+    }
+    Fixture { server, project_id, job_id, ids, boss, mqtt, driver }
 }
 
 /// 指向 mock broker 的执行器（核验 3 次、不等待）。
@@ -117,6 +153,18 @@ pub async fn set_hr(state: &AppState, job_id: i64, boss_encrypt: Option<&str>, b
         })
         .await
         .expect("set hr");
+}
+
+/// 清空岗位的 `encrypt_job_id`（页面通道无法在列表里按 id 定位该岗位的卡片）。
+pub async fn clear_encrypt_job_id(state: &AppState, job_id: i64) {
+    state
+        .db
+        .with_conn(move |c| {
+            c.execute("UPDATE jobs SET encrypt_job_id = NULL WHERE id = ?1", rusqlite::params![job_id])?;
+            Ok(())
+        })
+        .await
+        .expect("clear encrypt_job_id");
 }
 
 /// 把岗位置为已关闭。
