@@ -128,6 +128,8 @@ export interface ToolEnvelope {
   message?: string;
   requiresConfirmation?: boolean;
   confirmationId?: string;
+  /** 确认票据来源；旧服务 / 未知值由调用方保守按 agent 处理。 */
+  origin?: TicketOrigin | string;
   preview?: ConfirmationPreview;
   details?: {
     [key: string]: unknown;
@@ -145,12 +147,16 @@ export interface ConfirmationPreview {
 }
 
 export type TicketStatus = 'pending' | 'approved' | 'rejected' | 'consumed' | 'expired';
+/** 票据签发入口；缺失或未知值不能当作 UI 票直接执行。 */
+export type TicketOrigin = 'ui' | 'agent';
 
 export interface Ticket {
   id: string;
   action: string;
   project_id: number;
   job_id: number | null;
+  /** 服务端权威来源；旧快照可能缺失。 */
+  origin?: TicketOrigin | string;
   status: TicketStatus;
   fingerprint: string;
   reject_reason: string | null;
@@ -604,7 +610,9 @@ export interface WritePreview extends ConfirmationPreview {
 }
 
 /** `POST /api/jobs/:id/{greeting,message,wechat}/preview` 的响应：出票或目标已达成（不出票）。 */
-export type WritePreviewResponse = { requires_confirmation: true; confirmation_id: string; expires_at: string; preview: WritePreview } | { requires_confirmation: false; outcome: WriteOutcome };
+export type WritePreviewResponse =
+  | { requires_confirmation: true; confirmation_id: string; origin: TicketOrigin; expires_at: string; preview: WritePreview }
+  | { requires_confirmation: false; outcome: WriteOutcome };
 
 /** 一次平台写尝试（`attempt.update` 的 payload、`GET /api/attempts` 的条目、`task.snapshot.active_attempt`）；不含正文与账号。 */
 export interface WriteAttemptView {

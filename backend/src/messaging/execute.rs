@@ -335,9 +335,9 @@ async fn page_locked(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, Ap
         return result;
     }
     // T2：越过尝试点（持久化 `attempted` 之后才真实点击）
-    match commit_attempt(state, run).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let row = match commit_attempt(state, run).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
             session.close().await;
             return Err(AppError::internal("尝试已不在 reserved 状态（可能已被启动对账终结），未点击"));
         }
@@ -345,8 +345,7 @@ async fn page_locked(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, Ap
             session.close().await;
             return release(state, run, e, json!({ "reason": "commit_failed" })).await;
         }
-    }
-    let row = reload(state, run).await?;
+    };
     let view = WriteAttemptView::of(&row, Some(&run.ctx.job));
     publish_attempt(state, &view);
     state.executor.set_active(Some(view.to_value()));
@@ -649,6 +648,15 @@ async fn mqtt_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, A
     };
     let encrypt_job_id = job.encrypt_job_id.as_deref().filter(|id| !id.is_empty());
     let friend = encrypt_job_id.and_then(|id| friends.find(id));
+    // 截断列表里的“未找到”只是未知，不能当成平台不存在；否则旧会话可能收到重复招呼。
+    if friend.is_none() && friends.truncated {
+        let err = AppError::new(
+            ErrorCode::PlatformUnavailable,
+            "平台好友列表超过 5 页且未找到该岗位，无法可靠判断会话状态；请稍后在 BOSS 中核对后重试",
+        )
+        .with_details(json!({ "reason": "friend_list_truncated", "pages": friends.pages }));
+        return release(state, run, err, json!({ "reason": "friend_list_truncated" })).await;
+    }
     // ✱ 招呼的对象还不是好友：收件人只能取自岗位卡片
     let greeting_target = mqtt_target_from_job(job);
     let (target_id, target) = match args.action {
@@ -702,9 +710,9 @@ async fn mqtt_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, A
         Err(e) => return release(state, run, mqtt_connect_error(&e), json!({ "reason": "mqtt_connect_failed" })).await,
     };
     // T2：越过尝试点（持久化 `attempted` 之后才 PUBLISH）
-    match commit_attempt(state, run).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let row = match commit_attempt(state, run).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
             session.disconnect().await;
             return Err(AppError::internal("尝试已不在 reserved 状态（可能已被启动对账终结），未发送"));
         }
@@ -712,8 +720,7 @@ async fn mqtt_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, A
             session.disconnect().await;
             return release(state, run, e, json!({ "reason": "commit_failed" })).await;
         }
-    }
-    let row = reload(state, run).await?;
+    };
     let view = WriteAttemptView::of(&row, Some(job));
     publish_attempt(state, &view);
     state.executor.set_active(Some(view.to_value()));
@@ -1028,9 +1035,10 @@ async fn release_with(state: &AppState, run: &Run<'_>, err: AppError, detail: Va
 }
 
 /// T2 事务：`reserved → attempted`、写入节流、消息的外发 `pending` 行——全部在 PUBLISH 之前持久化。
-async fn commit_attempt(state: &AppState, run: &Run<'_>) -> Result<bool, AppError> {
+async fn commit_attempt(state: &AppState, run: &Run<'_>) -> Result<Option<AttemptRow>, AppError> {
     let Run { ctx, args, row, reservation, text_hash, .. } = run;
     let (attempt_id, conversation_id) = (row.id, ctx.conversation_id);
+    let project_id = ctx.project_id;
     let (point, source) = (args.action.attempt_point(args.channel).as_str(), ctx.caller.message_source());
     let is_message = args.action == WriteAction::SendMessage;
     let (reservation, text_hash, confirmation_id) = (reservation.clone(), text_hash.clone(), row.confirmation_id.clone());
@@ -1042,7 +1050,7 @@ async fn commit_attempt(state: &AppState, run: &Run<'_>) -> Result<bool, AppErro
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             if !AttemptRepo::mark_attempted(&tx, attempt_id, point, &at)? {
-                return Ok(false);
+                return Ok(None);
             }
             throttle::commit_attempt(&tx, &reservation, attempted_ts, &at)?;
             if is_message
@@ -1050,19 +1058,12 @@ async fn commit_attempt(state: &AppState, run: &Run<'_>) -> Result<bool, AppErro
             {
                 ChatMessageRepo::insert_outgoing(&tx, id, source, &confirmation_id, text_hash.as_deref().unwrap_or_default())?;
             }
+            // 同一事务取回越过尝试点后的权威行；平台写入前不再有额外数据库读点。
+            let row = AttemptRepo::get(&tx, project_id, attempt_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.commit()?;
-            Ok(true)
+            Ok(Some(row))
         })
         .await
-}
-
-async fn reload(state: &AppState, run: &Run<'_>) -> Result<AttemptRow, AppError> {
-    let (project_id, id) = (run.ctx.project_id, run.row.id);
-    state
-        .db
-        .with_conn(move |c| AttemptRepo::get(c, project_id, id))
-        .await?
-        .ok_or_else(|| AppError::internal("尝试行在越过尝试点后读不到"))
 }
 
 /// 点前即判定目标已达成时的结果（没有尝试行）。

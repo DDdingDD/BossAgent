@@ -146,7 +146,7 @@ fn page_state(url: &str) -> Value {
 
 fn exchange_state(fields: Value) -> Value {
     let mut value = json!({
-        "cards": 0, "button_present": true, "button_enabled": true, "button_text": "换微信", "button_selector": ".btn-wechat",
+        "cards": 0, "cardsReadable": true, "button_present": true, "button_enabled": true, "button_text": "换微信", "button_selector": ".btn-wechat",
         "clickSelector": "[data-bossagent-exchange=\"1\"]", "scopeSelector": ".chat-conversation",
     });
     for (key, field) in fields.as_object().expect("object fields") {
@@ -180,7 +180,10 @@ fn exchange_button_disabled(f: &Fixture) {
 /// 点前定位用掉了 `click_center` 的第 1（岗位卡片 / 会话列表项）与第 2 次（确认按钮有坐标）；第 3 次才是尝试点之后的那次点击，
 /// 这一次没有坐标 → 点击不发出。
 fn click_target_without_coordinates(f: &Fixture) {
-    f.driver().override_reply("click_center#3", Reply::Value(json!({ "found": true })));
+    f.driver().override_reply(
+        "click_center#3",
+        Reply::Value(json!({ "found": true, "visible": true, "inViewport": true, "occluded": false, "x": null, "y": null })),
+    );
 }
 
 fn write_script_cannot_send(f: &Fixture) {
@@ -426,7 +429,7 @@ async fn failures_after_the_attempt_point_keep_the_reservation_and_never_retry_o
         ),
         Case {
             inject: Some(click_target_without_coordinates),
-            detail: json!({ "click": "not_performed", "reason": "button_not_clickable" }),
+            detail: json!({ "click": "not_performed", "reason": "invalid_coordinates" }),
             actions: 1,
             ..after("招呼（页面）：点击没有发出", WriteAction::SendGreeting, Channel::Page)
         },
@@ -485,7 +488,7 @@ async fn failures_after_the_attempt_point_keep_the_reservation_and_never_retry_o
         },
         Case {
             inject: Some(click_target_without_coordinates),
-            detail: json!({ "click": "not_performed", "reason": "exchange_button_not_clickable" }),
+            detail: json!({ "click": "not_performed", "reason": "invalid_coordinates" }),
             actions: 1,
             ..after("换微信：点击没有发出", WriteAction::ExchangeWechat, Channel::Page)
         },

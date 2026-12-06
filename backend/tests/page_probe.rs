@@ -42,8 +42,8 @@ async fn setup() -> Fixture {
     let (listener, port) = bind().await;
     let mut state = make_state(dir.path(), Some(TOKEN), Some(5173), port);
     let driver = WebDriverMock::start().await;
-    // 管理器必须在 serve 之前装进 state：服务任务持有的是 state 的克隆
-    state.driver = driver.manager().into();
+    // 管理器与其实际端口设置必须在 serve 之前装进 state：服务任务持有的是 state 的克隆
+    driver.install(&mut state);
     let server = serve(dir, state, listener);
     let st = &server.state;
     let project_id = create_project_via_rest(st, "后端").await["id"].as_i64().unwrap();

@@ -14,7 +14,7 @@ import { parseProfileRef } from '../agent/profileRefs';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
 import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
 import type { JobsUpdated } from '../hooks/useAgentStream';
-import { TONE_BADGE, WRITE_ACTION_BY_PATH, deliveryLabelKey, deliveryTone, exchangeLabelKey, exchangeTone, needsSettings, outcomeLabelKey, writeErrorKey, type UiWriteArgs } from '../messaging/write';
+import { TONE_BADGE, WRITE_ACTION_BY_PATH, deliveryLabelKey, deliveryTone, exchangeLabelKey, exchangeTone, needsSettings, outcomeLabelKey, uiWriteArgsFromPreview, writeErrorKey, type UiWriteArgs } from '../messaging/write';
 import type { AgentAssessment, ConversationDetail, CoarseReasons, JobBrief, JobDetail } from '../types';
 import { formatTime } from '../util';
 
@@ -651,13 +651,8 @@ function ConversationSection({ job, projectId, conversationSeq, onNotice, onDisc
       const body: WritePreviewBody = channel === '' ? {} : { channel };
       const result = await api.messaging.preview(kind, job.id, body, projectId ?? undefined);
       if (result.requires_confirmation) {
-        const text = result.preview.params.text;
-        onWriteTicket(result.confirmation_id, {
-          action: WRITE_ACTION_BY_PATH[kind],
-          jobId: job.id,
-          channel: result.preview.channel,
-          ...(typeof text === 'string' ? { text } : {}),
-        });
+        const args = uiWriteArgsFromPreview(WRITE_ACTION_BY_PATH[kind], job.id, result.preview);
+        if (args) onWriteTicket(result.confirmation_id, args);
         onNotice(t('jobs.drawer.ticketCreated'));
         onShowTickets();
         return;

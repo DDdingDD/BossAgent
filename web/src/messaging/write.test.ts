@@ -26,7 +26,9 @@ import {
   parseWriteTarget,
   runsInBrowser,
   ticketChannel,
+  ticketOrigin,
   ticketText,
+  uiWriteArgsFromPreview,
   uiWriteArgsFromTicket,
   validateOutgoing,
   writeErrorKey,
@@ -42,6 +44,7 @@ function ticket(action: string, params: Record<string, unknown>, channel?: strin
     action,
     project_id: 1,
     job_id: 10,
+    origin: 'agent',
     status: 'pending',
     fingerprint: 'x',
     reject_reason: null,
@@ -83,6 +86,14 @@ describe('platform write actions', () => {
     expect(ticketChannel(message)).toBe('mqtt');
     // 旧预览没有 channel 字段 → 按动作缺省
     expect(ticketChannel({ action: 'send_greeting', preview: { params: {} } } as unknown as Ticket)).toBe('page');
+  });
+  it('uses the server origin and conservatively treats missing or unknown origins as agent', () => {
+    expect(ticketOrigin(ticket('send_message', {}))).toBe('agent');
+    expect(ticketOrigin({ ...ticket('send_message', {}), origin: 'ui' })).toBe('ui');
+    expect(ticketOrigin({ ...ticket('send_message', {}), origin: 'future-origin' })).toBe('agent');
+    const legacy = ticket('send_message', {});
+    delete legacy.origin;
+    expect(ticketOrigin(legacy)).toBe('agent');
   });
 });
 
@@ -165,17 +176,37 @@ describe('outcome presentation and UI execute helpers', () => {
     expect(WRITE_ACTION_BY_PATH).toEqual({ greeting: 'send_greeting', message: 'send_message', wechat: 'exchange_wechat' });
   });
 
-  it('derives the UI execute arguments from a ticket and builds the execute body', () => {
-    const message = { ...ticket('send_message', { job_id: 10, channel: 'mqtt', text: '您好' }, 'mqtt'), job_id: 10 };
-    const args = uiWriteArgsFromTicket(message);
-    expect(args).toEqual({ action: 'send_message', jobId: 10, channel: 'mqtt', text: '您好' });
-    expect(writeExecuteBody(message.id, args!)).toEqual({ confirmation_id: message.id, channel: 'mqtt', text: '您好' });
-    // 招呼没有文本：执行体只有 confirmation_id 与 channel
-    const greeting = { ...ticket('send_greeting', { job_id: 10, channel: 'page' }, 'page'), job_id: 10 };
-    expect(writeExecuteBody(greeting.id, uiWriteArgsFromTicket(greeting)!)).toEqual({ confirmation_id: greeting.id, channel: 'page' });
-    // 非平台写票据 / 没有岗位 → null
+  it('shares preview extraction between first registration and ticket hydration', () => {
+    const message = { ...ticket('send_message', { job_id: 10, channel: 'mqtt', text: '您好' }, 'mqtt'), origin: 'ui' };
+    expect(uiWriteArgsFromPreview('send_message', 10, message.preview)).toEqual({ action: 'send_message', jobId: 10, channel: 'mqtt', text: '您好' });
+    // 刷新后没有内存参数缓存：由服务端水合的票据 preview 重建同一份参数。
+    expect(uiWriteArgsFromTicket(message)).toEqual(uiWriteArgsFromPreview('send_message', 10, message.preview));
+    expect(writeExecuteBody(message.id, uiWriteArgsFromTicket(message)!)).toEqual({ confirmation_id: message.id, channel: 'mqtt', text: '您好' });
+
+    const greeting = { ...ticket('send_greeting', { job_id: 10, channel: 'page', text: '服务端固定话术' }, 'page'), origin: 'ui' };
+    const greetingArgs = uiWriteArgsFromPreview('send_greeting', 10, greeting.preview);
+    expect(greetingArgs).toEqual({ action: 'send_greeting', jobId: 10, channel: 'page' });
+    expect(uiWriteArgsFromTicket(greeting)).toEqual(greetingArgs);
+    expect(writeExecuteBody(greeting.id, greetingArgs!)).toEqual({ confirmation_id: greeting.id, channel: 'page' });
+
+    const exchange = { ...ticket('exchange_wechat', { job_id: 10, channel: 'page', text: '不应外发' }, 'page'), origin: 'ui' };
+    expect(uiWriteArgsFromTicket(exchange)).toEqual({ action: 'exchange_wechat', jobId: 10, channel: 'page' });
+    expect(writeExecuteBody(exchange.id, uiWriteArgsFromTicket(exchange)!)).toEqual({ confirmation_id: exchange.id, channel: 'page' });
+    expect(uiWriteArgsFromPreview('other', 10, exchange.preview)).toBeNull();
     expect(uiWriteArgsFromTicket({ ...ticket('start_collection', {}), job_id: 10 })).toBeNull();
     expect(uiWriteArgsFromTicket({ ...ticket('send_greeting', {}), job_id: null })).toBeNull();
+  });
+
+  it('defensively strips text from greeting and exchange execute bodies', () => {
+    for (const action of ['send_greeting', 'exchange_wechat']) {
+      const args = { action, jobId: 10, channel: 'page', text: '异常正文' };
+      expect(writeExecuteBody('ticket-id', args)).toEqual({ confirmation_id: 'ticket-id', channel: 'page' });
+    }
+    expect(writeExecuteBody('ticket-id', { action: 'send_message', jobId: 10, channel: 'mqtt', text: '保留正文' })).toEqual({
+      confirmation_id: 'ticket-id',
+      channel: 'mqtt',
+      text: '保留正文',
+    });
   });
 
   it('explains platform write errors with a hint and flags the ones that need the settings page', () => {

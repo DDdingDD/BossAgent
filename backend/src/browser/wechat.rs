@@ -49,7 +49,7 @@ pub async fn open(session: &Session) -> Result<(), AppError> {
     message::open(session).await
 }
 
-/// 尝试点之前（身份探针之后）：打开目标会话 → 读按钮与卡片数；可以点击时确认页面上没有遗留的弹层、按钮有可点击的坐标。
+/// 尝试点之前（身份探针之后）：打开目标会话 → 读按钮与卡片数；可以点击时确认页面上没有遗留的弹层、按钮通过共用安全分类。
 pub async fn before(session: &Session, job: &JobRow) -> Result<Exchange, AppError> {
     message::open_conversation(session, job).await?;
     let state = session.execute_sync(scripts::READ_EXCHANGE_STATE, &[]).await.map_err(|e| e.to_app_error())?;
@@ -107,7 +107,8 @@ pub async fn send(session: &Session, target: &Value) -> Result<Clicked, AppError
 }
 
 /// 点后核验：轮询 `read_exchange_state` 直到卡片数超过 `before`（≤ `limit`，生产为 [`CARD_LIMIT`]）；期间落在安全验证页 →
-/// [`CardWait::VerifyPage`]。`Err` 只可能是 WebDriver / 页面读取失败（调用方判 `unverified`，不重试）。
+/// [`CardWait::VerifyPage`]。任一轮聊天作用域 / 卡片数不可读都立即 `Err`，绝不按 0 继续等待；
+/// 其它 `Err` 只可能是 WebDriver / 页面读取失败（调用方一律判 `unverified`，不重试）。
 pub async fn wait_cards(session: &Session, before: u64, limit: Duration) -> Result<CardWait, AppError> {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
@@ -129,8 +130,17 @@ pub async fn wait_cards(session: &Session, before: u64, limit: Duration) -> Resu
     }
 }
 
-/// 卡片数（`cards` 须为非负整数）。
+/// 权威卡片数：必须来自已识别的聊天作用域（不是 `document`），且 `cards` 为非负整数。
+/// `cardsReadable` 出现但不是 `true`、作用域缺失或数值不可读时都返回 `None`，调用方保守失败而不是当成 0。
+/// 为兼容既有调用 / mock，`cardsReadable` 完全缺失时仍可由非 `document` 的 `scopeSelector` 与整数 `cards` 证明可读。
 fn cards_of(value: &Value) -> Option<u64> {
+    if value.get("cardsReadable").is_some_and(|readable| readable.as_bool() != Some(true)) {
+        return None;
+    }
+    let scope = value.get("scopeSelector").and_then(Value::as_str).map(str::trim)?;
+    if scope.is_empty() || scope == "document" {
+        return None;
+    }
     value.get("cards").and_then(Value::as_u64)
 }
 
@@ -142,47 +152,79 @@ fn unavailable(message: &str, reason: &str) -> AppError {
 mod tests {
     use super::*;
 
-    const READY: &str = r#"{"cards":0,"button_present":true,"button_enabled":true,"button_selector":"text:换微信","button_by_text":true,"clickSelector":"[data-bossagent-exchange=\"1\"]"}"#;
+    const READY: &str = r#"{"cards":0,"cardsReadable":true,"scopeSelector":".chat-conversation","button_present":true,"button_enabled":true,"button_selector":"text:换微信","button_by_text":true,"clickSelector":"[data-bossagent-exchange=\"1\"]"}"#;
 
     fn reason(value: &Value) -> (ErrorCode, String) {
         exchange_state(value).map_err(|e| (e.code, e.details["reason"].as_str().unwrap_or("").to_owned())).unwrap_err()
     }
 
+    fn scoped(fields: Value) -> Value {
+        let mut value = json!({ "cardsReadable": true, "scopeSelector": ".chat-conversation" });
+        for (key, field) in fields.as_object().expect("object fields") {
+            value[key] = field.clone();
+        }
+        value
+    }
+
     #[test]
     fn exchange_cards_outrank_the_button_and_the_button_needs_a_marked_locator() {
         // 卡片数 > 0 即已换过：不看按钮在不在、可不可用
-        let exchanged: Value =
-            serde_json::from_str(&READY.replace(r#""cards":0"#, r#""cards":2"#).replace("true", "false")).unwrap();
+        let exchanged: Value = serde_json::from_str(
+            &READY
+                .replace(r#""cards":0"#, r#""cards":2"#)
+                .replace(r#""button_present":true"#, r#""button_present":false"#)
+                .replace(r#""button_enabled":true"#, r#""button_enabled":false"#),
+        )
+        .unwrap();
         assert_eq!(exchange_state(&exchanged).unwrap(), Exchange::AlreadyExchanged { cards: 2 });
         let ready: Value = serde_json::from_str(READY).unwrap();
         assert_eq!(
             exchange_state(&ready).unwrap(),
             Exchange::Ready { target: json!({ "selector": "[data-bossagent-exchange=\"1\"]" }), cards: 0 }
         );
+        // 普通消息文本只是诊断：textCards > 0 不得变成已交换。
+        let mut text_only = ready.clone();
+        text_only["textCards"] = json!(2);
+        assert_eq!(
+            exchange_state(&text_only).unwrap(),
+            Exchange::Ready { target: json!({ "selector": "[data-bossagent-exchange=\"1\"]" }), cards: 0 }
+        );
         // 没有按钮 / 不可用 / 没有定位：都在尝试点之前失败
         assert_eq!(
-            reason(&json!({ "cards": 0, "button_present": false })),
+            reason(&scoped(json!({ "cards": 0, "button_present": false }))),
             (ErrorCode::PlatformUnavailable, "exchange_button_missing".to_owned())
         );
-        let disabled = json!({ "cards": 0, "button_present": true, "button_enabled": false, "clickSelector": "[data-bossagent-exchange=\"1\"]" });
+        let disabled = scoped(json!({ "cards": 0, "button_present": true, "button_enabled": false, "clickSelector": "[data-bossagent-exchange=\"1\"]" }));
         assert_eq!(reason(&disabled), (ErrorCode::ActionDisabled, "exchange_button_disabled".to_owned()));
         assert_eq!(
-            reason(&json!({ "cards": 0, "button_present": true, "button_enabled": true })),
+            reason(&scoped(json!({ "cards": 0, "button_present": true, "button_enabled": true }))),
             (ErrorCode::PlatformUnavailable, "exchange_button_no_locator".to_owned())
         );
         assert_eq!(
-            reason(&json!({ "cards": 0, "button_present": true, "button_enabled": true, "clickSelector": "  " })),
+            reason(&scoped(json!({ "cards": 0, "button_present": true, "button_enabled": true, "clickSelector": "  " }))),
             (ErrorCode::PlatformUnavailable, "exchange_button_no_locator".to_owned())
         );
     }
 
     #[test]
-    fn an_unreadable_card_count_is_an_error_not_zero() {
-        assert_eq!(cards_of(&json!({ "cards": 3 })), Some(3));
-        assert_eq!(cards_of(&json!({ "cards": -1 })), None);
-        assert_eq!(cards_of(&json!({ "cards": "3" })), None);
+    fn an_unreadable_card_count_or_chat_scope_is_an_error_not_zero() {
+        assert_eq!(cards_of(&scoped(json!({ "cards": 3 }))), Some(3));
+        assert_eq!(cards_of(&json!({ "cards": 3, "scopeSelector": ".chat-conversation" })), Some(3));
+        assert_eq!(cards_of(&scoped(json!({ "cards": 0, "textCards": 9 }))), Some(0));
+        assert_eq!(cards_of(&scoped(json!({ "cards": -1 }))), None);
+        assert_eq!(cards_of(&scoped(json!({ "cards": "3" }))), None);
+        assert_eq!(cards_of(&json!({ "cards": 3 })), None);
+        assert_eq!(cards_of(&json!({ "cards": 0, "scopeSelector": "document" })), None);
+        assert_eq!(cards_of(&json!({ "cards": 0, "cardsReadable": false, "scopeSelector": null })), None);
+        assert_eq!(cards_of(&scoped(json!({ "cards": 0, "cardsReadable": null }))), None);
         assert_eq!(cards_of(&json!({})), None);
-        for value in [json!({}), json!({ "cards": null }), json!({ "button_present": true })] {
+        for value in [
+            json!({}),
+            json!({ "cards": null }),
+            json!({ "cards": 0, "cardsReadable": false, "scopeSelector": null }),
+            json!({ "cards": 0, "scopeSelector": "document" }),
+            scoped(json!({ "cards": "many", "button_present": true })),
+        ] {
             assert_eq!(reason(&value), (ErrorCode::PlatformUnavailable, "exchange_state_unreadable".to_owned()));
         }
     }

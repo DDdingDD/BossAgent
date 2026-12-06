@@ -38,8 +38,8 @@ use serde_json::{Value, json};
 const CHAT_BUTTON: &str = "[data-bossagent-chat=\"1\"]";
 const VERIFY_URL: &str = "https://www.zhipin.com/passport/zp/verify?seed=1";
 const LOGIN_URL: &str = "https://www.zhipin.com/web/user/?ka=header-login";
-/// 点「立即沟通」后弹窗里「发送」按钮的选择器（限定在弹窗容器内）。
-const DIALOG_SEND: &str = ".dialog-wrap .btn-sure";
+/// 点「立即沟通」后弹窗里精确「发送」元素的专用标记（不是弹层与按钮类名拼出的泛化选择器）。
+const DIALOG_SEND: &str = "[data-bossagent-greeting-send=\"1\"]";
 
 /// 种子岗位 `j1` 的列表页 URL（标题 + 上海）。
 fn jobs_page() -> String {
@@ -316,6 +316,12 @@ async fn page_failures_before_the_attempt_point_release_without_clicking_or_trip
     // 「立即沟通」：没有按钮 / 不可用 / 无法定位 → 点前 released；按钮从未被点击
     for (button, status, code, reason) in [
         (json!({ "found": false, "text": "" }), StatusCode::BAD_GATEWAY, "PLATFORM_UNAVAILABLE", "chat_button_missing"),
+        (
+            json!({ "found": true, "text": "查看职位", "alreadyGreeted": true, "disabled": false, "clickSelector": CHAT_BUTTON }),
+            StatusCode::BAD_GATEWAY,
+            "PLATFORM_UNAVAILABLE",
+            "chat_button_text_unknown",
+        ),
         (json!({ "found": true, "text": "立即沟通", "disabled": true, "alreadyGreeted": false }), StatusCode::CONFLICT, "ACTION_DISABLED", "chat_button_disabled"),
         (json!({ "found": true, "text": "立即沟通", "disabled": false, "alreadyGreeted": false, "clickSelector": null }), StatusCode::BAD_GATEWAY, "PLATFORM_UNAVAILABLE", "chat_button_no_locator"),
     ] {
@@ -541,7 +547,7 @@ async fn click_outcomes_after_the_attempt_point_are_audited_or_left_for_manual_r
     let row = the_attempt(&st, pid).await;
     assert_eq!(
         (row.status.as_str(), row.result.as_deref(), row.attempt_point.as_deref(), row.detail_json.clone()),
-        (NEEDS_REVIEW, Some(RESULT_UNVERIFIED), Some("greeting_click"), json!({ "click": "not_performed", "reason": "button_not_clickable" }))
+        (NEEDS_REVIEW, Some(RESULT_UNVERIFIED), Some("greeting_click"), json!({ "click": "not_performed", "reason": "target_not_found" }))
     );
     assert_eq!(f.driver().records().actions, 1, "只点了岗位卡片");
     assert!(setting(&st, KEY_LAST_SEND_TS).await.is_some());

@@ -1,6 +1,8 @@
 // bossagent:click_center —— 只读：定位目标元素并算出视口中心坐标（参数：[target]），供 W3C Actions 点击。
 // target = { encryptJobId?, selector?: string | string[], text? }，按 encryptJobId → selector → text 顺序定位；
-// 返回 occluded（中心点被别的元素盖住）与 inViewport，调用方据此决定是否回退 DOM click()。
+// found / visible / inViewport / occluded / x / y 都是 Rust 共用安全分类的必需字段：缺字段、不可见、出视口、
+// 被遮挡或坐标无效时不发 Actions，也绝不用 DOM click() 绕过；只有安全目标的 Actions 明确失败才由 Rust 回退 DOM。
+// elementFromPoint 返回 null 也无法证明中心可点，按 occluded=true 失败关闭。
 (function (args) {
   const t = args[0] || {};
   const txt = (el) => (el && el.innerText ? el.innerText : '').replace(/\s+/g, ' ').trim();
@@ -57,7 +59,7 @@
   const x = Math.round(r.left + r.width / 2);
   const y = Math.round(r.top + r.height / 2);
   const top = document.elementFromPoint(x, y);
-  const occluded = !!top && top !== el && !el.contains(top) && !top.contains(el);
+  const occluded = !top || (top !== el && !el.contains(top) && !top.contains(el));
   return {
     found: true,
     how: how,

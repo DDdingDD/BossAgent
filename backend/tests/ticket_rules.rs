@@ -64,36 +64,47 @@ async fn a_rejected_ticket_is_dead_for_the_ui_and_for_the_agent_without_touching
     let client = connect(f.server.port, &pi_token(&st, pid)).await.expect("pi client");
     let mut agent_rx = st.bus.subscribe();
 
-    // 两张票据：pending 时拒绝（带原因）、批准之后再拒绝（不带原因 → user_rejected）
+    // 两种来源各两张票据：pending 时拒绝（带原因）、批准之后再拒绝（不带原因 → user_rejected）
     let mut tickets = Vec::new();
-    for (approved, given, expected) in [(false, Some("暂时不想联系"), "暂时不想联系"), (true, None, "user_rejected")] {
-        let (status, body) = preview(&st, pid, job_id, WriteAction::SendGreeting, Some(json!({ "channel": "mqtt" }))).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let id = ticket_of(&body);
-        let params = body["data"]["preview"]["params"].clone();
-        if approved {
-            assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
-            assert_eq!(next_event(&mut agent_rx, "confirmation.resolved").payload["status"], json!("approved"));
+    for ui in [true, false] {
+        for (approved, given, expected) in [(false, Some("暂时不想联系"), "暂时不想联系"), (true, None, "user_rejected")] {
+            let (id, params) = if ui {
+                let (status, body) = preview(&st, pid, job_id, WriteAction::SendGreeting, Some(json!({ "channel": "mqtt" }))).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["data"]["origin"], json!("ui"));
+                (ticket_of(&body), body["data"]["preview"]["params"].clone())
+            } else {
+                let (is_error, env, _) = call(&client, "send_greeting", json!({ "job_id": job_id, "channel": "mqtt" })).await;
+                assert_eq!((is_error, env["code"].clone(), env["origin"].clone()), (Some(true), json!("CONFIRMATION_REQUIRED"), json!("agent")));
+                (env["confirmationId"].as_str().unwrap().to_owned(), env["preview"]["params"].clone())
+            };
+            if approved {
+                assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
+                assert_eq!(next_event(&mut agent_rx, "confirmation.resolved").payload["status"], json!("approved"));
+            }
+            let reason = given.map(|r| json!({ "reason": r }));
+            let (status, body) = rest(&st, Method::POST, &format!("/api/confirmations/{id}/reject"), reason.as_ref()).await;
+            assert_eq!((status, body["data"]["status"].as_str(), body["data"]["reject_reason"].as_str(), body["data"]["origin"].as_str()), (StatusCode::OK, Some("rejected"), Some(expected), Some(if ui { "ui" } else { "agent" })), "{body}");
+            let resolved = resolved_event(&mut agent_rx, &id);
+            assert_eq!((resolved["status"].clone(), resolved["reason"].clone(), resolved["result"].clone()), (json!("rejected"), json!(expected), json!("ok")));
+            tickets.push((id, expected, params, ui));
         }
-        let reason = given.map(|r| json!({ "reason": r }));
-        let (status, body) = rest(&st, Method::POST, &format!("/api/confirmations/{id}/reject"), reason.as_ref()).await;
-        assert_eq!((status, body["data"]["status"].as_str(), body["data"]["reject_reason"].as_str()), (StatusCode::OK, Some("rejected"), Some(expected)), "{body}");
-        let resolved = resolved_event(&mut agent_rx, &id);
-        assert_eq!((resolved["status"].clone(), resolved["reason"].clone(), resolved["result"].clone()), (json!("rejected"), json!(expected), json!("ok")));
-        tickets.push((id, expected, params));
     }
 
-    // UI execute 与 Agent 重放都是 410，带拒绝原因；没有任何平台 I/O，也没有新增业务数据
+    // 各自入口执行都是 410，带拒绝原因；没有任何平台 I/O，也没有新增业务数据
     let hits = f.boss.hits();
-    for (id, reason, params) in &tickets {
-        let (status, body) = execute(&st, pid, job_id, WriteAction::SendGreeting, json!({ "confirmation_id": id, "channel": "mqtt" })).await;
-        assert_eq!(
-            (status, body["code"].as_str(), body["details"]["reason"].as_str()),
-            (StatusCode::GONE, Some("CONFIRMATION_GONE"), Some(*reason)),
-            "{body}"
-        );
-        let (is_error, env, _) = call(&client, "send_greeting", replay_args(params, id)).await;
-        assert_eq!((is_error, env["code"].clone(), env["details"]["reason"].clone()), (Some(true), json!("CONFIRMATION_GONE"), json!(reason)));
+    for (id, reason, params, ui) in &tickets {
+        if *ui {
+            let (status, body) = execute(&st, pid, job_id, WriteAction::SendGreeting, json!({ "confirmation_id": id, "channel": "mqtt" })).await;
+            assert_eq!(
+                (status, body["code"].as_str(), body["details"]["reason"].as_str()),
+                (StatusCode::GONE, Some("CONFIRMATION_GONE"), Some(*reason)),
+                "{body}"
+            );
+        } else {
+            let (is_error, env, _) = call(&client, "send_greeting", replay_args(params, id)).await;
+            assert_eq!((is_error, env["code"].clone(), env["details"]["reason"].clone()), (Some(true), json!("CONFIRMATION_GONE"), json!(reason)));
+        }
     }
     assert_eq!((f.boss.hits(), f.boss.hits_for(FRIEND_LIST_PATH)), (hits, 0), "拒绝之后不再核对账号");
     assert!(f.mqtt.records().connections.is_empty() && f.mqtt.records().publishes.is_empty(), "平台历史无新增");
@@ -102,12 +113,55 @@ async fn a_rejected_ticket_is_dead_for_the_ui_and_for_the_agent_without_touching
     assert!(setting(&st, KEY_LAST_SEND_TS).await.is_none(), "不扣额度");
     assert!(open_tickets(&st, pid).await.is_empty(), "拒绝的票据不再出现在开放列表里");
     let rejects = audit(&st, "confirmation.reject").await;
-    assert_eq!(rejects.len(), 2);
-    for (id, reason, _) in &tickets {
+    assert_eq!(rejects.len(), 4);
+    for (id, reason, _, _) in &tickets {
         let row = rejects.iter().find(|row| row.target.as_deref() == Some(id)).unwrap_or_else(|| panic!("缺少票据 {id} 的拒绝审计"));
         assert_eq!(detail_of(row)["reason"], json!(reason));
     }
     assert!(audit(&st, "confirmation.consume").await.is_empty() && audit(&st, "platform.write").await.is_empty(), "被拒绝的票据从未被消费");
+}
+
+#[tokio::test]
+async fn ticket_origin_is_authoritative_and_cross_origin_execution_is_rejected_without_io() {
+    let f = setup(vec![], MqttScript::default()).await;
+    let st = f.state();
+    let (pid, ui_job, agent_job) = (f.project_id, f.job_id, f.ids["j3"]);
+    let client = connect(f.server.port, &pi_token(&st, pid)).await.expect("pi client");
+    let mut agent_rx = st.bus.subscribe();
+
+    let (status, ui_preview) = preview(&st, pid, ui_job, WriteAction::SendGreeting, Some(json!({ "channel": "mqtt" }))).await;
+    assert_eq!((status, ui_preview["data"]["origin"].clone()), (StatusCode::OK, json!("ui")), "{ui_preview}");
+    let ui_id = ticket_of(&ui_preview);
+    let created = next_event(&mut agent_rx, "confirmation.created").payload;
+    assert_eq!((created["id"].clone(), created["origin"].clone()), (json!(ui_id), json!("ui")));
+
+    let (is_error, agent_preview, _) = call(&client, "send_greeting", json!({ "job_id": agent_job, "channel": "mqtt" })).await;
+    assert_eq!((is_error, agent_preview["code"].clone(), agent_preview["origin"].clone()), (Some(true), json!("CONFIRMATION_REQUIRED"), json!("agent")));
+    let agent_id = agent_preview["confirmationId"].as_str().unwrap().to_owned();
+    let created = next_event(&mut agent_rx, "confirmation.created").payload;
+    assert_eq!((created["id"].clone(), created["origin"].clone()), (json!(agent_id), json!("agent")));
+
+    for id in [&ui_id, &agent_id] {
+        let (status, body) = approve(&st, id).await;
+        assert_eq!((status, body["data"]["origin"].clone()), (StatusCode::OK, if id == &ui_id { json!("ui") } else { json!("agent") }));
+    }
+    let before = (f.boss.hits(), f.mqtt.records().connections.len());
+
+    // Agent 票不能由 REST execute 消费；UI 票不能由 MCP 重放消费。
+    let (status, body) = execute(&st, pid, agent_job, WriteAction::SendGreeting, json!({ "confirmation_id": agent_id, "channel": "mqtt" })).await;
+    assert_eq!((status, body["code"].as_str(), body["details"]["reason"].as_str()), (StatusCode::CONFLICT, Some("CONFIRMATION_MISMATCH"), Some("origin_mismatch")), "{body}");
+    let (is_error, env, _) = call(&client, "send_greeting", json!({ "job_id": ui_job, "channel": "mqtt", "confirmation_id": ui_id })).await;
+    assert_eq!((is_error, env["code"].clone(), env["details"]["reason"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH"), json!("origin_mismatch")));
+
+    // 错误来源不消费、不改状态，也不触碰平台、执行器或业务表。
+    let open = open_tickets(&st, pid).await;
+    assert_eq!(ticket_states(&open), [(ui_id.clone(), "approved".to_owned()), (agent_id.clone(), "approved".to_owned())]);
+    assert!(open.iter().all(|ticket| ticket["origin"].is_string()));
+    assert_eq!((f.boss.hits(), f.mqtt.records().connections.len()), before);
+    assert!(f.mqtt.records().publishes.is_empty());
+    assert!(attempts(&st, pid).await.is_empty());
+    assert!(chat_rows(&st, pid, ui_job).await.is_empty() && chat_rows(&st, pid, agent_job).await.is_empty());
+    assert!(audit(&st, "confirmation.consume").await.is_empty() && audit(&st, "platform.write").await.is_empty());
 }
 
 #[tokio::test]
@@ -124,6 +178,17 @@ async fn a_ticket_is_bound_to_its_project_job_and_action() {
     let client_a = connect(f.server.port, &pi_token(&st, pid)).await.expect("pi client A");
     let client_b = connect(f.server.port, &pi_token(&st, pid_b)).await.expect("pi client B");
 
+    // Agent 票单独验证方向与岗位绑定，避免被新增的 origin 检查提前挡住。
+    let (is_error, agent_preview, _) = call(&client_a, "send_greeting", json!({ "job_id": job_id, "channel": "mqtt" })).await;
+    assert_eq!((is_error, agent_preview["code"].clone()), (Some(true), json!("CONFIRMATION_REQUIRED")), "{agent_preview}");
+    let agent_id = agent_preview["confirmationId"].as_str().unwrap().to_owned();
+    assert_eq!(approve(&st, &agent_id).await.0, StatusCode::OK);
+    let (is_error, env, _) = call(&client_b, "send_greeting", json!({ "job_id": job_id, "channel": "mqtt", "confirmation_id": agent_id })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH")), "另一个方向的 Agent 重放：{env}");
+    let (is_error, env, _) = call(&client_a, "send_greeting", json!({ "job_id": other, "channel": "mqtt", "confirmation_id": agent_id })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH")), "另一个岗位的 Agent 重放：{env}");
+
+    // 同键 UI 预览取代上面的 Agent 票，继续验证 UI 的方向 / 岗位 / 动作绑定。
     let (status, body) = preview(&st, pid, job_id, WriteAction::SendGreeting, Some(json!({ "channel": "mqtt" }))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = ticket_of(&body);
@@ -133,23 +198,19 @@ async fn a_ticket_is_bound_to_its_project_job_and_action() {
         assert_eq!((got.0, got.1["code"].as_str()), (StatusCode::CONFLICT, Some("CONFIRMATION_MISMATCH")), "{what}：{}", got.1);
     };
 
-    // 换方向：B 的 UI execute 与 B 的 Agent 重放
+    // 换方向：B 的 UI execute
     let got = execute(&st, pid_b, job_id, WriteAction::SendGreeting, args.clone()).await;
     mismatch(got.clone(), "另一个方向的 UI execute");
     assert!(got.1["message"].as_str().unwrap().contains("不属于当前方向"), "{}", got.1);
-    let (is_error, env, _) = call(&client_b, "send_greeting", json!({ "job_id": job_id, "channel": "mqtt", "confirmation_id": id })).await;
-    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH")), "另一个方向的 Agent 重放：{env}");
-    // 换岗位：同方向的 UI execute 与 Agent 重放
+    // 换岗位：同方向的 UI execute
     mismatch(execute(&st, pid, other, WriteAction::SendGreeting, args.clone()).await, "另一个岗位的 UI execute");
-    let (is_error, env, _) = call(&client_a, "send_greeting", json!({ "job_id": other, "channel": "mqtt", "confirmation_id": id })).await;
-    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH")), "另一个岗位的 Agent 重放：{env}");
     // 换动作：招呼的票据拿去执行换微信
     mismatch(execute(&st, pid, job_id, WriteAction::ExchangeWechat, json!({ "confirmation_id": id })).await, "另一个动作的 UI execute");
 
     // 票据原样保留（仍为 approved），没有任何 I/O；B 没有票据、也没有尝试行
     assert_eq!(ticket_states(&open_tickets(&st, pid).await), [(id.clone(), "approved".to_owned())]);
     assert!(open_tickets(&st, pid_b).await.is_empty());
-    assert_eq!((f.boss.hits(), f.boss.hits_for(FRIEND_LIST_PATH)), (1, 0), "票据校验在岗位与账号核对之前");
+    assert_eq!((f.boss.hits(), f.boss.hits_for(FRIEND_LIST_PATH)), (2, 0), "两次预览各核对一次账号；票据校验在岗位与账号核对之前");
     assert!(f.mqtt.records().connections.is_empty());
     assert!(attempts(&st, pid).await.is_empty() && attempts(&st, pid_b).await.is_empty());
     assert!(audit(&st, "confirmation.consume").await.is_empty());
@@ -256,7 +317,7 @@ async fn editing_the_text_supersedes_the_old_ticket_even_when_approved_and_only_
     let (status, body) = execute(&st, pid, job_id, WriteAction::SendMessage, json!({ "confirmation_id": old, "text": first })).await;
     assert_eq!((status, body["code"].as_str(), body["details"]["reason"].as_str()), (StatusCode::GONE, Some("CONFIRMATION_GONE"), Some("superseded")), "{body}");
     let (is_error, env, _) = call(&client, "send_message", json!({ "job_id": job_id, "text": first, "confirmation_id": old })).await;
-    assert_eq!((is_error, env["code"].clone(), env["details"]["reason"].clone()), (Some(true), json!("CONFIRMATION_GONE"), json!("superseded")));
+    assert_eq!((is_error, env["code"].clone(), env["details"]["reason"].clone()), (Some(true), json!("CONFIRMATION_MISMATCH"), json!("origin_mismatch")), "UI 票不能由 Agent 重放");
     assert!(f.mqtt.records().connections.is_empty() && attempts(&st, pid).await.is_empty(), "旧票据零平台 I/O");
     assert!(audit(&st, "confirmation.consume").await.is_empty());
 

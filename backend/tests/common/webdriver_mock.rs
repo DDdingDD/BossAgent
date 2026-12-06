@@ -22,6 +22,8 @@ use tokio::task::JoinHandle;
 use bossagent_backend::browser::driver::{DriverCommand, DriverManager, DriverOps};
 use bossagent_backend::browser::scripts;
 use bossagent_backend::browser::webdriver::{DriverError, DriverStatus, WebDriver};
+use bossagent_backend::state::AppState;
+use bossagent_backend::storage::repos::settings::{KEY_CHROMEDRIVER_PORT, SettingsRepo};
 
 /// 注入到某一步的行为（一次性，按脚本名或 `new_session` / `actions` 消费）。
 #[derive(Debug, Clone)]
@@ -125,6 +127,20 @@ impl WebDriverMock {
         DriverManager::new(PathBuf::new(), Arc::new(NoSpawn)).with_external(&self.base)
     }
 
+    /// 在 `serve()` 前安装管理器，并把设置端口对齐到本 mock 的随机回环端口；这样 `ensure_started` 只会复用本 mock。
+    pub fn install(&self, state: &mut AppState) -> u16 {
+        let port = self.base.rsplit(':').next().and_then(|value| value.parse::<u16>().ok()).expect("mock port");
+        let value = port.to_string();
+        state
+            .db
+            .with_conn_blocking(move |c| {
+                SettingsRepo::set(c, KEY_CHROMEDRIVER_PORT, &value, &bossagent_backend::util::now_iso())
+            })
+            .expect("seed webdriver mock port");
+        state.driver = self.manager().into();
+        port
+    }
+
     /// 为 `name`（脚本名 / `new_session` / `actions`，可带 `#<参数子串>` / `#<序号>` 限定）排入一次性覆盖。
     pub fn override_reply(&self, name: &str, reply: Reply) {
         self.shared.overrides.lock().unwrap().push((name.to_owned(), reply));
@@ -181,8 +197,8 @@ impl DriverOps for NoSpawn {
         Box::pin(async { false })
     }
 
-    fn image_name(&self, _pid: u32) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async { None })
+    fn image_name(&self, _pid: u32) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// 真实探测给定的地址（管理器登记的是本 mock 的 base；mock 停掉后即连接拒绝）。

@@ -1,8 +1,9 @@
 // bossagent:read_exchange_state ✱ —— 只读：当前打开的会话里「换微信」按钮与交换微信卡片的数量（只读，不点）。
-// cards 取选择器命中与「交换微信」文案消息条目数的较大值；button_* 是换微信按钮（button_by_text 为按文本兜底）。
-// clickSelector = 供 click_center 精确定位同一个按钮的选择器：给命中的元素打 data-bossagent-exchange 标记（不改页面可见内容），
-// 选择器命中与文本兜底命中的都给；调用方只按这个标记定位，不按文本在整页里模糊找。
-// 按钮与卡片只在聊天区域内找（CHAT_SCOPES 的首个命中；都找不到时退回整页）。
+// cards 是权威卡片数，只取结构选择器命中的最大值；普通消息文本仅留在 textCards 诊断，绝不计入 cards。
+// button_* 是换微信按钮（button_by_text 为按文本兜底）。clickSelector 只指向 data-bossagent-exchange 标记，
+// 供 click_center 精确定位同一个按钮（标记不改页面可见内容）；调用方不按文本在整页里模糊找。
+// 按钮与卡片只在可靠聊天区域内找（CHAT_SCOPES 的首个命中）。没有聊天区域时显式返回 cards=null、
+// cardsReadable=false、scopeSelector=null，绝不退回 document 把零命中伪装成权威 0。选择器均未在真实页面验证。
 (function () {
   const txt = (el) => (el && el.innerText ? el.innerText : '').replace(/\s+/g, ' ').trim();
   const visible = (el) => {
@@ -24,8 +25,24 @@
     }
   }
   if (!scope) {
-    scope = document;
-    scopeSelector = 'document';
+    return {
+      cards: null,
+      cardsReadable: false,
+      selectorCards: null,
+      textCards: 0,
+      cardCandidates: {},
+      button_present: false,
+      button_enabled: false,
+      button_text: '',
+      button_selector: null,
+      button_by_text: false,
+      buttonCandidates: {},
+      clickSelector: null,
+      tooltip: false,
+      messageItems: 0,
+      scopeSelector: null,
+      reason: 'chat_scope_not_found',
+    };
   }
   const CARD_SELECTORS = ['.exchange-card', '[class*="exchange-card"]', '[class*="exchange-wechat"]', '.exchange-wechat-card', '[class*="card"][class*="wechat"]'];
   const BUTTON_SELECTORS = ['.btn-exchange', "[ka*='exchange']", '.exchange-btn', 'button[class*="exchange"]', 'a[class*="exchange"]', '.chat-op .exchange'];
@@ -77,7 +94,8 @@
     !!btn && btn.disabled !== true && btn.getAttribute('aria-disabled') !== 'true' && !/\b(disabled|is-disabled)\b/.test(btn.className || '');
   if (btn) btn.setAttribute('data-bossagent-exchange', '1');
   return {
-    cards: Math.max(selectorCards, textCards),
+    cards: selectorCards,
+    cardsReadable: true,
     selectorCards: selectorCards,
     textCards: textCards,
     cardCandidates: cardCandidates,

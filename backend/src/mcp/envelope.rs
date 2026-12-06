@@ -47,6 +47,7 @@ pub fn confirmation_required(ticket: &Ticket, now: time::OffsetDateTime) -> Call
         "code": "CONFIRMATION_REQUIRED",
         "message": "此操作需要用户确认",
         "confirmationId": ticket.id,
+        "origin": ticket.origin.as_str(),
         "expiresAt": ticket.expires_at_iso(),
         "expiresInSeconds": ticket.expires_in_seconds(now),
         "preview": ticket.preview,

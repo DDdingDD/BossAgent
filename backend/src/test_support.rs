@@ -31,8 +31,8 @@ impl DriverOps for NoDriver {
         Box::pin(async { false })
     }
 
-    fn image_name(&self, _pid: u32) -> futures_util::future::BoxFuture<'_, Option<String>> {
-        Box::pin(async { None })
+    fn image_name(&self, _pid: u32) -> futures_util::future::BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn status(&self, _base: &str) -> futures_util::future::BoxFuture<'_, Result<DriverStatus, DriverError>> {

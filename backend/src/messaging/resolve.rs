@@ -12,7 +12,7 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::storage::repos::attempts::{AttemptRepo, COMPLETED, NEEDS_REVIEW, RESULT_NOT_SENT, RESULT_VERIFIED};
 use crate::storage::repos::conversations::{
-    ChatMessageRepo, ConversationRepo, MESSAGE_VERIFIED, NOT_SENT, OUTGOING, WECHAT_EXCHANGE_VERIFIED, WECHAT_NONE,
+    ChatMessageRepo, ConversationRepo, MESSAGE_VERIFIED, NOT_SENT, OUTGOING, UNVERIFIED, WECHAT_EXCHANGE_VERIFIED, WECHAT_NONE,
 };
 use crate::storage::repos::jobs::JobRepo;
 use crate::util::now_iso;
@@ -44,59 +44,80 @@ impl ResolveResult {
     }
 }
 
+enum ResolveUpdate {
+    Applied { job_id: i64 },
+    NotFound,
+    InvalidStatus(String),
+    MessageAlreadyVerified,
+}
+
 pub async fn resolve(state: &AppState, project_id: i64, attempt_id: i64, result: ResolveResult) -> Result<WriteAttemptView, AppError> {
-    let row = state
-        .db
-        .with_conn(move |c| AttemptRepo::get(c, project_id, attempt_id))
-        .await?
-        .ok_or_else(|| AppError::not_found("尝试记录不存在"))?;
-    if row.status != NEEDS_REVIEW {
-        return Err(AppError::validation(format!("只有待核对的尝试可以补录（当前状态：{}）", row.status)));
-    }
-    let reservation: Option<Reservation> = serde_json::from_value(row.reservation_json.clone()).ok();
-    let attempted_at = row.attempted_at.clone();
-    let attempted_ts = attempted_at.as_deref().and_then(parse_iso).map(|t| t.unix_timestamp());
-    // 保留点后写入的核验原因，追加补录结果
-    let ts = now_iso();
-    let mut detail = if row.detail_json.is_object() { row.detail_json.clone() } else { json!({}) };
-    detail["resolved"] = json!(result.as_str());
-    detail["resolved_at"] = json!(ts);
-    let (id, job_id, action, confirmation_id) = (row.id, row.job_id, row.action.clone(), row.confirmation_id.clone());
-    let (is_greeting, is_message) = (action == "send_greeting", action == "send_message");
-    let detail_text = detail.to_string();
-    let updated = state
+    let id = attempt_id;
+    let update = state
         .db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
-            if !AttemptRepo::finish(&tx, id, COMPLETED, Some(result.as_str()), None, Some(&detail_text), &ts)? {
-                return Ok(false);
+            // 补录的所有依据在同一事务重读，不能拿事务外的旧快照覆盖新事实。
+            let Some(row) = AttemptRepo::get(&tx, project_id, id)? else {
+                return Ok(ResolveUpdate::NotFound);
+            };
+            if row.status != NEEDS_REVIEW {
+                return Ok(ResolveUpdate::InvalidStatus(row.status.clone()));
             }
-            let conversation_id = match ChatMessageRepo::by_confirmation(&tx, &confirmation_id)? {
-                Some(message) => {
-                    // 已送达：内容仍未知（只有哈希）时按尝试时刻记为已核验，随后的同步会认领并补齐内容与平台时间；
-                    // 待核对期间同步已经认领过（已有时间）则原样保留
-                    let (delivery, sent_at) = match result {
-                        ResolveResult::Verified => (MESSAGE_VERIFIED, if message.sent_at.is_some() { None } else { attempted_at.as_deref() }),
-                        ResolveResult::NotSent => (NOT_SENT, None),
-                    };
-                    ChatMessageRepo::update_delivery(&tx, message.id, delivery, None, sent_at)?;
-                    Some(message.conversation_id)
-                }
+            let message = ChatMessageRepo::by_confirmation(&tx, &row.confirmation_id)?;
+            if result == ResolveResult::NotSent
+                && message.as_ref().is_some_and(|message| message.delivery_state == MESSAGE_VERIFIED)
+            {
+                // 平台历史已经权威认领：不能由人工选择把它改回未发送，也不能退还额度。
+                return Ok(ResolveUpdate::MessageAlreadyVerified);
+            }
+            let conversation_id = match &message {
+                Some(message) => Some(message.conversation_id),
+                None => ConversationRepo::by_job(&tx, project_id, row.job_id)?.map(|conversation| conversation.id),
+            };
+            let conversation = match conversation_id {
+                Some(conversation_id) => ConversationRepo::get(&tx, project_id, conversation_id)?,
                 None => None,
             };
-            // 消息行以外的动作：会话行按岗位找
-            let conversation_id =
-                match conversation_id { Some(id) => Some(id), None => ConversationRepo::by_job(&tx, project_id, job_id)?.map(|row| row.id) };
+            let is_greeting = row.action == "send_greeting";
+            let is_message = row.action == "send_message";
+            let is_exchange = !is_greeting && !is_message;
+            let has_newer_exchange = is_exchange
+                && result == ResolveResult::NotSent
+                && AttemptRepo::has_newer_attempted_for_job_action(&tx, project_id, row.job_id, &row.action, row.id)?;
+            let reservation: Option<Reservation> = serde_json::from_value(row.reservation_json.clone()).ok();
+            let attempted_ts = row.attempted_at.as_deref().and_then(parse_iso).map(|t| t.unix_timestamp());
+            // 保留点后写入的核验原因，追加补录结果
+            let ts = now_iso();
+            let mut detail = if row.detail_json.is_object() { row.detail_json.clone() } else { json!({}) };
+            detail["resolved"] = json!(result.as_str());
+            detail["resolved_at"] = json!(ts);
+            if !AttemptRepo::finish(&tx, row.id, COMPLETED, Some(result.as_str()), None, Some(&detail.to_string()), &ts)? {
+                return Ok(ResolveUpdate::InvalidStatus(row.status.clone()));
+            }
+            if let Some(message) = &message {
+                // 已送达：内容仍未知（只有哈希）时按尝试时刻记为已核验，随后的同步会认领并补齐内容与平台时间；
+                // 待核对期间同步已经认领过（已有时间）则原样保留
+                let (delivery, sent_at) = match result {
+                    ResolveResult::Verified => (
+                        MESSAGE_VERIFIED,
+                        if message.sent_at.is_some() { None } else { row.attempted_at.as_deref() },
+                    ),
+                    ResolveResult::NotSent => (NOT_SENT, None),
+                };
+                ChatMessageRepo::update_delivery(&tx, message.id, delivery, None, sent_at)?;
+            }
             match result {
                 ResolveResult::Verified => {
-                    let at = attempted_at.as_deref().unwrap_or(ts.as_str());
-                    if let Some(id) = conversation_id {
+                    let at = row.attempted_at.as_deref().unwrap_or(ts.as_str());
+                    if let Some(conversation) = &conversation {
                         if is_greeting {
-                            ConversationRepo::set_greeting_sent(&tx, id, at)?;
+                            ConversationRepo::set_greeting_sent(&tx, conversation.id, at)?;
                         } else if is_message {
-                            ConversationRepo::set_last_message(&tx, id, OUTGOING, at)?;
-                        } else {
-                            ConversationRepo::set_wechat_state(&tx, id, WECHAT_EXCHANGE_VERIFIED, at)?;
+                            ConversationRepo::set_last_message(&tx, conversation.id, OUTGOING, at)?;
+                        } else if conversation.wechat_exchanged_at.as_deref().is_none_or(|existing| existing <= at) {
+                            // 旧尝试可以补建“曾经交换”事实，但不能回退更晚的交换时间或状态。
+                            ConversationRepo::set_wechat_state(&tx, conversation.id, WECHAT_EXCHANGE_VERIFIED, at)?;
                         }
                     }
                 }
@@ -104,21 +125,30 @@ pub async fn resolve(state: &AppState, project_id: i64, attempt_id: i64, result:
                     if let (Some(reservation), Some(attempted_ts)) = (&reservation, attempted_ts) {
                         throttle::release_reserved(&tx, reservation, attempted_ts, &ts)?;
                     }
-                    // 换微信：用户确认没有交换 → 会话行回到 none（待核验期间记的是 unverified）
-                    if !is_greeting && !is_message
-                        && let Some(id) = conversation_id
+                    if is_exchange
+                        && !has_newer_exchange
+                        && conversation.as_ref().is_some_and(|conversation| conversation.wechat_exchange_state == UNVERIFIED)
+                        && let Some(conversation) = &conversation
                     {
-                        ConversationRepo::set_wechat_state(&tx, id, WECHAT_NONE, &ts)?;
+                        // 只有当前尝试留下的 unverified 可以撤回；较新且越过尝试点的记录与已交换事实都保留。
+                        ConversationRepo::set_wechat_state(&tx, conversation.id, WECHAT_NONE, &ts)?;
                     }
                 }
             }
             tx.commit()?;
-            Ok(true)
+            Ok(ResolveUpdate::Applied { job_id: row.job_id })
         })
         .await?;
-    if !updated {
-        return Err(AppError::conflict("尝试状态已变化，请刷新后重试"));
-    }
+    let job_id = match update {
+        ResolveUpdate::Applied { job_id } => job_id,
+        ResolveUpdate::NotFound => return Err(AppError::not_found("尝试记录不存在")),
+        ResolveUpdate::InvalidStatus(status) => {
+            return Err(AppError::validation(format!("只有待核对的尝试可以补录（当前状态：{status}）")));
+        }
+        ResolveUpdate::MessageAlreadyVerified => {
+            return Err(AppError::conflict("该消息已被平台历史核验，不能补录为未发送；请刷新后核对"));
+        }
+    };
     if result == ResolveResult::Verified
         && let Err(e) = conversations::sync_job(state, project_id, job_id).await
     {

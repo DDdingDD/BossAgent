@@ -154,8 +154,8 @@ export function App() {
     setPage('jobs');
   }, []);
 
-  // 界面发起的平台写票据（M4，ADR-015）：抽屉 / 卡片「编辑并重新预览」出票时登记执行参数，对话页批准后由界面直接 execute；
-  // 最近一次界面执行的结论在顶部横幅显示到用户关闭或换方向
+  // 界面发起的平台写票据（M4，ADR-015）：origin 由服务端票据决定；这里只缓存 REST 预览的执行参数，
+  // 刷新 / 重连后由水合票据的 preview 补回。最近一次界面执行的结论在顶部横幅显示到用户关闭或换方向
   const [uiWriteTickets, setUiWriteTickets] = useState<Record<string, UiWriteArgs>>({});
   const registerUiWrite = useCallback((ticketId: string, args: UiWriteArgs) => setUiWriteTickets((prev) => ({ ...prev, [ticketId]: args })), []);
   const [writeOutcome, setWriteOutcome] = useState<WriteOutcome | null>(null);

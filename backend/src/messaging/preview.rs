@@ -11,7 +11,7 @@ use crate::browser_lock::{LockKind, Owner};
 use crate::conversations::{cookie_header, require_job};
 use crate::error::AppError;
 use crate::mcp::announce_created;
-use crate::mcp::confirm::Issued;
+use crate::mcp::confirm::{Issued, TicketOrigin};
 use crate::state::AppState;
 use crate::storage::repos::attempts::AttemptRepo;
 use crate::storage::repos::conversations::{
@@ -30,7 +30,7 @@ pub enum PreviewOutcome {
     Done(Box<WriteOutcome>),
 }
 
-pub async fn preview(state: &AppState, project_id: i64, args: &WriteArgs) -> Result<PreviewOutcome, AppError> {
+pub async fn preview(state: &AppState, project_id: i64, args: &WriteArgs, origin: TicketOrigin) -> Result<PreviewOutcome, AppError> {
     // L1 / L3 / L4：岗位与状态、节流（只读）、熔断
     let job = require_job(state, project_id, args.job_id).await?;
     ensure_open(&job)?;
@@ -53,13 +53,14 @@ pub async fn preview(state: &AppState, project_id: i64, args: &WriteArgs) -> Res
             .browser_lock
             .try_acquire(Owner::new(LockKind::PageWritePreview, project_id, None, None), &state.task_events)?;
     }
-    let issued = state.confirm.issue(
+    let issued = state.confirm.issue_with_origin(
         args.action.as_str(),
         project_id,
         Some(job.id),
         &args.canonical(),
         preview_view(&job, args),
         args.effective_text(),
+        origin,
     );
     announce_created(state, &issued).await;
     Ok(PreviewOutcome::Ticket(Box::new(issued)))

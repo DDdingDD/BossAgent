@@ -10,7 +10,7 @@ use axum::http::{Method, StatusCode};
 use bossagent_backend::conversations;
 use bossagent_backend::error::ErrorCode;
 use bossagent_backend::state::AppState;
-use bossagent_backend::storage::repos::conversations::{ChatMessageRepo, ConversationRepo, SOURCE_AGENT_DRAFT};
+use bossagent_backend::storage::repos::conversations::{ALREADY_SENT, ChatMessageRepo, ConversationRepo, SOURCE_AGENT_DRAFT};
 use bossagent_backend::util::sha256_hex;
 use bossagent_backend::zhipin::cookies::CookieBucket;
 use bossagent_backend::zhipin::history::{FRIEND_LIST_PATH, HISTORY_PATH};
@@ -300,4 +300,36 @@ async fn history_sync_claims_a_pending_outgoing_row_by_text_hash_instead_of_dupl
     assert_eq!(err.code, ErrorCode::ConversationNotFound);
     let local = conversations::ensure_local_from_platform(&f.state, f.project_id, f.job_id).await.expect("local row");
     assert_eq!(local.id, row.id);
+}
+
+#[tokio::test]
+async fn history_claims_an_already_sent_row_instead_of_inserting_a_duplicate() {
+    let scripts = vec![(FRIEND_LIST_PATH, vec![friend_page(vec![friend("e-j1", BOSS_ID)], false)])];
+    let f = setup(scripts).await;
+    let base = format!("project_id={}", f.project_id);
+    let row = conversations::ensure_local_from_platform(&f.state, f.project_id, f.job_id).await.expect("platform conversation");
+    let text = "这句已经在防重窗口里发过";
+    let hash = sha256_hex(text.as_bytes());
+    let (conversation_id, inserted_hash) = (row.id, hash.clone());
+    let local_id = f
+        .state
+        .db
+        .with_conn(move |c| {
+            let id = ChatMessageRepo::insert_outgoing(c, conversation_id, SOURCE_AGENT_DRAFT, "conf-already", &inserted_hash)?;
+            ChatMessageRepo::update_delivery(c, id, ALREADY_SENT, None, None)?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+
+    f.boss.push(FRIEND_LIST_PATH, friend_page(vec![friend("e-j1", BOSS_ID)], false));
+    f.boss.push(HISTORY_PATH, history(vec![item(42, 1001, json!({ "text": text, "time": T0 + 100 }))]));
+    let (status, body) = call(&f.state, Method::POST, &format!("/api/jobs/{}/conversation/sync?{base}", f.job_id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let messages = body["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "already_sent 原行被认领，不新增 platform 副本：{messages:?}");
+    assert_eq!((messages[0]["id"].as_i64(), messages[0]["delivery_state"].as_str(), messages[0]["content"].as_str()), (Some(local_id), Some("message_verified"), Some(text)));
+    let claimed = f.state.db.with_conn(move |c| ChatMessageRepo::by_confirmation(c, "conf-already")).await.unwrap().unwrap();
+    assert_eq!((claimed.id, claimed.delivery_state.as_str(), claimed.text_sha256.as_deref()), (local_id, "message_verified", Some(hash.as_str())));
+    assert!(claimed.sent_at.is_some(), "补回平台时间");
 }

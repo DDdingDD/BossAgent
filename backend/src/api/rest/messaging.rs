@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::confirmations::OptionalJson;
 use super::{ok, scope_project, Id, JsonBody};
 use crate::error::AppError;
+use crate::mcp::confirm::TicketOrigin;
 use crate::messaging::execute::execute as run_write;
 use crate::messaging::preview::preview as start_write;
 use crate::messaging::{Caller, PreviewOutcome, WriteAction, WriteArgs};
@@ -60,17 +61,18 @@ fn body_option(body: &Value, key: &str) -> Result<Option<String>, AppError> {
 }
 
 /// `POST /api/jobs/:id/{action}/preview?project_id=` body `{channel?, text?}` →
-/// `{requires_confirmation: true, confirmation_id, expires_at, preview}` 或 `{requires_confirmation: false, outcome}`。
+/// `{requires_confirmation: true, confirmation_id, origin: "ui", expires_at, preview}` 或 `{requires_confirmation: false, outcome}`。
 async fn preview(state: AppState, job_id: i64, q: Value, body: Option<Value>, action: WriteAction) -> Result<Json<Value>, AppError> {
     let project_id = scope_project(&state, &q).await?.id;
     let body = body.unwrap_or(Value::Null);
     let args = WriteArgs::parse(action, job_id, body_option(&body, "channel")?.as_deref(), body_option(&body, "text")?.as_deref())?;
-    match start_write(&state, project_id, &args).await? {
+    match start_write(&state, project_id, &args, TicketOrigin::Ui).await? {
         PreviewOutcome::Ticket(issued) => {
             let ticket = issued.ticket;
             Ok(ok(json!({
                 "requires_confirmation": true,
                 "confirmation_id": ticket.id,
+                "origin": ticket.origin.as_str(),
                 "expires_at": ticket.expires_at_iso(),
                 "preview": ticket.preview,
             })))

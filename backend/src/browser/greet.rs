@@ -45,7 +45,7 @@ fn unavailable(message: &str, reason: &str) -> AppError {
 pub enum ChatButton {
     /// 可以点击：`target` 是限定在命中元素上的定位参数。
     Ready { target: Value },
-    /// 文案是「继续沟通 / 已沟通 / 聊过」：招呼已发过，不点击（AC-10-9）。
+    /// 文案精确等于「继续沟通 / 已沟通 / 聊过 / 继续聊」：招呼已发过，不点击（AC-10-9）。
     AlreadyGreeted,
 }
 
@@ -106,12 +106,12 @@ pub async fn before(session: &Session, job: &JobRow) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 尝试点之前：读「立即沟通」按钮的文案 / 可用性，并确认它有可点击的坐标（AC-10-9：已沟通过不点击）。
+/// 尝试点之前：读「立即沟通」按钮的文案 / 可用性，并用共用安全分类确认目标可点（AC-10-9：已沟通过不点击）。
 pub async fn button(session: &Session) -> Result<ChatButton, AppError> {
     let value = session.execute_sync(scripts::READ_CHAT_BUTTON, &[]).await.map_err(|e| e.to_app_error())?;
     let button = chat_button(&value)?;
     if let ChatButton::Ready { target } = &button
-        // 没有可点击的坐标（被隐藏 / 尺寸为 0）：在尝试点之前就失败，而不是越过尝试点后判未核验
+        // 不可见 / 出视口 / 被遮挡 / 坐标无效或字段缺失：在尝试点之前失败，而不是越过尝试点后判未核验
         && !page::has_click_point(session, target).await?
     {
         return Err(unavailable("「立即沟通」按钮当前不可点击", "chat_button_not_clickable"));
@@ -119,16 +119,24 @@ pub async fn button(session: &Session) -> Result<ChatButton, AppError> {
     Ok(button)
 }
 
-/// `read_chat_button` 的结果 → [`ChatButton`]。
+/// `read_chat_button` 的结果 → [`ChatButton`]。Rust 独立按精确 `text` 分类，不信任脚本的 `alreadyGreeted`；
+/// 未知 / 缺失文案一律拒绝，不能因结构选择器命中或一个布尔标记就变成可点 / 已招呼。
 pub fn chat_button(value: &Value) -> Result<ChatButton, AppError> {
-    let flag = |field: &str| value.get(field).and_then(Value::as_bool).unwrap_or(false);
-    if !flag("found") {
+    if value.get("found").and_then(Value::as_bool) != Some(true) {
         return Err(unavailable("详情面板里没有找到「立即沟通」按钮", "chat_button_missing"));
     }
-    if flag("alreadyGreeted") {
-        return Ok(ChatButton::AlreadyGreeted);
+    let text = value.get("text").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    match text {
+        "继续沟通" | "已沟通" | "聊过" | "继续聊" => return Ok(ChatButton::AlreadyGreeted),
+        "立即沟通" => {}
+        _ => {
+            return Err(unavailable(
+                "详情面板里的按钮文案无法确认，已拒绝点击",
+                "chat_button_text_unknown",
+            ));
+        }
     }
-    if flag("disabled") {
+    if value.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
         return Err(AppError::new(
             ErrorCode::ActionDisabled,
             "该岗位的「立即沟通」按钮当前不可用（职位已关闭或限制沟通）",
@@ -178,6 +186,24 @@ mod tests {
                 .unwrap(),
             ChatButton::AlreadyGreeted
         );
+        // Rust 只看精确 text：脚本布尔值既不能伪造已沟通，也不能推翻明确文案。
+        assert_eq!(
+            chat_button(&json!({ "found": true, "text": "继续沟通", "alreadyGreeted": false, "disabled": false }))
+                .unwrap(),
+            ChatButton::AlreadyGreeted
+        );
+        let mut spoofed = ready.clone();
+        spoofed["alreadyGreeted"] = json!(true);
+        assert_eq!(
+            chat_button(&spoofed).unwrap(),
+            ChatButton::Ready { target: json!({ "selector": "[data-bossagent-chat=\"1\"]" }) }
+        );
+        for text in ["已沟通", "聊过", "继续聊"] {
+            assert_eq!(
+                chat_button(&json!({ "found": true, "text": text, "alreadyGreeted": false })).unwrap(),
+                ChatButton::AlreadyGreeted
+            );
+        }
         let reason = |value: &Value| {
             chat_button(value).map_err(|e| (e.code, e.details["reason"].as_str().unwrap_or("").to_owned())).unwrap_err()
         };
@@ -185,6 +211,16 @@ mod tests {
             reason(&json!({ "found": false, "text": "" })),
             (ErrorCode::PlatformUnavailable, "chat_button_missing".to_owned())
         );
+        for unknown in [
+            json!({ "found": true, "text": "查看职位", "alreadyGreeted": true, "clickSelector": "[data-bossagent-chat=\"1\"]" }),
+            json!({ "found": true, "alreadyGreeted": true, "clickSelector": "[data-bossagent-chat=\"1\"]" }),
+            json!({ "found": true, "text": "继续沟通中", "alreadyGreeted": true }),
+        ] {
+            assert_eq!(
+                reason(&unknown),
+                (ErrorCode::PlatformUnavailable, "chat_button_text_unknown".to_owned())
+            );
+        }
         assert_eq!(
             reason(&json!({ "found": true, "text": "立即沟通", "disabled": true })),
             (ErrorCode::ActionDisabled, "chat_button_disabled".to_owned())

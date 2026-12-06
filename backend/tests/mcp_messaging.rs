@@ -56,7 +56,7 @@ async fn an_mqtt_greeting_previews_approves_replays_and_reads_back() {
     let (is_error, env, text) = call(&client, "send_greeting", json!({ "job_id": job_id, "channel": "mqtt" })).await;
     assert_eq!(is_error, Some(true));
     assert_eq!(env, text);
-    assert_eq!((env["ok"].clone(), env["requiresConfirmation"].clone(), env["code"].clone()), (json!(false), json!(true), json!("CONFIRMATION_REQUIRED")));
+    assert_eq!((env["ok"].clone(), env["requiresConfirmation"].clone(), env["code"].clone(), env["origin"].clone()), (json!(false), json!(true), json!("CONFIRMATION_REQUIRED"), json!("agent")));
     let id = env["confirmationId"].as_str().expect("confirmationId").to_owned();
     uuid::Uuid::parse_str(&id).expect("confirmation id 是 uuid");
     assert!(env["expiresInSeconds"].as_i64().is_some_and(|s| s > 0));
@@ -69,7 +69,7 @@ async fn an_mqtt_greeting_previews_approves_replays_and_reads_back() {
     assert_eq!(view["warnings"], json!(["招呼内容为服务端固定话术，不可自定义"]));
     assert!(env["nextStep"].as_str().is_some_and(|s| s.contains("不得自行批准")));
     let created = next_event(&mut agent_rx, "confirmation.created");
-    assert_eq!((created.project_id, created.payload["id"].clone(), created.payload["preview"]["channel"].clone()), (Some(pid), json!(id), json!("mqtt")));
+    assert_eq!((created.project_id, created.payload["id"].clone(), created.payload["origin"].clone(), created.payload["preview"]["channel"].clone()), (Some(pid), json!(id), json!("agent"), json!("mqtt")));
     assert_eq!((f.boss.hits_for(USER_INFO_PATH), f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(WT_PATH)), (1, 0, 0));
     assert!(f.mqtt.records().connections.is_empty(), "预览从不连接 MQTT");
     assert!(attempts(&st, pid).await.is_empty());
@@ -94,7 +94,8 @@ async fn an_mqtt_greeting_previews_approves_replays_and_reads_back() {
         assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")), "{name}");
     }
     assert_eq!(f.boss.hits(), before);
-    assert_eq!(open_tickets(&st, pid).await.len(), 1);
+    let open = open_tickets(&st, pid).await;
+    assert_eq!((open.len(), open[0]["origin"].as_str()), (1, Some("agent")));
 
     // UI 批准 → 通道不符的重放 409 MISMATCH（票据不作废、零平台 I/O）→ 同参重放才执行
     assert_eq!(approve(&st, &id).await.0, StatusCode::OK);

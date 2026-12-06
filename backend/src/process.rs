@@ -60,26 +60,31 @@ pub fn run_text(cmd: &mut Command, timeout: Duration) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// 进程镜像名（小写、含扩展名，如 `chrome.exe`）；进程不存在或查询失败为 `None`。
+/// 查询进程镜像名（小写、含扩展名，如 `chrome.exe`）：进程不存在为 `Ok(None)`，查询失败为 `Err`。
 /// Windows：`tasklist /FI "PID eq <pid>" /FO CSV /NH` 输出首列。
-pub fn image_name(pid: u32) -> Option<String> {
+pub fn query_image_name(pid: u32) -> Result<Option<String>, String> {
     if pid == 0 {
-        return None;
+        return Ok(None);
     }
     #[cfg(windows)]
     {
         let out = run_timeout(hidden("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]), Duration::from_secs(5))
-            .ok()?;
+            .map_err(|_| "tasklist 查询失败或超时".to_owned())?;
+        if !out.status.success() {
+            return Err(format!("tasklist 退出码：{}", out.status));
+        }
         let text = String::from_utf8_lossy(&out.stdout);
-        text.lines()
-            .find(|l| l.starts_with('"'))
-            .and_then(|l| l.split('"').nth(1))
-            .map(str::to_ascii_lowercase)
+        Ok(text.lines().find(|l| l.starts_with('"')).and_then(|l| l.split('"').nth(1)).map(str::to_ascii_lowercase))
     }
     #[cfg(not(windows))]
     {
-        None
+        Ok(None)
     }
+}
+
+/// 进程镜像名；不要求区分进程不存在与查询失败的调用方使用这个兼容入口。
+pub fn image_name(pid: u32) -> Option<String> {
+    query_image_name(pid).ok().flatten()
 }
 
 /// `taskkill /pid <pid>[/t /f]`；只有返回码为 0 才算已发出。

@@ -4,7 +4,7 @@
 
 import { ApiError, errorMessage, type WritePathAction } from '../api';
 import type { TranslateFn } from '../agent/ready';
-import type { AttemptResult, AttemptStatus, BreakerScope, BreakerSnapshot, Ticket, WechatExchangeState, WriteAction, WriteAttemptView, WriteChannel } from '../types';
+import type { AttemptResult, AttemptStatus, BreakerScope, BreakerSnapshot, ConfirmationPreview, Ticket, TicketOrigin, WechatExchangeState, WriteAction, WriteAttemptView, WriteChannel } from '../types';
 import { isRecord } from '../util';
 
 export const MAX_MESSAGE_CHARS = 200;
@@ -71,6 +71,11 @@ export function ticketText(ticket: Pick<Ticket, 'action' | 'preview'>): string |
 export function ticketChannel(ticket: Pick<Ticket, 'action' | 'preview'>): WriteChannel {
   const channel = 'channel' in ticket.preview ? ticket.preview.channel : undefined;
   return typeof channel === 'string' ? channel : defaultChannel(ticket.action as WriteAction);
+}
+
+/** 服务端票据来源是执行路径的唯一权威；旧数据 / 未知值保守按 Agent 处理。 */
+export function ticketOrigin(ticket: Pick<Ticket, 'origin'>): TicketOrigin {
+  return ticket.origin === 'ui' ? 'ui' : 'agent';
 }
 
 /** 尝试是否仍在途（T1 预占到终态之前）：用于「正在执行」监督横幅。 */
@@ -258,19 +263,27 @@ export interface UiWriteArgs {
   text?: string;
 }
 
-/** 从票据里取回执行所需的参数（`preview.params` 即进入指纹的规范化参数）；不是平台写票据 → null。 */
-export function uiWriteArgsFromTicket(ticket: Ticket): UiWriteArgs | null {
-  if (!isPlatformWriteAction(ticket.action) || ticket.job_id === null) return null;
-  const args: UiWriteArgs = { action: ticket.action, jobId: ticket.job_id, channel: ticketChannel(ticket) };
-  const text = ticketText(ticket);
-  if (text !== null) args.text = text;
+/** 首次 REST 预览与票据水合共用：只有 send_message 提取正文，招呼的固定 text 不进入 UI 执行参数。 */
+export function uiWriteArgsFromPreview(action: WriteAction, jobId: number, preview: ConfirmationPreview): UiWriteArgs | null {
+  if (!isPlatformWriteAction(action)) return null;
+  const args: UiWriteArgs = { action, jobId, channel: ticketChannel({ action, preview }) };
+  if (action === 'send_message') {
+    const text = preview.params.text;
+    if (typeof text === 'string') args.text = text;
+  }
   return args;
 }
 
-/** 执行体：`{confirmation_id, channel, text?}`（与预览完全一致的参数）。 */
+/** 从票据里取回执行所需的参数（`preview.params` 即进入指纹的规范化参数）；不是平台写票据 → null。 */
+export function uiWriteArgsFromTicket(ticket: Ticket): UiWriteArgs | null {
+  if (ticket.job_id === null) return null;
+  return uiWriteArgsFromPreview(ticket.action, ticket.job_id, ticket.preview);
+}
+
+/** 执行体：`{confirmation_id, channel, text?}`（与预览完全一致的参数）；非消息动作防御性剔除 text。 */
 export function writeExecuteBody(ticketId: string, args: UiWriteArgs): { confirmation_id: string; channel: WriteChannel; text?: string } {
   const body: { confirmation_id: string; channel: WriteChannel; text?: string } = { confirmation_id: ticketId, channel: args.channel };
-  if (args.text !== undefined) body.text = args.text;
+  if (args.action === 'send_message' && args.text !== undefined) body.text = args.text;
   return body;
 }
 

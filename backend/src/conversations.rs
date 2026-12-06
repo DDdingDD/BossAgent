@@ -15,8 +15,8 @@ use crate::jobs::query::JobFilter;
 use crate::resumes::suggestions::JobBrief;
 use crate::state::AppState;
 use crate::storage::repos::conversations::{
-    ALREADY_SENT, ChatMessageRepo, ChatMessageRow, ConversationRepo, ConversationRow, INCOMING, MESSAGE_VERIFIED, NOT_SENT, OUTGOING,
-    PENDING, REJECTED, UNVERIFIED,
+    ChatMessageRepo, ChatMessageRow, ConversationRepo, ConversationRow, INCOMING, MESSAGE_VERIFIED, NOT_SENT, OUTGOING, PENDING, REJECTED,
+    UNVERIFIED,
 };
 use crate::storage::repos::jobs::{JobRepo, JobRow};
 use crate::storage::repos::settings::{KEY_BOSS_ACCOUNT_ID, SettingsRepo};
@@ -398,11 +398,12 @@ const CLAIM_UNTIMED_RANK: i64 = CLAIM_TOLERANCE_S + 1;
 const CLAIM_BLANK_RANK: i64 = CLAIM_UNTIMED_RANK + 1;
 
 /// 这条平台外发条目能否认领本地行 `row`（同会话、同 `text_sha256`），以及优先级（越小越先）。
-/// 已判定没发出去的结局（`not_sent` / `rejected` / `already_sent`）永不认领；时间与平台条目吻合的行按时间差排；
+/// 已人工判定没发出去的结局（`not_sent` / `rejected`）永不认领；`already_sent` 是本地防重标记，
+/// 平台历史出现后仍按同哈希与时间认领原行并升级为已核验；时间与平台条目吻合的行按时间差排；
 /// 本地没有时间的行、平台条目没有时间时尚未确认送达的行（`pending` / `unverified`）排在其后，内容仍空白的行最后。
 /// 已核验、有内容且时间对不上的行是另一条内容相同的消息：另插一条平台行，不改写它。
 fn claim_rank(row: &ChatMessageRow, item_ts: Option<i64>) -> Option<i64> {
-    if matches!(row.delivery_state.as_str(), NOT_SENT | REJECTED | ALREADY_SENT) {
+    if matches!(row.delivery_state.as_str(), NOT_SENT | REJECTED) {
         return None;
     }
     let row_ts = row.sent_at.as_deref().and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()).map(|t| t.unix_timestamp());
@@ -538,6 +539,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::storage::repos::conversations::ALREADY_SENT;
     use crate::util::iso_at;
 
     #[test]
@@ -583,10 +585,12 @@ mod tests {
     fn claim_rank_prefers_a_matching_time_then_unconfirmed_or_untimed_rows_and_never_final_negatives() {
         let at = |ts: i64| OffsetDateTime::from_unix_timestamp(ts).unwrap();
         let iso = |ts: i64| iso_at(at(ts));
-        // 时间吻合：按时间差排；已核验的行也可以被认领（补内容 / 采用平台时间）
+        // 时间吻合：按时间差排；已核验与 already_sent 防重行都可以被认领（补内容 / 采用平台时间）
         assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS))), Some(ITEM_TS)), Some(0));
         assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS + 90))), Some(ITEM_TS)), Some(90));
         assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS - 90))), Some(ITEM_TS)), Some(90));
+        assert_eq!(claim_rank(&row(ALREADY_SENT, Some(&iso(ITEM_TS + 90))), Some(ITEM_TS)), Some(90));
+        assert_eq!(claim_rank(&row(ALREADY_SENT, Some(&iso(ITEM_TS))), None), None);
         // 时间对不上的已核验行是另一条内容相同的消息
         assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS + CLAIM_TOLERANCE_S + 1))), Some(ITEM_TS)), None);
         assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS - 3_600))), Some(ITEM_TS)), None);
@@ -603,10 +607,11 @@ mod tests {
         assert_eq!(claim_rank(&row(PENDING, None), None), Some(CLAIM_UNTIMED_RANK));
         assert_eq!(claim_rank(&row(UNVERIFIED, Some(&iso(ITEM_TS))), None), Some(CLAIM_UNTIMED_RANK));
         assert_eq!(claim_rank(&row(MESSAGE_VERIFIED, Some(&iso(ITEM_TS))), None), None);
-        // 已判定没发出去的结局永不认领
-        for state in [NOT_SENT, REJECTED, ALREADY_SENT] {
+        // 已人工判定没发出去的结局永不认领；already_sent 只是防重标记，平台历史可认领它
+        for state in [NOT_SENT, REJECTED] {
             assert_eq!(claim_rank(&row(state, None), Some(ITEM_TS)), None, "{state}");
             assert_eq!(claim_rank(&row(state, Some(&iso(ITEM_TS))), None), None, "{state}");
         }
+        assert_eq!(claim_rank(&row(ALREADY_SENT, None), Some(ITEM_TS)), Some(CLAIM_UNTIMED_RANK));
     }
 }

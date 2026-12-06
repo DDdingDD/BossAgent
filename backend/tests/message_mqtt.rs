@@ -243,6 +243,34 @@ async fn a_pingreq_before_the_puback_is_answered_and_a_missing_history_entry_is_
 }
 
 #[tokio::test]
+async fn a_truncated_friend_list_without_the_target_releases_instead_of_reporting_no_conversation() {
+    let hit = friend_page(vec![friend("e-j1", BOSS_ID)], false);
+    let unrelated = friend_page(vec![friend("e-other", "B-secret-other")], true);
+    let mut pages = vec![hit];
+    // 执行前同步保留本地会话；MQTT 通道自己再读五页。两次“未找到”都只是未知。
+    pages.extend(vec![unrelated; 10]);
+    let f = setup(vec![(FRIEND_LIST_PATH, pages), (HISTORY_PATH, vec![history(vec![])])], MqttScript::default()).await;
+    let st = f.state();
+    let (pid, job_id) = (f.project_id, f.job_id);
+    let (status, body) = preview(&st, pid, job_id, WriteAction::SendMessage, Some(json!({ "text": TEXT }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = ticket_of(&body);
+    assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
+    let (status, body) = execute(&st, pid, job_id, WriteAction::SendMessage, json!({ "confirmation_id": id, "text": TEXT })).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("PLATFORM_UNAVAILABLE")), "{body}");
+    assert_eq!(body["details"], json!({ "reason": "friend_list_truncated", "pages": 5 }));
+    let rows = attempts(&st, pid).await;
+    assert_eq!(
+        (rows[0].status.as_str(), rows[0].error_code.as_deref(), rows[0].detail_json.clone()),
+        (RELEASED, Some("PLATFORM_UNAVAILABLE"), json!({ "reason": "friend_list_truncated" }))
+    );
+    assert!(conversation(&st, pid, job_id).await.is_some(), "前置同步保留已有的本地会话");
+    assert!(chat_rows(&st, pid, job_id).await.is_empty(), "没有越过 T2，不创建外发行");
+    assert!(setting(&st, KEY_LAST_SEND_TS).await.is_none());
+    assert!(f.mqtt.records().connections.is_empty() && f.mqtt.records().publishes.is_empty());
+}
+
+#[tokio::test]
 async fn failures_before_the_attempt_point_release_without_touching_the_throttle() {
     // ① 预览时平台还有会话，执行时好友列表里已经找不到
     let f = setup(vec![(FRIEND_LIST_PATH, vec![friend_page(vec![friend("e-j1", BOSS_ID)], false)])], MqttScript::default()).await;

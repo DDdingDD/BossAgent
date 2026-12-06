@@ -127,8 +127,8 @@ pub trait DriverOps: Send + Sync {
     /// 结束进程树；`true` 表示结束命令执行成功。
     fn kill(&self, pid: u32) -> BoxFuture<'_, bool>;
 
-    /// pid 对应的镜像名（小写、带扩展名）；进程不存在或查询失败为 `None`。
-    fn image_name(&self, pid: u32) -> BoxFuture<'_, Option<String>>;
+    /// pid 对应的镜像名（小写、带扩展名）；进程不存在为 `Ok(None)`，查询失败必须返回 `Err`，不得混淆。
+    fn image_name(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>, String>>;
 
     /// 探测 `base` 上的 chromedriver。
     fn status(&self, base: &str) -> BoxFuture<'_, Result<DriverStatus, DriverError>>;
@@ -177,8 +177,10 @@ impl DriverOps for SystemOps {
         })
     }
 
-    fn image_name(&self, pid: u32) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async move { tokio::task::spawn_blocking(move || process::image_name(pid)).await.ok().flatten() })
+    fn image_name(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || process::query_image_name(pid)).await.map_err(|e| format!("进程查询任务失败：{e}"))?
+        })
     }
 
     fn status(&self, base: &str) -> BoxFuture<'_, Result<DriverStatus, DriverError>> {
@@ -315,27 +317,80 @@ impl DriverManager {
             inner.error = Some(message.clone());
             AppError::new(ErrorCode::ChromedriverUnavailable, message)
         };
-        // 已登记：本进程拉起的看进程是否还在；外部的重新探测 /status
+        // 已登记：端口变化时先处理旧实例；同端口沿用原有探活。
         if let Some(running) = inner.running.clone() {
-            let probed = match running.pid {
-                Some(pid) => self.alive(pid).await.then_some(running.clone()),
-                // 外部 chromedriver：重新探测 /status（顺带刷新版本号）
-                None => match self.ops.status(&running.base).await {
-                    Ok(status) if status.ready => {
-                        let refreshed = Running { version: status.version, ..running.clone() };
-                        inner.running = Some(refreshed.clone());
-                        Some(refreshed)
+            if running.port != settings.port {
+                if running.owned {
+                    if let Some(pid) = running.pid {
+                        match self.alive(pid).await {
+                            Ok(false) => {}
+                            Err(error) => {
+                                return Err(unavailable(
+                                    inner,
+                                    format!("无法切换到端口 {}：查询旧 ChromeDriver 进程 {pid} 失败：{error}", settings.port),
+                                ));
+                            }
+                            Ok(true) => {
+                                if !self.ops.kill(pid).await {
+                                    return Err(unavailable(
+                                        inner,
+                                        format!("无法切换到端口 {}：结束旧 ChromeDriver 进程 {pid} 失败", settings.port),
+                                    ));
+                                }
+                                let deadline = tokio::time::Instant::now() + KILL_WAIT;
+                                loop {
+                                    match self.alive(pid).await {
+                                        Ok(false) => break,
+                                        Ok(true) if tokio::time::Instant::now() < deadline => tokio::time::sleep(self.limits.poll).await,
+                                        Ok(true) => {
+                                            return Err(unavailable(
+                                                inner,
+                                                format!("无法切换到端口 {}：旧 ChromeDriver 进程 {pid} 仍在运行", settings.port),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            return Err(unavailable(
+                                                inner,
+                                                format!("无法切换到端口 {}：无法确认旧 ChromeDriver 进程 {pid} 已退出：{error}", settings.port),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    _ => None,
-                },
-            };
-            if let Some(running) = probed {
-                return Ok(running);
+                    let _ = std::fs::remove_file(self.home.join(PID_FILE));
+                }
+                // 外部实例只解除登记，绝不结束其进程。
+                inner.running = None;
+            } else {
+                // 本进程拉起的看进程是否还在；外部的重新探测 /status
+                let probed = match running.pid {
+                    Some(pid) => match self.alive(pid).await {
+                        Ok(true) => Some(running.clone()),
+                        Ok(false) => None,
+                        Err(error) => {
+                            return Err(unavailable(inner, format!("查询 ChromeDriver 进程 {pid} 失败：{error}")));
+                        }
+                    },
+                    // 外部 chromedriver：重新探测 /status（顺带刷新版本号）
+                    None => match self.ops.status(&running.base).await {
+                        Ok(status) if status.ready => {
+                            let refreshed = Running { version: status.version, ..running.clone() };
+                            inner.running = Some(refreshed.clone());
+                            Some(refreshed)
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(running) = probed {
+                    return Ok(running);
+                }
+                if running.owned {
+                    let _ = std::fs::remove_file(self.home.join(PID_FILE));
+                }
+                inner.running = None;
             }
-            if running.owned {
-                let _ = std::fs::remove_file(self.home.join(PID_FILE));
-            }
-            inner.running = None;
         }
 
         let port = settings.port;
@@ -393,8 +448,15 @@ impl DriverManager {
                 tracing::info!(pid, port, version = ?running.version, "chromedriver started");
                 return Ok(running);
             }
-            if !self.alive(pid).await {
-                return Err(unavailable(inner, format!("ChromeDriver 启动后即退出，详见 {}", log.display())));
+            match self.alive(pid).await {
+                Ok(true) => {}
+                Ok(false) => return Err(unavailable(inner, format!("ChromeDriver 启动后即退出，详见 {}", log.display()))),
+                Err(error) => {
+                    if !self.ops.kill(pid).await {
+                        tracing::warn!(pid, "chromedriver process query failed and cleanup taskkill failed");
+                    }
+                    return Err(unavailable(inner, format!("查询新启动的 ChromeDriver 进程 {pid} 失败：{error}")));
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 if !self.ops.kill(pid).await {
@@ -413,8 +475,8 @@ impl DriverManager {
         }
     }
 
-    async fn alive(&self, pid: u32) -> bool {
-        self.ops.image_name(pid).await.is_some_and(|image| image.eq_ignore_ascii_case(DRIVER_IMAGE))
+    async fn alive(&self, pid: u32) -> Result<bool, String> {
+        Ok(self.ops.image_name(pid).await?.is_some_and(|image| image.eq_ignore_ascii_case(DRIVER_IMAGE)))
     }
 
     /// 启动对账：上次进程遗留的 pid 文件 → 核对镜像名是 chromedriver.exe 才结束（ARCH §12.5）；pid 文件总是移除。
@@ -445,7 +507,7 @@ impl DriverManager {
 
     /// 结束遗留的 chromedriver：进程已不在 → `Ok(false)`；是别的程序 → `Err`（不动它）。
     async fn kill_stale(&self, pid: u32) -> Result<bool, String> {
-        let Some(image) = self.ops.image_name(pid).await else {
+        let Some(image) = self.ops.image_name(pid).await? else {
             return Ok(false);
         };
         if !image.eq_ignore_ascii_case(DRIVER_IMAGE) {
@@ -468,7 +530,7 @@ impl DriverManager {
             return None;
         }
         let deadline = tokio::time::Instant::now() + KILL_WAIT;
-        while self.alive(pid).await && tokio::time::Instant::now() < deadline {
+        while matches!(self.alive(pid).await, Ok(true)) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(self.limits.poll).await;
         }
         tracing::info!(pid, "chromedriver stopped");
@@ -509,6 +571,10 @@ mod tests {
     struct FakeState {
         commands: Vec<DriverCommand>,
         killed: Vec<u32>,
+        /// `true`：结束命令失败，且假进程保持存活。
+        kill_fails: bool,
+        /// `true`：镜像名查询失败；进程仍保留在 `images` 中。
+        image_query_fails: bool,
         /// 仍「存活」的 pid → 镜像名（kill 后移除）。
         images: HashMap<u32, String>,
         next_pid: u32,
@@ -526,6 +592,8 @@ mod tests {
             Self {
                 commands: Vec::new(),
                 killed: Vec::new(),
+                kill_fails: false,
+                image_query_fails: false,
                 images: HashMap::new(),
                 next_pid: 0,
                 statuses: 0,
@@ -555,12 +623,21 @@ mod tests {
             Box::pin(async move {
                 let mut state = self.0.lock().unwrap();
                 state.killed.push(pid);
+                if state.kill_fails {
+                    return false;
+                }
                 state.images.remove(&pid).is_some()
             })
         }
 
-        fn image_name(&self, pid: u32) -> BoxFuture<'_, Option<String>> {
-            Box::pin(async move { self.0.lock().unwrap().images.get(&pid).cloned() })
+        fn image_name(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>, String>> {
+            Box::pin(async move {
+                let state = self.0.lock().unwrap();
+                if state.image_query_fails {
+                    return Err("模拟 tasklist 查询失败".to_owned());
+                }
+                Ok(state.images.get(&pid).cloned())
+            })
         }
 
         fn status(&self, _base: &str) -> BoxFuture<'_, Result<DriverStatus, DriverError>> {
@@ -690,6 +767,102 @@ mod tests {
         assert_eq!(restarted.pid, Some(4243));
         assert_eq!(std::fs::read_to_string(dir.path().join(PID_FILE)).unwrap(), "4243");
         assert_eq!(fake(&ops).commands.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ensure_started_port_change_restarts_owned_driver() {
+        let (dir, mut settings) = home_with_driver();
+        let ops = Arc::new(FakeOps::default());
+        let manager = DriverManager::new(dir.path().to_path_buf(), ops.clone()).with_limits(fast());
+        let original = manager.ensure_started(&settings).await.unwrap();
+
+        settings.port = 9517;
+        let switched = manager.ensure_started(&settings).await.unwrap();
+        assert_eq!(switched.pid, Some(4243));
+        assert_eq!((switched.port, switched.base.as_str(), switched.owned), (9517, "http://127.0.0.1:9517", true));
+        assert_eq!(std::fs::read_to_string(dir.path().join(PID_FILE)).unwrap(), "4243");
+        let state = fake(&ops);
+        assert_eq!(state.killed, [original.pid.unwrap()]);
+        assert_eq!(state.commands.len(), 2);
+        assert_eq!(state.commands[1].args, ["--port=9517", "--allowed-ips=127.0.0.1"]);
+        assert!(!state.images.contains_key(&original.pid.unwrap()));
+        assert!(state.images.contains_key(&switched.pid.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn ensure_started_port_change_never_kills_external_driver() {
+        let (dir, mut settings) = home_with_driver();
+        let ops = Arc::new(FakeOps::default());
+        fake(&ops).external_ready = true;
+        let manager = DriverManager::new(dir.path().to_path_buf(), ops.clone()).with_limits(fast());
+        let original = manager.ensure_started(&settings).await.unwrap();
+        assert!(!original.owned);
+
+        settings.port = 9517;
+        let switched = manager.ensure_started(&settings).await.unwrap();
+        assert_eq!((switched.pid, switched.port, switched.owned), (None, 9517, false));
+        let state = fake(&ops);
+        assert!(state.killed.is_empty());
+        assert!(state.commands.is_empty());
+        assert!(!dir.path().join(PID_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_started_port_change_preserves_owned_driver_when_kill_fails() {
+        let (dir, mut settings) = home_with_driver();
+        let ops = Arc::new(FakeOps::default());
+        let manager = DriverManager::new(dir.path().to_path_buf(), ops.clone()).with_limits(fast());
+        let original = manager.ensure_started(&settings).await.unwrap();
+        fake(&ops).kill_fails = true;
+
+        settings.port = 9517;
+        let err = manager.ensure_started(&settings).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ChromedriverUnavailable);
+        assert!(err.message.contains("结束旧 ChromeDriver"), "{}", err.message);
+        assert!(manager.health().await.running);
+        assert_eq!(manager.health().await.port, Some(original.port));
+        assert_eq!(manager.health().await.pid, original.pid);
+        assert_eq!(std::fs::read_to_string(dir.path().join(PID_FILE)).unwrap(), "4242");
+        let state = fake(&ops);
+        assert_eq!(state.killed, [original.pid.unwrap()]);
+        assert_eq!(state.commands.len(), 1, "旧实例未结束时不得启动新实例");
+        assert!(state.images.contains_key(&original.pid.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn ensure_started_port_change_preserves_owned_driver_when_process_query_fails() {
+        let (dir, mut settings) = home_with_driver();
+        let ops = Arc::new(FakeOps::default());
+        let manager = DriverManager::new(dir.path().to_path_buf(), ops.clone()).with_limits(fast());
+        let original = manager.ensure_started(&settings).await.unwrap();
+        fake(&ops).image_query_fails = true;
+
+        settings.port = 9517;
+        let err = manager.ensure_started(&settings).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ChromedriverUnavailable);
+        assert!(err.message.contains("查询旧 ChromeDriver 进程"), "{}", err.message);
+        assert_eq!(manager.health().await.pid, original.pid);
+        assert_eq!(manager.health().await.port, Some(original.port));
+        assert_eq!(std::fs::read_to_string(dir.path().join(PID_FILE)).unwrap(), "4242");
+        let state = fake(&ops);
+        assert!(state.killed.is_empty(), "查询状态未知时不得盲目结束或丢弃进程");
+        assert_eq!(state.commands.len(), 1, "查询失败时不得启动新实例");
+        assert!(state.images.contains_key(&original.pid.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn ensure_started_same_port_reuses_live_owned_driver() {
+        let (dir, settings) = home_with_driver();
+        let ops = Arc::new(FakeOps::default());
+        let manager = DriverManager::new(dir.path().to_path_buf(), ops.clone()).with_limits(fast());
+        let original = manager.ensure_started(&settings).await.unwrap();
+
+        let reused = manager.ensure_started(&settings).await.unwrap();
+        assert_eq!(reused, original);
+        assert_eq!(std::fs::read_to_string(dir.path().join(PID_FILE)).unwrap(), "4242");
+        let state = fake(&ops);
+        assert!(state.killed.is_empty());
+        assert_eq!(state.commands.len(), 1);
     }
 
     #[tokio::test]

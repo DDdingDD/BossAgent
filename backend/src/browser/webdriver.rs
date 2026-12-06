@@ -3,8 +3,9 @@
 //! - 只连回环地址（`127.0.0.1` / `localhost` / `::1`）；新会话的 `goog:chromeOptions` **只带** `debuggerAddress`，
 //!   即附加到已登记的 Chrome 实例，绝不用它启动新的 Chrome；
 //! - 新会话设置一次超时与窗口尺寸（1440×900），不做 UA / 设备仿真；
-//! - 点击走 W3C Actions（pointerMove → pointerDown → pointerUp），按下抬起之间与两次点击之间带人化间隔；
-//!   Actions 失败时回退 DOM `click()`（调用方审计 `fallback_click=true`）；
+//! - 点击前先严格分类目标的存在 / 可见 / 视口 / 遮挡与坐标，缺字段即拒绝；不安全目标不发 Actions、不做 DOM 点击；
+//! - 安全目标点击走 W3C Actions（pointerMove → pointerDown → pointerUp），按下抬起之间与两次点击之间带人化间隔；
+//!   仅 Actions 被 chromedriver 明确拒绝时回退 DOM `click()`（调用方审计 `fallback_click=true`）；
 //! - [`Session`] `Drop` 时发 `DELETE /session/{id}`；
 //! - 错误只保留 chromedriver 的 `error` 码与截断后的 `message`，不记录响应体、页面内容或 Cookie。
 
@@ -254,11 +255,62 @@ impl WebDriver {
     }
 }
 
-/// 一次点击的结果；`fallback = true` 表示 Actions 失败后回退了 DOM `click()`（审计记 `fallback_click`）。
+/// `click_center` 的共用安全分类。只有所有必需字段齐全且明确安全时才允许点击。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClickPoint {
+    how: Option<String>,
+    x: Option<i64>,
+    y: Option<i64>,
+    reason: Option<&'static str>,
+}
+
+impl ClickPoint {
+    pub(crate) fn is_safe(&self) -> bool {
+        self.reason.is_none()
+    }
+}
+
+/// 把脚本结果分类为安全坐标或固定失败原因；必需字段缺失 / 类型不对一律不可读，不按安全处理。
+pub(crate) fn classify_click_center(center: &Value) -> ClickPoint {
+    let x = center.get("x").and_then(Value::as_i64);
+    let y = center.get("y").and_then(Value::as_i64);
+    let flag = |field: &str| center.get(field).and_then(Value::as_bool);
+    let reason = match flag("found") {
+        Some(false) => Some("target_not_found"),
+        None => Some("target_state_unreadable"),
+        Some(true) => match flag("visible") {
+            Some(false) => Some("target_not_visible"),
+            None => Some("target_state_unreadable"),
+            Some(true) => match flag("inViewport") {
+                Some(false) => Some("target_outside_viewport"),
+                None => Some("target_state_unreadable"),
+                Some(true) => match flag("occluded") {
+                    Some(true) => Some("target_occluded"),
+                    None => Some("target_state_unreadable"),
+                    Some(false) if x.is_none_or(|x| x < 0) || y.is_none_or(|y| y < 0) => {
+                        Some("invalid_coordinates")
+                    }
+                    Some(false) => None,
+                },
+            },
+        },
+    };
+    ClickPoint {
+        how: center.get("how").and_then(Value::as_str).map(str::to_owned),
+        x,
+        y,
+        reason,
+    }
+}
+
+/// 一次点击的结果；`fallback = true` 表示安全目标上的 Actions 明确失败后回退了 DOM `click()`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClickOutcome {
     pub clicked: bool,
     pub fallback: bool,
+    /// 目标不安全 / 状态不可读时的固定原因；安全目标上没有此字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// `click_center` 报告的定位方式（`encryptJobId` / `selector` / `text`）。
     pub how: Option<String>,
     pub x: Option<i64>,
@@ -386,19 +438,25 @@ impl Session {
         Ok(())
     }
 
-    /// 先查目标中心坐标再做 Actions 点击；目标没有坐标 → `clicked = false`，
-    /// Actions 被 chromedriver 明确拒绝 → 回退 DOM `click()`（`fallback = true`）。
+    /// 先按共用分类检查目标与中心坐标，再做 Actions 点击；任何不安全 / 缺字段结果都不发 Actions，也不回退 DOM。
+    /// 仅安全目标上的 Actions 被 chromedriver 明确拒绝时，才回退 DOM `click()`（`fallback = true`）。
     pub async fn click(&self, target: &Value) -> Result<ClickOutcome, DriverError> {
         let center = self.execute_sync(scripts::CLICK_CENTER, std::slice::from_ref(target)).await?;
+        let point = classify_click_center(&center);
+        let safe = point.is_safe();
         let outcome = ClickOutcome {
             clicked: false,
             fallback: false,
-            how: center.get("how").and_then(Value::as_str).map(str::to_owned),
-            x: center.get("x").and_then(Value::as_i64),
-            y: center.get("y").and_then(Value::as_i64),
+            reason: point.reason.map(str::to_owned),
+            how: point.how,
+            x: point.x,
+            y: point.y,
         };
-        let (Some(x), Some(y)) = (outcome.x, outcome.y) else {
+        if !safe {
             return Ok(outcome);
+        }
+        let (Some(x), Some(y)) = (outcome.x, outcome.y) else {
+            unreachable!("安全分类保证坐标存在");
         };
         match self.click_at(x, y).await {
             Ok(()) => Ok(ClickOutcome { clicked: true, ..outcome }),
@@ -683,6 +741,79 @@ mod tests {
         assert_eq!(requests[0].1["args"], json!([5, "x"]));
     }
 
+    #[test]
+    fn click_center_classification_requires_a_complete_safe_snapshot() {
+        let safe = classify_click_center(&json!({
+            "found": true, "visible": true, "inViewport": true, "occluded": false,
+            "x": 0, "y": 0, "how": "selector"
+        }));
+        assert!(safe.is_safe());
+        assert_eq!((safe.x, safe.y, safe.reason), (Some(0), Some(0), None));
+
+        for (value, reason) in [
+            (json!({}), "target_state_unreadable"),
+            (json!({ "found": null }), "target_state_unreadable"),
+            (json!({ "found": false }), "target_not_found"),
+            (json!({ "found": true }), "target_state_unreadable"),
+            (json!({ "found": true, "visible": false }), "target_not_visible"),
+            (json!({ "found": true, "visible": true, "inViewport": false }), "target_outside_viewport"),
+            (json!({ "found": true, "visible": true, "inViewport": true, "occluded": true }), "target_occluded"),
+            (
+                json!({ "found": true, "visible": true, "inViewport": true, "occluded": false, "x": -1, "y": 2 }),
+                "invalid_coordinates",
+            ),
+            (
+                json!({ "found": true, "visible": true, "inViewport": true, "occluded": false, "x": 1 }),
+                "invalid_coordinates",
+            ),
+        ] {
+            let point = classify_click_center(&value);
+            assert!(!point.is_safe(), "{value}");
+            assert_eq!(point.reason, Some(reason), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsafe_click_centers_emit_zero_actions_and_zero_dom_clicks() {
+        let mock = Arc::new(Mock::default());
+        let cases = [
+            (json!({ "found": false }), "target_not_found"),
+            (
+                json!({ "found": true, "visible": false, "inViewport": true, "occluded": false, "x": 1, "y": 2 }),
+                "target_not_visible",
+            ),
+            (
+                json!({ "found": true, "visible": true, "inViewport": false, "occluded": false, "x": 1, "y": 2 }),
+                "target_outside_viewport",
+            ),
+            (
+                json!({ "found": true, "visible": true, "inViewport": true, "occluded": true, "x": 1, "y": 2 }),
+                "target_occluded",
+            ),
+            (json!({ "found": true, "visible": true, "inViewport": true, "x": 1, "y": 2 }), "target_state_unreadable"),
+            (
+                json!({ "found": true, "visible": true, "inViewport": true, "occluded": false, "x": 1, "y": null }),
+                "invalid_coordinates",
+            ),
+        ];
+        for (value, _) in &cases {
+            script(&mock, "click_center", ScriptedReply::Status(StatusCode::OK, json!({ "value": value })));
+        }
+        let session = session(mock.clone()).await;
+        for (value, reason) in &cases {
+            let outcome = session.click(&json!({ "selector": "[data-bossagent-chat=\"1\"]" })).await.unwrap();
+            assert!(!outcome.clicked && !outcome.fallback, "{value}");
+            assert_eq!(outcome.reason.as_deref(), Some(*reason), "{value}");
+        }
+        drop(session);
+
+        let requests = mock.requests.lock().unwrap();
+        assert!(!requests.iter().any(|(kind, _)| kind == "actions"));
+        assert!(!requests.iter().any(|(kind, body)| {
+            kind == "sync" && body["script"].as_str().is_some_and(|s| s.starts_with("/*bossagent:dom_click*/"))
+        }));
+    }
+
     #[tokio::test]
     async fn click_uses_actions_then_dom_fallback_only_on_driver_failure() {
         let mock = Arc::new(Mock::default());
@@ -692,10 +823,18 @@ mod tests {
                 "click_center",
                 ScriptedReply::Status(
                     StatusCode::OK,
-                    json!({ "value": { "x": 120, "y": 300, "how": "encryptJobId" } }),
+                    json!({ "value": { "found": true, "visible": true, "inViewport": true, "occluded": false, "x": 120, "y": 300, "how": "encryptJobId" } }),
                 ),
             );
         }
+        script(
+            &mock,
+            "click_center",
+            ScriptedReply::Status(
+                StatusCode::OK,
+                json!({ "value": { "found": true, "visible": true, "inViewport": true, "occluded": false, "x": null, "y": 300, "how": "selector" } }),
+            ),
+        );
         script(
             &mock,
             "actions",
@@ -716,6 +855,7 @@ mod tests {
             ClickOutcome {
                 clicked: true,
                 fallback: true,
+                reason: None,
                 how: Some("encryptJobId".to_owned()),
                 x: Some(120),
                 y: Some(300)
@@ -729,6 +869,7 @@ mod tests {
             ClickOutcome {
                 clicked: true,
                 fallback: false,
+                reason: None,
                 how: Some("encryptJobId".to_owned()),
                 x: Some(120),
                 y: Some(300)
@@ -736,9 +877,19 @@ mod tests {
         );
         assert!(started.elapsed() >= Duration::from_millis(300));
 
-        // 目标没有坐标 → 不点、不回退
+        // 安全字段齐全但坐标缺失 → 不点、不回退，原因随结果传播
         let outcome = session.click(&target).await.unwrap();
-        assert_eq!(outcome, ClickOutcome { clicked: false, fallback: false, how: None, x: None, y: None });
+        assert_eq!(
+            outcome,
+            ClickOutcome {
+                clicked: false,
+                fallback: false,
+                reason: Some("invalid_coordinates".to_owned()),
+                how: Some("selector".to_owned()),
+                x: None,
+                y: Some(300)
+            }
+        );
         drop(session);
 
         let requests = mock.requests.lock().unwrap();

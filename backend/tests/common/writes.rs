@@ -96,7 +96,7 @@ async fn setup_inner(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScript, 
     state.executor = executor_for(&mqtt, executor_wait, mqtt_wait);
     let driver = if page {
         let driver = WebDriverMock::start().await;
-        state.driver = driver.manager().into();
+        driver.install(&mut state);
         Some(driver)
     } else {
         None

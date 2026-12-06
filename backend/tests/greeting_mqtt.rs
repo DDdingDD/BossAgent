@@ -145,6 +145,41 @@ async fn a_job_without_an_hr_platform_id_cannot_be_greeted_over_mqtt() {
 }
 
 #[tokio::test]
+async fn a_truncated_friend_list_is_unknown_but_a_friend_found_in_it_still_counts() {
+    // 五页读完仍有更多，且目标不在已读部分：未知，不得当成“从未招呼”而 PUBLISH。
+    let unrelated = friend_page(vec![friend("e-other", "B-secret-other")], true);
+    let f = setup(vec![(FRIEND_LIST_PATH, vec![unrelated; 5])], MqttScript::default()).await;
+    let st = f.state();
+    let (pid, job_id) = (f.project_id, f.job_id);
+    let (status, body) = preview(&st, pid, job_id, WriteAction::SendGreeting, Some(json!({ "channel": "mqtt" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = ticket_of(&body);
+    assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
+    let (status, body) = execute(&st, pid, job_id, WriteAction::SendGreeting, json!({ "confirmation_id": id, "channel": "mqtt" })).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("PLATFORM_UNAVAILABLE")), "{body}");
+    assert_eq!(body["details"], json!({ "reason": "friend_list_truncated", "pages": 5 }));
+    let rows = attempts(&st, pid).await;
+    assert_eq!(
+        (rows[0].status.as_str(), rows[0].error_code.as_deref(), rows[0].detail_json.clone()),
+        (RELEASED, Some("PLATFORM_UNAVAILABLE"), json!({ "reason": "friend_list_truncated" }))
+    );
+    assert!(f.mqtt.records().connections.is_empty() && f.mqtt.records().publishes.is_empty(), "截断未命中：零 MQTT 写入");
+    assert!(setting(&st, KEY_LAST_SEND_TS).await.is_none());
+    assert!(setting(&st, &greeting_count_key()).await.is_none());
+    drop(f);
+
+    // 发布前确认不是好友；发布后的核验列表虽仍被截断，但目标已在已读部分，可以确定招呼成功。
+    let mut pages = vec![friend_page(vec![], false)];
+    pages.extend(vec![friend_page(vec![friend("e-other", "B-secret-other")], true); 4]);
+    pages.push(friend_page(vec![friend("e-j1", BOSS_ID)], true));
+    let f = setup(vec![(FRIEND_LIST_PATH, pages)], MqttScript::default()).await;
+    let st = f.state();
+    let body = run(&st, f.project_id, f.job_id, WriteAction::SendGreeting, json!({ "channel": "mqtt" })).await;
+    assert_eq!(body["data"]["status"], json!("greeting_verified"), "{body}");
+    assert_eq!(f.mqtt.records().publishes.len(), 1);
+}
+
+#[tokio::test]
 async fn friend_list_verification_failures_are_unverified_and_never_trip_the_breaker() {
     // ① 核验时好友列表被平台拒绝
     let f = setup(vec![(FRIEND_LIST_PATH, vec![friend_page(vec![], false), json!({ "code": 37 })])], MqttScript::default()).await;

@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::conversations::{self, HISTORY_LIMIT, MAX_MESSAGES};
 use crate::error::{AppError, ErrorCode};
+use crate::mcp::confirm::TicketOrigin;
 use crate::mcp::context::McpScope;
 use crate::mcp::envelope;
 use crate::messaging::execute::execute;
@@ -221,7 +222,7 @@ impl super::BossAgentMcp {
         confirmation_id: &str,
     ) -> Result<CallToolResult, CallToolResult> {
         if confirmation_id.trim().is_empty() {
-            return match preview(&self.state, project_id, &args).await {
+            return match preview(&self.state, project_id, &args, TicketOrigin::Agent).await {
                 Err(e) => Ok(envelope::err(&e)),
                 Ok(PreviewOutcome::Ticket(issued)) => Ok(envelope::confirmation_required(&issued.ticket, OffsetDateTime::now_utc())),
                 Ok(PreviewOutcome::Done(outcome)) => envelope::ok_view(*outcome),

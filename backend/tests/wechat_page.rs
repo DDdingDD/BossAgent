@@ -68,7 +68,7 @@ fn page_state(url: &str) -> Value {
 /// `read_exchange_state` 的完整返回值；缺省：没有交换卡片、「换微信」可点、标记打在命中元素上。
 fn exchange_state(fields: Value) -> Value {
     let mut value = json!({
-        "cards": 0, "selectorCards": 0, "textCards": 0, "cardCandidates": { ".exchange-card": 0 },
+        "cards": 0, "cardsReadable": true, "selectorCards": 0, "textCards": 0, "cardCandidates": { ".exchange-card": 0 },
         "button_present": true, "button_enabled": true, "button_text": "换微信", "button_selector": ".btn-wechat",
         "button_by_text": false, "buttonCandidates": { ".btn-wechat": 1 },
         "clickSelector": EXCHANGE_BUTTON, "tooltip": false, "messageItems": 20, "scopeSelector": ".chat-conversation",
@@ -146,6 +146,8 @@ async fn a_page_exchange_clicks_the_button_confirms_the_popup_and_verifies_throu
     let (pid, job_id) = (f.project_id, f.job_id);
     let mut task_rx = st.task_events.subscribe();
     let mut agent_rx = st.bus.subscribe();
+    // 普通消息文本只诊断、不计权威卡片：即使 textCards=2 也必须继续本次点击；点后才由结构卡片 0 → 1 核验。
+    f.driver().override_reply("read_exchange_state", Reply::Value(exchange_state(json!({ "textCards": 2 }))));
     // 点「换微信」之后弹出确认弹层；再读时会话里多了一张交换卡片
     f.driver().override_reply("detect_exchange_confirm#2", Reply::Value(json!({ "present": true, "selector": EXCHANGE_CONFIRM, "candidates": { ".dialog-wrap": 1 } })));
     f.driver().override_reply("read_exchange_state#2", Reply::Value(exchange_state(json!({ "cards": 1, "selectorCards": 1, "cardCandidates": { ".exchange-card": 1 } }))));
@@ -283,7 +285,7 @@ async fn existing_exchange_cards_short_circuit_before_the_attempt_point() {
     let mut task_rx = st.task_events.subscribe();
     let mut agent_rx = st.bus.subscribe();
     // 会话里已有两张交换卡片，按钮已不在（AC-10-24：卡片数 > 0 即已换过，不看按钮）
-    f.driver().override_reply("read_exchange_state", Reply::Value(exchange_state(json!({ "cards": 2, "button_present": false, "button_enabled": false, "clickSelector": null }))));
+    f.driver().override_reply("read_exchange_state", Reply::Value(exchange_state(json!({ "cards": 2, "selectorCards": 2, "button_present": false, "button_enabled": false, "clickSelector": null }))));
 
     let (status, body) = exchange(&st, pid, job_id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -359,12 +361,21 @@ async fn page_failures_before_the_attempt_point_release_without_clicking_or_trip
     // 末两列：会话列表项的真实点击次数、「换微信」被 click_center 定位的次数（每次真实点击前各有一次定位；定位 ≠ 点击）
     for (name, reply, reason, list_clicks, exchange_locates) in [
         ("read_exchange_state", Reply::Value(exchange_state(json!({ "cards": "many" }))), "exchange_state_unreadable", 1usize, 0usize),
+        (
+            "read_exchange_state",
+            Reply::Value(exchange_state(json!({ "cards": null, "cardsReadable": false, "scopeSelector": null }))),
+            "exchange_state_unreadable",
+            1,
+            0,
+        ),
         ("read_exchange_state", Reply::Value(exchange_state(json!({ "button_present": false }))), "exchange_button_missing", 1, 0),
         ("read_exchange_state", Reply::Value(exchange_state(json!({ "clickSelector": null }))), "exchange_button_no_locator", 1, 0),
         // 点击之前页面上已经有未处理的弹层：不知道「确定」会确认什么，不点
         ("detect_exchange_confirm", Reply::Value(json!({ "present": true, "selector": null, "candidates": { ".dialog-wrap": 1 } })), "exchange_popup_unexpected", 1, 0),
         // 点前确认按钮有可点击的坐标（只干扰「换微信」那一次 click_center，不碰会话列表项）：定位到了，但没有坐标 → 不点
         ("click_center#[data-bossagent-exchange", Reply::Value(json!({ "found": false, "x": null, "y": null })), "exchange_button_not_clickable", 1, 1),
+        // 有坐标但 visible / inViewport / occluded 任一缺失同样 fail closed，不能凭坐标点击。
+        ("click_center#[data-bossagent-exchange", Reply::Value(json!({ "found": true, "x": 400, "y": 300 })), "exchange_button_not_clickable", 1, 1),
         ("open_chat_page", Reply::Value(item_state(json!({ "aligned": false, "how": "", "timeout": true, "itemText": "" }))), "chat_item_not_found", 0, 0),
         ("open_chat_page#2", Reply::Value(item_state(json!({ "selectedJobTitle": "Java 开发工程师" }))), "chat_header_misaligned", 1, 0),
     ] {
@@ -576,13 +587,44 @@ async fn a_click_that_never_left_is_unverified_without_waiting_for_cards() {
     let row = the_attempt(&st, pid).await;
     assert_eq!(
         (row.status.as_str(), row.result.as_deref(), row.attempt_point.as_deref(), row.detail_json.clone()),
-        (NEEDS_REVIEW, Some(RESULT_UNVERIFIED), Some("exchange_click"), json!({ "click": "not_performed", "reason": "exchange_button_not_clickable" }))
+        (NEEDS_REVIEW, Some(RESULT_UNVERIFIED), Some("exchange_click"), json!({ "click": "not_performed", "reason": "target_not_found" }))
     );
     assert_eq!(wechat_state(&st, pid, job_id).await, (UNVERIFIED.to_owned(), false));
     let records = f.driver().records();
     assert_eq!(records.actions, 1, "只有会话列表项真的点了");
     assert_eq!(count(&records, "read_exchange_state"), 1, "点击没有发出就不等卡片");
     assert_eq!((records.deletes, st.browser_lock.holder().is_none()), (1, true));
+    assert!(no_breaker(&st).await);
+}
+
+#[tokio::test]
+async fn an_unreadable_chat_scope_after_the_click_is_unverified_without_retry() {
+    let f = setup_page(scripts(2), MqttScript::default()).await;
+    let st = f.state();
+    let (pid, job_id) = (f.project_id, f.job_id);
+    // T2 后读不到可靠聊天区域：不能把 document 零命中当作 0，也不能再等 / 再点；保守转入待核对。
+    f.driver().override_reply(
+        "read_exchange_state#2",
+        Reply::Value(exchange_state(json!({ "cards": null, "cardsReadable": false, "scopeSelector": null }))),
+    );
+
+    let (status, body) = exchange(&st, pid, job_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["status"], json!("unverified"));
+    let row = the_attempt(&st, pid).await;
+    assert_eq!(
+        (row.status.as_str(), row.result.as_deref(), row.attempt_point.as_deref(), row.detail_json.clone()),
+        (
+            NEEDS_REVIEW,
+            Some(RESULT_UNVERIFIED),
+            Some("exchange_click"),
+            json!({ "verify": "exchange_state_failed", "error": "PLATFORM_UNAVAILABLE", "fallback_click": false, "dialog": "none" })
+        )
+    );
+    assert_eq!(wechat_state(&st, pid, job_id).await, (UNVERIFIED.to_owned(), false));
+    let records = f.driver().records();
+    assert_eq!((records.actions, records.deletes), (2, 1), "会话项与「换微信」各点一次，之后不重试");
+    assert_eq!(count(&records, "read_exchange_state"), 2);
     assert!(no_breaker(&st).await);
 }
 

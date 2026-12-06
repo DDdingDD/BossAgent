@@ -14,9 +14,9 @@ import { readyFailureReason, waitForReady, type ReadyWaitFailure, type Translate
 import { isPinnedRejected, jobLabel, withPinnedLine, type PinnedJob } from '../chat/pinned';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
-import { isPlatformWriteAction, ticketChannel, uiWriteArgsFromTicket, writeErrorText, writeExecuteBody, writePathAction, type UiWriteArgs } from '../messaging/write';
+import { isPlatformWriteAction, ticketChannel, ticketOrigin, uiWriteArgsFromPreview, uiWriteArgsFromTicket, writeErrorText, writeExecuteBody, writePathAction, type UiWriteArgs } from '../messaging/write';
 import type { SavedSuggestion } from '../resumes/suggestions';
-import type { Ticket, WriteAction, WriteOutcome } from '../types';
+import type { Ticket, WriteOutcome } from '../types';
 import { ChatInput } from '../components/ChatInput';
 import { ConfirmationCard } from '../components/ConfirmationCard';
 import { MessageList } from '../components/MessageList';
@@ -168,8 +168,8 @@ export function Chat({
   };
 
   const translate: TranslateFn = (key, options) => t(key, options);
-  /** 界面发起的平台写票据：批准后直接执行（重传与预览一致的参数），结论交给顶部横幅；票据随 consumed 事件从列表消失。 */
-  const isUiWrite = (ticket: Ticket) => uiWriteTickets[ticket.id] !== undefined;
+  /** 界面发起的平台写票据：origin 决定路径，内存 Map 只缓存执行参数；刷新后从票据 preview 补回。 */
+  const isUiWrite = (ticket: Ticket) => ticketOrigin(ticket) === 'ui';
   const executeUiWrite = async (ticket: Ticket) => {
     const args = uiWriteTickets[ticket.id] ?? uiWriteArgsFromTicket(ticket);
     const path = writePathAction(ticket.action);
@@ -218,7 +218,8 @@ export function Chat({
       onWriteOutcome(result.outcome);
       return;
     }
-    onRegisterUiWrite(result.confirmation_id, { action: ticket.action as WriteAction, jobId: ticket.job_id, channel: result.preview.channel, text });
+    const args = uiWriteArgsFromPreview(ticket.action, ticket.job_id, result.preview);
+    if (args) onRegisterUiWrite(result.confirmation_id, args);
     onNotice(t('chat.writeRepreviewed'));
   };
 

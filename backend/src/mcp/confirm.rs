@@ -23,6 +23,21 @@ pub const REASON_SUPERSEDED: &str = "superseded";
 pub const REASON_USER: &str = "user_rejected";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketOrigin {
+    Ui,
+    Agent,
+}
+
+impl TicketOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TicketOrigin::Ui => "ui",
+            TicketOrigin::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketStatus {
     Pending,
     Approved,
@@ -47,6 +62,8 @@ pub struct Ticket {
     pub action: String,
     pub project_id: i64,
     pub job_id: Option<i64>,
+    /// 发起预览的入口；消费时与执行入口必须一致。
+    pub origin: TicketOrigin,
     pub status: TicketStatus,
     /// `SHA-256(canonical_json({action, project_id, params}))`。
     pub fingerprint: String,
@@ -77,6 +94,7 @@ impl Ticket {
             "action": self.action,
             "project_id": self.project_id,
             "job_id": self.job_id,
+            "origin": self.origin.as_str(),
             "status": self.status.as_str(),
             "fingerprint": self.fingerprint,
             "reject_reason": self.reject_reason,
@@ -106,7 +124,7 @@ impl ConfirmationStore {
         fingerprint(&json!({ "action": action, "project_id": project_id, "params": params }))
     }
 
-    /// 创建 `pending` 票据；同键旧 `pending / approved` 票据在同一临界区内被取代。
+    /// 创建 `pending` 票据；通用 MCP 写默认来自 Agent。
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &self,
@@ -117,12 +135,28 @@ impl ConfirmationStore {
         preview: Value,
         text: Option<&str>,
     ) -> Issued {
+        self.issue_with_origin(action, project_id, job_id, params, preview, text, TicketOrigin::Agent)
+    }
+
+    /// 创建带入口来源的 `pending` 票据；同键旧 `pending / approved` 票据在同一临界区内被取代。
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_origin(
+        &self,
+        action: &str,
+        project_id: i64,
+        job_id: Option<i64>,
+        params: &Value,
+        preview: Value,
+        text: Option<&str>,
+        origin: TicketOrigin,
+    ) -> Issued {
         let now = OffsetDateTime::now_utc();
         let ticket = Ticket {
             id: Uuid::new_v4(),
             action: action.to_owned(),
             project_id,
             job_id,
+            origin,
             status: TicketStatus::Pending,
             fingerprint: Self::fingerprint_of(action, project_id, params),
             reject_reason: None,
@@ -207,6 +241,9 @@ impl ConfirmationStore {
         let t = tickets
             .get_mut(&id)
             .ok_or_else(|| gone("确认票据不存在或已随重启丢失，请重新发起"))?;
+        if t.origin != TicketOrigin::Agent {
+            return Err(origin_mismatch());
+        }
         if t.project_id != project_id || scope.project_id != Some(project_id) {
             return Err(AppError::confirmation(
                 ErrorCode::ConfirmationMismatch,
@@ -223,6 +260,9 @@ impl ConfirmationStore {
         let t = tickets
             .get_mut(&id)
             .ok_or_else(|| gone("确认票据不存在或已随重启丢失，请重新发起"))?;
+        if t.origin != TicketOrigin::Ui {
+            return Err(origin_mismatch());
+        }
         if t.project_id != project_id {
             return Err(AppError::confirmation(
                 ErrorCode::ConfirmationMismatch,
@@ -305,6 +345,11 @@ impl ConfirmationStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn origin_mismatch() -> AppError {
+    AppError::confirmation(ErrorCode::ConfirmationMismatch, "确认票据来源与执行入口不匹配，请从原入口重新预览")
+        .with_details(json!({ "reason": "origin_mismatch" }))
 }
 
 fn gone(message: &str) -> AppError {
@@ -407,9 +452,41 @@ mod tests {
     }
 
     #[test]
+    fn ticket_origin_is_public_and_cross_origin_consumption_never_consumes() {
+        let store = ConfirmationStore::new();
+        let ui = store
+            .issue_with_origin("send_greeting", 1, Some(7), &json!({ "job_id": 7 }), json!({}), None, TicketOrigin::Ui)
+            .ticket;
+        assert_eq!((ui.origin, ui.to_value()["origin"].as_str()), (TicketOrigin::Ui, Some("ui")));
+        store.approve(ui.id).unwrap();
+        let err = store.consume(ui.id, &McpScope::pi(1), "send_greeting", 1, Some(7), &json!({ "job_id": 7 })).unwrap_err();
+        assert_eq!((err.code, err.details["reason"].as_str()), (ErrorCode::ConfirmationMismatch, Some("origin_mismatch")));
+        assert_eq!(store.get(ui.id).unwrap().status, TicketStatus::Approved);
+        assert_eq!(store.consume_ui(ui.id, "send_greeting", 1, Some(7), &json!({ "job_id": 7 })).unwrap().origin, TicketOrigin::Ui);
+
+        let agent = store.issue("send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" }), json!({}), Some("hi")).ticket;
+        assert_eq!((agent.origin, agent.to_value()["origin"].as_str()), (TicketOrigin::Agent, Some("agent")));
+        store.approve(agent.id).unwrap();
+        let err = store.consume_ui(agent.id, "send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap_err();
+        assert_eq!((err.code, err.details["reason"].as_str()), (ErrorCode::ConfirmationMismatch, Some("origin_mismatch")));
+        assert_eq!(store.get(agent.id).unwrap().status, TicketStatus::Approved);
+        assert_eq!(store.consume(agent.id, &McpScope::pi(1), "send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap().origin, TicketOrigin::Agent);
+    }
+
+    #[test]
     fn ui_consume_checks_scope_action_params_and_consumes_once() {
         let store = ConfirmationStore::new();
-        let ticket = store.issue("send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" }), json!({}), Some("hi")).ticket;
+        let ticket = store
+            .issue_with_origin(
+                "send_message",
+                1,
+                Some(7),
+                &json!({ "job_id": 7, "text": "hi" }),
+                json!({}),
+                Some("hi"),
+                TicketOrigin::Ui,
+            )
+            .ticket;
         assert_eq!(store.consume_ui(ticket.id, "send_message", 1, Some(7), &json!({ "job_id": 7, "text": "hi" })).unwrap_err().code, ErrorCode::ConfirmationNotApproved);
         store.approve(ticket.id).unwrap();
         // 方向 / 岗位 / 参数不符都不消费

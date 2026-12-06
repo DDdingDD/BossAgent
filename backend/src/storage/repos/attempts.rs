@@ -118,6 +118,17 @@ impl AttemptRepo {
             .optional()
     }
 
+    /// 同方向、同岗位、同动作是否存在比当前行更晚且越过尝试点的记录（人工补录时保护共享会话状态）。
+    /// 点前 `reserved` / `released` 行没有产生平台事实，不得阻止旧 `unverified` 的清理。
+    pub fn has_newer_attempted_for_job_action(conn: &Connection, project_id: i64, job_id: i64, action: &str, id: i64) -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM platform_write_attempts
+             WHERE project_id = ?1 AND job_id = ?2 AND action = ?3 AND id > ?4 AND attempted_at IS NOT NULL)",
+            params![project_id, job_id, action, id],
+            |row| row.get(0),
+        )
+    }
+
     /// 某状态（或全部）的尝试，新 → 旧。`project_id = None` 不限方向。
     pub fn list(conn: &Connection, project_id: Option<i64>, status: Option<&str>, limit: usize) -> rusqlite::Result<Vec<AttemptRow>> {
         let sql = format!(

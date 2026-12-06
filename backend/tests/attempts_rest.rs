@@ -7,8 +7,10 @@ mod common;
 use axum::http::{Method, StatusCode};
 use bossagent_backend::messaging::WriteAction;
 use bossagent_backend::state::AppState;
-use bossagent_backend::storage::repos::attempts::{COMPLETED, NEEDS_REVIEW, RESERVED, RESULT_NOT_SENT, RESULT_VERIFIED};
-use bossagent_backend::storage::repos::conversations::{MESSAGE_VERIFIED, NOT_SENT, OUTGOING};
+use bossagent_backend::storage::repos::attempts::{COMPLETED, NEEDS_REVIEW, RELEASED, RESERVED, RESULT_NOT_SENT, RESULT_VERIFIED};
+use bossagent_backend::storage::repos::conversations::{
+    ChatMessageRepo, ConversationRepo, MESSAGE_VERIFIED, NOT_SENT, OUTGOING, UNVERIFIED, WECHAT_ALREADY_EXCHANGED, WECHAT_NONE,
+};
 use bossagent_backend::tasks::events::KIND_ATTEMPT_UPDATE;
 use bossagent_backend::zhipin::history::{FRIEND_LIST_PATH, HISTORY_PATH};
 use bossagent_backend::zhipin::throttle::KEY_LAST_SEND_TS;
@@ -142,4 +144,120 @@ async fn the_review_list_is_project_scoped_and_resolve_closes_only_pending_revie
     let (_, body) = rest(&st, Method::GET, &format!("/api/attempts?project_id={other}&status=needs_manual_review"), None).await;
     assert_eq!(ids_of(&body), [g]);
     assert_eq!(attempt_any(&st, g).await.status, NEEDS_REVIEW);
+}
+
+#[tokio::test]
+async fn not_sent_cannot_override_a_message_already_verified_by_platform_history() {
+    let f = setup(vec![], MqttScript::default()).await;
+    let st = f.state();
+    let attempted_ts = time::OffsetDateTime::now_utc().unix_timestamp() - 30;
+    let attempted_text = attempted_ts.to_string();
+    let id = seed_attempt(
+        &st,
+        spec(f.project_id, f.job_id, WriteAction::SendMessage, Seed::Review { throttle_ts: Some(attempted_ts) }, true, true),
+    )
+    .await;
+    let message = chat_rows(&st, f.project_id, f.job_id).await.remove(0);
+    let platform_at = "2026-12-06T10:00:00Z";
+    st.db
+        .with_conn(move |c| ChatMessageRepo::update_delivery(c, message.id, MESSAGE_VERIFIED, Some("平台已核验内容"), Some(platform_at)))
+        .await
+        .unwrap();
+
+    let (status, body) = resolve(&st, f.project_id, id, "not_sent").await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("REV_CONFLICT")), "{body}");
+    let attempt = attempt_any(&st, id).await;
+    assert_eq!((attempt.status.as_str(), attempt.result.as_deref()), (NEEDS_REVIEW, Some("unverified")), "冲突不终结尝试");
+    let messages = chat_rows(&st, f.project_id, f.job_id).await;
+    assert_eq!(
+        (messages[0].delivery_state.as_str(), messages[0].content.as_str(), messages[0].sent_at.as_deref()),
+        (MESSAGE_VERIFIED, "平台已核验内容", Some(platform_at))
+    );
+    assert_eq!(setting(&st, KEY_LAST_SEND_TS).await.as_deref(), Some(attempted_text.as_str()), "冲突不退款");
+    assert!(audit(&st, "attempt.resolve").await.is_empty(), "被拒绝的补录不写审计");
+}
+
+#[tokio::test]
+async fn resolving_an_old_exchange_as_not_sent_preserves_a_newer_attempt() {
+    let f = setup(vec![], MqttScript::default()).await;
+    let st = f.state();
+    let old = seed_attempt(&st, spec(f.project_id, f.job_id, WriteAction::ExchangeWechat, Seed::Review { throttle_ts: None }, true, false)).await;
+    let newer = seed_attempt(&st, spec(f.project_id, f.job_id, WriteAction::ExchangeWechat, Seed::Review { throttle_ts: None }, true, false)).await;
+    let conversation_id = conversation(&st, f.project_id, f.job_id).await.unwrap().id;
+    st.db.with_conn(move |c| ConversationRepo::set_wechat_state(c, conversation_id, UNVERIFIED, "2026-12-06T10:00:00Z")).await.unwrap();
+
+    let (status, body) = resolve(&st, f.project_id, old, "not_sent").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(attempt_any(&st, old).await.status, COMPLETED, "旧尝试仍可正常终结");
+    assert_eq!(attempt_any(&st, newer).await.status, NEEDS_REVIEW, "旧补录不碰新尝试");
+    let stored = conversation(&st, f.project_id, f.job_id).await.unwrap();
+    assert_eq!(stored.wechat_exchange_state, UNVERIFIED, "较新的待核对标记不能被旧补录清除");
+
+    let (status, body) = resolve(&st, f.project_id, newer, "not_sent").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = conversation(&st, f.project_id, f.job_id).await.unwrap();
+    assert_eq!((stored.wechat_exchange_state.as_str(), stored.wechat_exchanged_at.as_deref()), (WECHAT_NONE, None), "最新尝试撤回自己的 unverified");
+}
+
+#[tokio::test]
+async fn a_newer_released_exchange_does_not_block_cleanup_of_an_old_unverified_state() {
+    let f = setup(vec![], MqttScript::default()).await;
+    let st = f.state();
+    let old = seed_attempt(&st, spec(f.project_id, f.job_id, WriteAction::ExchangeWechat, Seed::Review { throttle_ts: None }, true, false)).await;
+    let newer = seed_attempt(
+        &st,
+        spec(
+            f.project_id,
+            f.job_id,
+            WriteAction::ExchangeWechat,
+            Seed::Finished { status: RELEASED, result: None, error_code: Some("BROWSER_BUSY") },
+            true,
+            false,
+        ),
+    )
+    .await;
+    let conversation_id = conversation(&st, f.project_id, f.job_id).await.unwrap().id;
+    st.db.with_conn(move |c| ConversationRepo::set_wechat_state(c, conversation_id, UNVERIFIED, "2026-12-06T10:00:00Z")).await.unwrap();
+
+    let (status, body) = resolve(&st, f.project_id, old, "not_sent").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(attempt_any(&st, newer).await.status, RELEASED, "点前释放的新记录保持原样");
+    let stored = conversation(&st, f.project_id, f.job_id).await.unwrap();
+    assert_eq!((stored.wechat_exchange_state.as_str(), stored.wechat_exchanged_at.as_deref()), (WECHAT_NONE, None));
+}
+
+#[tokio::test]
+async fn resolving_an_old_exchange_as_verified_never_moves_a_later_exchange_time_back() {
+    let f = setup(vec![], MqttScript::default()).await;
+    let st = f.state();
+    let old = seed_attempt(&st, spec(f.project_id, f.job_id, WriteAction::ExchangeWechat, Seed::Review { throttle_ts: None }, true, false)).await;
+    let conversation_id = conversation(&st, f.project_id, f.job_id).await.unwrap().id;
+    let later = "2999-01-01T00:00:00Z";
+    st.db.with_conn(move |c| ConversationRepo::set_wechat_state(c, conversation_id, WECHAT_ALREADY_EXCHANGED, later)).await.unwrap();
+
+    let (status, body) = resolve(&st, f.project_id, old, "verified").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = conversation(&st, f.project_id, f.job_id).await.unwrap();
+    assert_eq!((stored.wechat_exchange_state.as_str(), stored.wechat_exchanged_at.as_deref()), (WECHAT_ALREADY_EXCHANGED, Some(later)));
+}
+
+#[tokio::test]
+async fn concurrent_resolution_finishes_and_refunds_only_once() {
+    let f = setup(vec![], MqttScript::default()).await;
+    let st = f.state();
+    let attempted_ts = time::OffsetDateTime::now_utc().unix_timestamp() - 30;
+    let id = seed_attempt(
+        &st,
+        spec(f.project_id, f.job_id, WriteAction::SendMessage, Seed::Review { throttle_ts: Some(attempted_ts) }, true, true),
+    )
+    .await;
+
+    let (left, right) = tokio::join!(resolve(&st, f.project_id, id, "not_sent"), resolve(&st, f.project_id, id, "not_sent"));
+    let mut statuses = [left.0, right.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST], "只有一次补录生效：{left:?} / {right:?}");
+    assert_eq!(attempt_any(&st, id).await.status, COMPLETED);
+    assert_eq!(chat_rows(&st, f.project_id, f.job_id).await[0].delivery_state, NOT_SENT);
+    assert!(setting(&st, KEY_LAST_SEND_TS).await.is_none());
+    assert_eq!(audit(&st, "attempt.resolve").await.len(), 1);
 }

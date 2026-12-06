@@ -38,6 +38,7 @@ async fn a_page_greeting_waits_for_approval_and_releases_before_the_attempt_poin
     let (status, body) = preview(&st, pid, job_id, WriteAction::SendGreeting, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let data = &body["data"];
+    assert_eq!(data["origin"], json!("ui"));
     let id = ticket_of(&body);
     let view = &data["preview"];
     assert_eq!(view["action"], json!("send_greeting"));
@@ -51,7 +52,7 @@ async fn a_page_greeting_waits_for_approval_and_releases_before_the_attempt_poin
     assert!(data["expires_at"].as_str().is_some_and(|s| s.contains('T')), "{}", data["expires_at"]);
     let tickets = open_tickets(&st, pid).await;
     assert_eq!(tickets.len(), 1);
-    assert_eq!((tickets[0]["id"].as_str(), tickets[0]["status"].as_str()), (Some(id.as_str()), Some("pending")));
+    assert_eq!((tickets[0]["id"].as_str(), tickets[0]["status"].as_str(), tickets[0]["origin"].as_str()), (Some(id.as_str()), Some("pending"), Some("ui")));
     assert_eq!((f.boss.hits_for(USER_INFO_PATH), f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(WT_PATH)), (1, 0, 0));
     assert!(f.mqtt.records().connections.is_empty(), "预览从不连接 MQTT");
     assert!(attempts(&st, pid).await.is_empty());

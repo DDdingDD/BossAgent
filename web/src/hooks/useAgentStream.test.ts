@@ -8,6 +8,7 @@ function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
     action: 'create_project',
     project_id: 1,
     job_id: null,
+    origin: 'agent',
     status,
     fingerprint: 'fingerprint',
     reject_reason: null,
@@ -47,6 +48,12 @@ describe('confirmation hydration ordering', () => {
 
     expect(state.confirmations.t1.status).toBe('rejected');
     expect(state.confirmations.t1.reject_reason).toBe('user_rejected');
+  });
+
+  it('hydrates the authoritative ticket origin after a renderer refresh', () => {
+    const hydrated = { ...ticket('ui-write'), action: 'send_message', job_id: 10, origin: 'ui' };
+    const state = reducer(initialState, { type: 'confirmationsHydrated', tickets: [hydrated], knownIds: [] });
+    expect(state.confirmations['ui-write'].origin).toBe('ui');
   });
 
   it('only removes open tickets known when hydration started', () => {

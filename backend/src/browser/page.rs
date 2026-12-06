@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::browser::driver;
 use crate::browser::scripts;
-use crate::browser::webdriver::{DriverError, Session, WebDriver};
+use crate::browser::webdriver::{DriverError, Session, WebDriver, classify_click_center};
 use crate::error::{AppError, ErrorCode};
 use crate::state::AppState;
 use crate::storage::repos::settings::{KEY_BOSS_ACCOUNT_ID, SettingsRepo};
@@ -137,10 +137,11 @@ impl Clicked {
 /// 弹层脚本的往返余量：脚本内等待很短（或为 0）时，WebDriver 请求仍要有合理的超时。
 const POPUP_ROUNDTRIP: Duration = Duration::from_secs(3);
 
-/// 目标当前是否有可点击的坐标（`click_center` 给出 x / y）；没有则在尝试点之前失败，而不是越过尝试点后判未核验。
+/// 目标当前是否安全可点：与 [`Session::click`] 共用 `click_center` 分类，要求目标存在、可见、在视口内、
+/// 中心不被遮挡且坐标有效；任何必需字段缺失都按不可点处理，在尝试点之前失败。
 pub async fn has_click_point(session: &Session, target: &Value) -> Result<bool, AppError> {
     let center = session.execute_sync(scripts::CLICK_CENTER, std::slice::from_ref(target)).await.map_err(|e| e.to_app_error())?;
-    Ok(center.get("x").and_then(Value::as_i64).is_some())
+    Ok(classify_click_center(&center).is_safe())
 }
 
 /// 运行弹层脚本（参数 `[timeoutMs]`，脚本内最多等 `limit`）：返回 `{present, selector, candidates}`。
@@ -156,7 +157,8 @@ pub fn popup_present(popup: &Value) -> bool {
     popup.get("present").and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// 尝试点之后的真实点击：Actions 点 `target`（没有发出 → [`Clicked::NotPerformed`]，`not_clickable` 是原因）→ 按需等
+/// 尝试点之后的真实点击：Actions 点 `target`（没有发出 → [`Clicked::NotPerformed`]，优先传播安全分类原因，
+/// `not_clickable` 仅作无分类原因时的兜底）→ 按需等
 /// `limit` 内出现的弹层（`popup_script`），出现则只按它给出的标记选择器再点一次弹层里的确认按钮 → 再看页面状态。
 /// 这里返回的任何错误都发生在尝试点之后：调用方只能判 `unverified`，不得重试。
 pub async fn click_then_confirm(
@@ -168,7 +170,9 @@ pub async fn click_then_confirm(
 ) -> Result<Clicked, AppError> {
     let outcome = session.click(target).await.map_err(|e| e.to_app_error())?;
     if !outcome.clicked {
-        return Ok(Clicked::NotPerformed { reason: not_clickable.to_owned() });
+        // 安全分类的具体原因必须留进尝试行；调用方仍按既有 NotPerformed → unverified 处理，不能 release / 重试。
+        let reason = outcome.reason.unwrap_or_else(|| not_clickable.to_owned());
+        return Ok(Clicked::NotPerformed { reason });
     }
     let popup = read_popup(session, popup_script, limit).await?;
     let mut dialog = Dialog::None;
