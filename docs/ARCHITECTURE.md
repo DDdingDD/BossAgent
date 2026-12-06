@@ -1,7 +1,7 @@
 # BossAgent 软件架构文档
 
-> **版本** v0.12（单目标沟通与换微信） · **日期** 2026-12-06 · **状态** M0–M4 已落地；M4「单目标沟通与换微信」、M3「定制简历」与 M2「简历与匹配」已通过自动化验证（M4 的平台交互全部打进程内 mock），真实平台的「招呼 → 消息 → 换微信」端到端、只读页面探针回传、真实 ChromeDriver 拉起、真实模型驱动的「上传 → 档案 → 匹配」「建议草案 → 审阅 → 定制简历」端到端、M1 的真实 Chrome 端到端与 MQTT spike 实跑仍待人工验收 · **作者** dxy
-> **依据** 《BossAgent 需求文档（PRD）》v0.13 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
+> **版本** v0.13（模拟面试） · **日期** 2026-12-06 · **状态** M0–M5 已落地；M5「模拟面试」、M4「单目标沟通与换微信」、M3「定制简历」与 M2「简历与匹配」已通过自动化验证（M4 的平台交互全部打进程内 mock，M5 的面试流程全部打 mock Pi），真实平台的「招呼 → 消息 → 换微信」端到端、只读页面探针回传、真实 ChromeDriver 拉起、真实模型驱动的「上传 → 档案 → 匹配」「建议草案 → 审阅 → 定制简历」「8 题技术面 → 报告」端到端、M1 的真实 Chrome 端到端与 MQTT spike 实跑仍待人工验收 · **作者** dxy
+> **依据** 《BossAgent 需求文档（PRD）》v0.14 · **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x，随包文档 `docs/rpc.md`、`docs/json.md`、`docs/rpc-commands.md`、`docs/mcp.md`、`docs/extensions.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/security.md`、`docs/cli.md`、`docs/windows.md`）
 
 ---
 
@@ -82,6 +82,8 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 
 **v0.12 M4 实现回写**（2026-12-06，同步 PRD v0.13）：M4「单目标沟通与换微信」的阶段 1–9 已全部落地于 `main`（M3 之后的 10 个提交 `b55bcfa` … `76b5866`——依次是传输层与平台写安全基件、会话读取与同步、平台写执行链与 MQTT 通道、MCP 沟通工具组与 `hr-communication` 技能、Web M4a、WebDriver / ChromeDriver 与只读探针、页面招呼与页面消息通道、换微信与「在浏览器中查看」、故障注入矩阵与剩余验收覆盖；本文档的回写是随后的第 11 个提交），§14.2 记录当次自动化验证结果。实现要点：平台写只有 `messaging::execute` 一个实现，界面（REST）与 Agent（MCP）共用同一票据库、同一规范化参数与同一全局执行器；每次平台写按「只读预占 → 尝试点 → 权威核验 → 结算」分四段落库，尝试点之前失败只把尝试行标 `released`（节流键尚未写入，无需退还）且零平台写，尝试点之后不重试、不换通道、不释放预占，进程崩溃后由启动对账转入「待核对」并由用户补录为已发送 / 未发送；节流键（最小间隔 + 每日招呼上限）按账号跨方向共享，熔断按 `send` / `page_write` 两个 scope 持久化、重启不自动解除；MQTT 与页面输入框是两条对等的正式通道（默认招呼走 `page`、消息走 `mqtt`），`wss` 由手写 WebSocket 客户端 `zhipin::ws` 承担（ADR-029）；会话内容先脱敏再入库与外发，本地外发行只以 `text_sha256` 关联票据、正文（脱敏后）由历史同步认领平台条目时补齐；工具总数由 23 变为 28（14 读 + 14 写）。据此修订：§1.2–§1.4、§2.1 / §2.2（`tokio-rustls` + `webpki-roots` 进入生产依赖，`rcgen` 仅测试）、§4.3 / §4.4、§5.1 / §5.2 / §5.4 / §5.7 / §5.8、§7.11–§7.14、§8.3–§8.5、§9.2–§9.4 / §9.7、§10.2 / §10.7 / §10.8、§11.6、§12.1 / §12.2 / §12.5、§14.1–§14.4（v0.12 验证记录、M4 验收表、测试矩阵与 AC 映射）、§16 / §17、附录 C / D / E / F，新增 ADR-029。与原计划的差异：节流键改在尝试点（T2）写入，点前无需退还；外发 `chat_messages` 行在尝试点与节流键同一事务创建（`source` 记 `agent_draft` / `user`，不记 `platform`）；`already_*` 由本地会话行即可判定的（已招呼过 / 已换微信 / 5 分钟内已发同文）在预览与尝试点之前判定，不建尝试行、不占预占；要读平台好友列表或页面按钮 / 卡片才能判定的 `already_greeted` / `already_exchanged` 在预占之后、尝试点之前判定，落一张 `released` 尝试行并补齐会话行（不扣额度、零平台写）；ChromeDriver 定位顺序为「设置 `chromedriver.path` → `<HOME>/driver` → PATH」，`DriverManager` 不强制校验大版本（版本匹配只在环境检测里报告）；`POST /api/browser/focus` 只用浏览器级 CDP 命令切到已打开的聊天标签（没有则新开），不发 `Page.bringToFront`；附录 D 里标 ✱ 的页面选择器仍待用户回传只读探针报告后确认。真实平台的招呼 / 消息 / 换微信、真实 MQTT 握手与真实 ChromeDriver 拉起属于待人工验证项，不以 mock 测试替代。
 
+**v0.13 M5 实现回写**（2026-12-06，同步 PRD v0.14）：M5「模拟面试」的阶段 1–7 已全部落地于 `main`，§14.2 记录当次自动化验证结果。实现要点：面试只能由 Agent 经 `create_interview` 创建（两段确认，创建即 `active`，并绑定 Agent 当时所在的 Pi 会话），也只能由 Agent 经 `finish_interview`（两段确认）提交报告；问答不经工具——随包扩展在 `message_end` 解析面试官消息里的可见标记，以自定义条目 `bossagent.interview_turn` 写入会话，Rust 在 `agent::manager::apply_effects` 落库，且只认「方向 + Pi 会话」都匹配的 `active` 面试（ADR-030）；报告在预览与 consume 两处对照库内事实校验（已问题目集合、回答原文引用、已确认档案项、JD 逐字引用），总分一律由 Rust 计算并在读取时重算、不入库；界面只拿到只读、放弃、快捷动作（提示 / 下一题 / 跳过 / 结束）与「转入简历建议」（只向 Agent 下发带岗位引用行的提示词，服务端不写草案），题纲 `outline` 只经 MCP `get_interview` 给 Agent；新建 / 切换 / 删除 Pi 会话与切换方向自动中止 `active` 面试，重启 Pi、关闭应用与崩溃不中止；工具总数由 28 变为 32（16 读 + 16 写），随包技能增至五个。据此修订：§1.4、§5.1 / §5.2 / §5.4 / §5.5 / §5.7 / §5.8、§6.6 / §6.7、§7.10、§9.2–§9.4 / §9.8、§10.2–§10.5 / §10.7、§14.1–§14.4、§16 / §17、附录 C / E，新增 ADR-030。与原计划的差异：捕获条目由「单 kind」改为多段 `{version, text, segments}`（同一条消息可以先【点评】再【追问】），前提是 Pi 先通知扩展、再通知 RPC 订阅者，条目先于同一条消息的 `message_end` 到达；`get_interview` / `finish_interview` 的入参是 `interview_id`（不是 Pi 会话 id）；快捷动作「提示」「跳过」各写一行 `role=system` 的记录，首题提出之前的用户消息不记为回答；「转入简历建议」不代写草案；`report_path` 由 V3 迁移加入；§17 原列的 `agent::extension_ui` 桥顺延出 M5（随包扩展没有发起 `extension_ui_request` 的场景）；中断恢复界面（P1）未做。真实模型驱动的 8 题面试端到端、面试界面走查与面试中切方向的实机验证属于待人工验证项，不以 mock Pi 测试替代。
+
 ---
 
 ## 1. 架构目标与约束
@@ -129,11 +131,11 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 | ADR | 决定 | 影响章节 |
 |---|---|---|
 | ADR-001 | Rust 后端为单 crate 多模块（`lib.rs` + 薄 `main.rs`），v1 不拆 workspace | §5.1 |
-| ADR-002 | MCP 工具全部 `exposure:"direct"`（原 31 个，ADR-027 起为 32 个）；以 `--tools "mcp__bossagent__*"` 限制为仅 MCP 工具 | §6.2 |
+| ADR-002 | MCP 工具全部 `exposure:"direct"`（原 31 个，ADR-027 起规划为 32 个，M5 起全部注册）；以 `--tools "mcp__bossagent__*"` 限制为仅 MCP 工具 | §6.2 |
 | ADR-003 | Windows 下以 `node <pi>/dist/bundle/cli.js` 直接启动 Pi，不经 `pi.cmd` 垫片 | §6.1 |
 | ADR-004 | 以 `--approve` 实现进程级项目信任，不在扩展中处理 `project_trust`、不读写用户 `~/.pi/agent/trust.json`（Pi 以自管目录启动） | §6.3、§6.1 |
 | ADR-005 | 会话列表由 Rust 递归扫描 `--session-dir`（Pi 按 cwd 分子目录）派生并校验文件头 `cwd`，`agent_sessions` 为可重建索引 | §6.7 |
-| ADR-006 | 面试问答捕获 = skill 可见标记 + 扩展解析 + Rust 状态机 | §6.6、§7.10 |
+| ADR-006 | 面试问答捕获 = skill 可见标记 + 扩展解析 + Rust 状态机（M5 落地时细化为多段条目，见 ADR-030） | §6.6、§7.10 |
 | ADR-007 | 浏览器锁在任务内部获取；登录 / 采集 / 页面写预览与执行**全部**用 `try_acquire`，冲突即 409 | §8.3 |
 | ADR-008 | 确认票据内存态，服务端强制 pending / approved / rejected / consumed；UI REST approve / reject | §8.5 |
 | ADR-009 | 渲染进程令牌由主进程 `webRequest` 注入（导航 + 静态资源 + REST + WS）并校验 `Origin` / `Host`；打包版渲染进程由 Rust 同源托管（v0.4） | §11.2 |
@@ -157,6 +159,7 @@ PRD 定义"做什么与为什么"，本文档定义"怎么做"。编写本文档
 | ADR-027 | M2 实现决策：`save_job_assessments` 独立写工具（工具总数 32 = 16 读 + 16 写）；`upsert_profile_items` 只收简历来源且 `source_ref` 由服务端定位；`get_profile` 只出 confirmed；新增 `list_candidates` / `GET /api/candidates`；重评走去抖调度器；`evidence` 顺延 M3 | §5.1、§7.8、§9.2、§9.4、§10.7、§17 |
 | ADR-028 | M3 实现决策：每岗位一份建议草案 + 独立审阅层 `decisions_json`；编辑文本或 rebind 后必须重新接受，接受未重绑的编辑条目 → `EVIDENCE_STALE`；定制简历以 `reviewed` 建议为前提并遵守 `expected_revision` 规则；REST 编辑保存豁免未变块、MCP 始终严格；校验只有 `evidence` 一个实现点；对话来源档案项只由界面经 REST 创建；固定岗位 404 校验；票据键带 `job_id` | §5.1、§6.8、§7.9、§9.2、§9.4、§10.2、§10.5、§10.6、§10.7、§14、§16、§17、附录 C、附录 E |
 | ADR-029 | M4 实现决策：手写 WebSocket 客户端 `zhipin::ws` 提升为生产代码（不依赖子协议回显），`tokio-rustls`（ring）+ `webpki-roots` 进入生产依赖；MQTT 与页面输入框两条消息通道对等，默认通道不变；以只读页面探针替代点击式校验；界面执行经 `consume_ui` 并重传规范化参数；MQTT 招呼文本为服务端常量；无法识别的 MQTT 下行按 `unverified`；页面动作点击前先做身份探针；新增 `PageWritePreview` / `Focus` 两种锁用途；`already_sent` 在预览与 T1 之前判定且不建尝试行，招呼 / 换微信的 `already_*` 落 `released` 尝试行并补齐会话行；节流键在尝试点才写入（点前失败无需退还）；熔断只限三种明确信号；补录以用户判断为准；ChromeDriver 定位「设置 → `<HOME>/driver` → PATH」且启动时不强制版本匹配；外发行按 `text_sha256` 被历史同步认领 | §1.2、§2.1、§2.2、§4.4、§5.1、§7.11、§7.12、§8.3、§8.5、§9.2、§9.7、§10.2、§11.6、§12、§14、§16、§17、附录 D、附录 E、附录 F |
+| ADR-030 | M5 实现决策：面试的创建与完成只走 MCP 两段确认并绑定 Agent 当前的 Pi 会话；捕获条目为多段 `{version, text, segments}` 且先于 assistant `message_end` 到达（Pi 1.6.x 通知顺序为前提）；落库在 `agent::manager::apply_effects`（与 `session_store::sync` 同一豁免），只认「方向 + Pi 会话」匹配的 `active` 面试，题号取 `max(库内最后题号 + 1, 标记里的 N)`；首题提出之前的用户消息不记为回答；快捷动作「提示」「跳过」写 `role=system` 行，`interview_lock` 持有到 Agent 接受提示为止；报告在预览与 consume 两处核对库内事实，总分由 Rust 计算且不入库；`report_path` 由 V3 迁移加入；「转入简历建议」只下发提示词；`outline` 只经 MCP 出 Agent；`agent::extension_ui` 桥顺延出 M5 | §5.1、§5.2、§6.6、§6.7、§7.10、§8.5、§9.2、§9.4、§10.2、§10.4、§10.5、§10.7、§14、§16、§17、附录 C、附录 E |
 
 ---
 
@@ -398,17 +401,17 @@ C4 L3。
 | `main` | 装配与关闭 | — | PRD §6.8 |
 | `config` | 环境变量、`Paths{home, db, projects_dir, logs, resource_dir}`、`Settings` 门面 | `EnvConfig`、`Paths` | F-09-05 |
 | `error` | 统一错误：`code` + HTTP 状态 + 中文消息 + `details`；REST / MCP / WS 三种渲染 | `AppError`、`ErrorCode` | PRD §4.5 |
-| `state` | `AppState`：db、bus、queue、lock、pi、confirm、cookies、browser 实例、`rescore`（M2：每方向去抖的岗位重评调度器）；M4 加 `executor`（全局平台写执行器）、`breaker`（两路熔断的内存镜像）、`driver`（ChromeDriver 进程管理；测试注入假进程操作） | `AppState` | — |
+| `state` | `AppState`：db、bus、queue、lock、pi、confirm、cookies、browser 实例、`rescore`（M2：每方向去抖的岗位重评调度器）；M4 加 `executor`（全局平台写执行器）、`breaker`（两路熔断的内存镜像）、`driver`（ChromeDriver 进程管理；测试注入假进程操作）；M5 加 `interview_lock`（创建 / 完成 / 中止 / 快捷动作串行；捕获写入不占它，ADR-030） | `AppState` | — |
 | `bus` | Agent 事件按方向广播，滞后要求快照（全局任务事件总线独立为 `tasks::events`） | `EventBus`、`Envelope` | F-04-01 |
 | `api::auth` | 运行时令牌中间件（REST / WS）、`Origin` / `Host` 校验（含 `BOSSAGENT_DEV=1` 的 Vite Origin 白名单）、`McpScope` 提取器 | `AuthLayer`、`McpScope` | PRD §4.5 |
-| `api::rest::*` | 按资源分文件。M0 + M1 已有：`health`、`env`、`system`、`projects`（含 `PUT /projects/{id}/config`）、`settings`、`sessions`、`agent`、`confirmations`、`audit`、`tasks`、`jobs`；M2 加 `resumes`（multipart 上传、版本列表、读取文本）、`profile`（档案项增改查 / 批量确认 / 拒绝 / 合并 / 拆分、画像摘要）、`candidates`（候选列表）；M3 加 `suggestions`（建议草案列表 / 详情 / 审阅决定 / 重新绑定、按岗位取当前草案）、`tailored`（定制简历列表 / 详情 / 编辑保存；对话来源档案项仍走既有 `profile` 的新增 / 确认接口）；M4 加 `conversations`（会话列表 / 详情 / 按岗位读取 / 同步）、`messaging`（招呼 / 消息 / 换微信的预览与执行）、`attempts`（待核对列表 / 补录）、`browser`（「在浏览器中查看」）、`dev`（仅开发期注册的只读页面探针；`settings` 加熔断解除）；方向作用域由 `rest::scope_project` 统一解析。后续里程碑加 `interviews`。`JobFilter` 与 MCP 共用 | `JobFilter`、DTO | F-01 ~ F-10 的 REST 面 |
+| `api::rest::*` | 按资源分文件。M0 + M1 已有：`health`、`env`、`system`、`projects`（含 `PUT /projects/{id}/config`）、`settings`、`sessions`、`agent`、`confirmations`、`audit`、`tasks`、`jobs`；M2 加 `resumes`（multipart 上传、版本列表、读取文本）、`profile`（档案项增改查 / 批量确认 / 拒绝 / 合并 / 拆分、画像摘要）、`candidates`（候选列表）；M3 加 `suggestions`（建议草案列表 / 详情 / 审阅决定 / 重新绑定、按岗位取当前草案）、`tailored`（定制简历列表 / 详情 / 编辑保存；对话来源档案项仍走既有 `profile` 的新增 / 确认接口）；M4 加 `conversations`（会话列表 / 详情 / 按岗位读取 / 同步）、`messaging`（招呼 / 消息 / 换微信的预览与执行）、`attempts`（待核对列表 / 补录）、`browser`（「在浏览器中查看」）、`dev`（仅开发期注册的只读页面探针；`settings` 加熔断解除）；M5 加 `interviews`（列表 / 详情 / 放弃 / 快捷动作 / 转入简历建议——没有创建与完成端点，二者只走 MCP 两段确认）；方向作用域由 `rest::scope_project` 统一解析。`JobFilter` 与 MCP 共用 | `JobFilter`、DTO | F-01 ~ F-10 的 REST 面 |
 | `api::ws` | `/ws/agent`：方向 Agent 事件；`/ws/tasks`：全局任务事件；背压与快照补偿 | `WsProject`、`agent_stream`、`tasks_stream` | F-02-04、F-04-01 / 02 / 03 |
 | `mcp` | rmcp `ServerHandler` + `#[tool_router]`；`context`（scope 注入）、`confirm`（`ConfirmationStore`）、`envelope`（`ToolOk` / `ToolErr` → `CallToolResult`）、`tools::preview_action`（两阶段写工具共用） | `BossAgentMcp`、`ConfirmationStore`、`Ticket` | PRD §4.2、§4.5 |
-| `mcp::tools::{projects,collection,jobs,resumes,profile,candidates,messaging}` | 规划 32 个工具，按组分文件，七个 `#[tool_router]` 合成一个 `ServerHandler`；**M1 已实现 11 个**——`projects`：`list_projects` `get_project` `create_project`；`collection`：`update_project_config` `request_login` `get_login_state` `start_collection` `get_task_status` `stop_collection`；`jobs`：`search_jobs` `get_job`；**M2 加 7 个（共 18）**——`resumes`：`get_resume`；`profile`：`get_profile` `upsert_profile_items` `confirm_profile_items`；`candidates`：`list_candidates` `set_candidate_status` `save_job_assessments`；**M3 加 5 个（共 23 = 12 读 + 11 写）**——`resumes`：读 `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume`，写 `save_resume_suggestions` `save_tailored_resume`；**M4 加 5 个（共 28 = 14 读 + 14 写）**——`messaging`：读 `get_conversation` `list_conversations`，平台写 `send_greeting` `send_message` `exchange_wechat`。后续里程碑只剩 `interviews`（4 个）。读工具 `readOnlyHint`，平台写工具 `destructiveHint` | `ToolRegistry` | PRD §4.2 |
+| `mcp::tools::{projects,collection,jobs,resumes,profile,candidates,messaging,interviews}` | 规划 32 个工具，按组分文件，八个 `#[tool_router]` 合成一个 `ServerHandler`；**M1 已实现 11 个**——`projects`：`list_projects` `get_project` `create_project`；`collection`：`update_project_config` `request_login` `get_login_state` `start_collection` `get_task_status` `stop_collection`；`jobs`：`search_jobs` `get_job`；**M2 加 7 个（共 18）**——`resumes`：`get_resume`；`profile`：`get_profile` `upsert_profile_items` `confirm_profile_items`；`candidates`：`list_candidates` `set_candidate_status` `save_job_assessments`；**M3 加 5 个（共 23 = 12 读 + 11 写）**——`resumes`：读 `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume`，写 `save_resume_suggestions` `save_tailored_resume`；**M4 加 5 个（共 28 = 14 读 + 14 写）**——`messaging`：读 `get_conversation` `list_conversations`，平台写 `send_greeting` `send_message` `exchange_wechat`；**M5 加 4 个（共 32 = 16 读 + 16 写，规划全量已注册）**——`interviews`：读 `list_interviews` `get_interview`，写（需确认）`create_interview` `finish_interview`。读工具 `readOnlyHint`，平台写工具 `destructiveHint` | `ToolRegistry` | PRD §4.2 |
 | `agent::pi_proc` | 定位 Pi 入口、拼装参数、spawn、stderr 尾部环形、退出监听、关闭序列 | `PiProcess`、`PiArgs` | PRD §4.1、F-04-11 |
 | `agent::rpc_client` | LF 分帧、`id` 关联、类型化命令、超时 | `PiRpcClient`、`PiCommand` | PRD §6.4 |
-| `agent::events` | 原始事件路由：总线 / 面试捕获 / 会话索引 / 进程状态 | `PiEventRouter` | PRD §4.6 |
-| `agent::extension_ui` | `extension_ui_request` → UI → `extension_ui_response` | `ExtensionUiBridge` | PRD §4.6 |
+| `agent::events` | 原始事件路由：总线 / 面试捕获 / 会话索引 / 进程状态。M5：`entry_appended`（`customType = bossagent.interview_turn`）经 `interviews::capture::parse_turn` 校验后「上膛」，下一条 assistant `message_end` 取走上膛的条目（未上膛且文本非空 → 整条按 `summary`）；用户消息（非系统类提示）→ 回答；`agent_settled` 与 `reset_session` 丢弃上膛条目。路由器仍是纯函数，只产出 `Effects.interview: Option<Captured>`，落库在 `manager::apply_effects`（ADR-030） | `PiEventRouter`、`Effects` | PRD §4.6 |
+| `agent::extension_ui`（规划，未实现） | `extension_ui_request` → UI → `extension_ui_response` | `ExtensionUiBridge` | PRD §4.6。原排在 M5，因随包扩展没有发起 `extension_ui_request` 的场景而顺延（ADR-030） |
 | `agent::commands` | 用户消息组装（固定岗位行、快捷动作文案、确认同意文案）、`prompt` / `steer` / `follow_up` 选择 | `PromptBuilder` | F-04-08、F-04-10 |
 | `agent::session_store` | **递归**扫描 `agent/sessions/**/*.jsonl`（显式 `--session-dir` 下 Pi 直接写入该目录，§6.7；递归以兼容 Pi 默认的 `--<cwd>--/` 布局），只索引 header `cwd` 等于本方向工作区的文件，解析 header 与 `session_info`，同步 `agent_sessions`，解析最近会话 | `SessionIndex` | F-04-05、PRD §4.7、ADR-005 |
 | `agent::models` | 自管 Pi 目录的模型配置：设置页表单 → `agent/pi/models.json` 读写（`providers` 对象；整文件原子替换；API Key 不进 DB / 日志 / 响应，GET 只回 `api_key_set` + 掩码）、可选的 `~/.pi/agent/models.json` 导入（用户确认，未做）、内置 provider 清单 | `ProviderInput` · `ProviderView` · `upsert_provider` · `list_providers` · `remove_provider` | F-09-02、ADR-021 |
@@ -455,7 +458,8 @@ C4 L3。
 | `storage::repos::{suggestions,tailored}` | M3。`suggestions`：`by_job` / `get` / `exists` / `list` / `insert` / `regenerate`（`revision+1`、`decisions_json` 置空、`draft`）/ `apply_review`（只写 `decisions_json` + `status`）；`tailored`：`get` / `by_job` / `list` / `count_by_suggestion` / `insert` / `update` / `set_file_path` / `delete`。两表没有唯一约束，「查找 + 写入」在同一个 `Db::with_conn` 临界区内完成 | `SuggestionRepo`、`TailoredRepo` | F-07-* |
 | `resumes::suggestions` | 建议草案（M3）：每个岗位一行（单连接临界区内「查找 + 写入」）；保存 = 条目与 JD 引用校验 → 首次插入 `revision=1`、再次保存 `revision+1` 且清空审阅层；审阅决定整单原子写入 `decisions_json`（存在任一 approved / rejected 即 `reviewed`）；rebind 重置该条决定并刷新 `evaluated_text_hash`；`get` / `by_job` / `list` 带生效值（审阅层 ?? Agent 原值）；`parse_save_input` 供 MCP 预览与重放共用，`preview_save` 只校验并统计将被丢弃的决定与旧版定制简历数 | `JdRequirements`、`SuggestionView`、`ItemView`、`SaveInput` | F-07-01 / 02 / 03 |
 | `resumes::tailored` | 定制简历（M3）：每个岗位一行；保存前置检查顺序——岗位属于方向 → 建议属于方向且同岗位 → `suggestion_revision` 一致 → 建议已 `reviewed` → `expected_revision` 规则 → 证据校验；渲染 Markdown 并写入 `<工作区>/tailored/`（`.tmp` + rename，`file_path` 相对 HOME，首次写失败删行）；`update`（界面编辑）对未变块豁免校验；`job_summaries` 供岗位详情带出 | `TailoredView`、`TailoredSummary`、`BlockView`、`SaveInput` | F-07-04 / 05 |
-| `interviews` | 会话生命周期、`plan_json`；捕获状态机；报告结构校验 + Markdown | `InterviewService`、`InterviewCapture` | F-08-* |
+| `storage::repos::interviews` | M5。`interview_sessions`：`insert`（恒以 `active` 入库；撞部分唯一索引 `interview_sessions_active_pi` 时 SQLite 只报列名，`is_active_unique_violation` 按这段文本辨认，由 `interviews` 领域模块映射为 `INTERVIEW_ACTIVE`）、`get` / `active_for_session` / `active_in_project` / `list`（最新开始在前、带上限）；`set_finished`（`active → completed \| aborted`，`UPDATE … WHERE status='active'` 并返回影响行数）；`interview_messages`：`insert_message` / `messages`（经会话表按方向过滤、按写入顺序）/ `delete_message`（快捷动作的提示没发出去时回滚）/ `counts` 与 `counts_many`（已问 / 已答 / 提示 / 跳过 / 最后题号）。所有查询强制 `project_id` | `InterviewRepo`、`InterviewRow`、`MessageRow`、`InterviewCounts` | F-08-* |
+| `interviews` | M5。`mod`：领域函数——`create` / `finish`（只由 MCP consume 调用；`finish` 先写 Markdown 再置 `completed`，文件写失败面试仍 `active`）、`preview_create` / `preview_finish`（出票前校验，与 consume 同一规则）、`abort`、`abort_for_session` / `abort_active_in_project`（自动中止）、`action`（快捷动作：校验 → 写系统行 → `pi.prompt`，发不出去就删行）、`to_suggestions`（只下发提示词）、`list` / `get` / `get_for_agent`（后者才带 `outline`）、`job_id_of`（票据的岗位作用域）、`pinned_line`；`total_score` 读取时由 `report::total_score` 重算、从不入库。`plan`：`plan_json` 与 `CreateInput` 的解析 / 规范化（维度 5–12 个、`key` 小写标识且唯一、权重合计 100、`outline` 长度 = 题量且维度已声明）。`report`：报告解析与校验（`validate` 对照 JD、已问集合、回答原文、方案维度与已确认档案项；预览与 consume 各一次）、`total_score`（Σ 权重 × 评分 / 100 × 20）、文件名、Markdown 渲染。`capture`：`parse_turn`（条目形状校验）与 `record`（回合 / 普通发言 / 回答 → 消息行，只认当前 Pi 会话的 `active` 面试，失败只记日志）。`input`（私有）：参数取值与形状检查，错误统一带 `details.field` / `details.reason`。提示词常量 `PROMPT_{HINT,NEXT,SKIP,FINISH}`（快捷动作的系统提示，均以 `[BossAgent 面试：…]` 开头，不会被记为回答）与 `PROMPT_TO_SUGGESTIONS`（「转入简历建议」的指令正文，不带面试前缀）以及 `Action::parse` 也在这里 | `InterviewSummary`、`InterviewDetail`、`Plan`、`CreateInput`、`Report`、`Captured`、`Action` | F-08-* |
 | `evidence` | 证据校验的唯一入口（MCP 与 REST 共用，ADR-028）：`EvidenceLookup` trait（`DbLookup` 基于 `ProfileItemRepo::get_many`）；`validate_suggestion_items`（条数 / 长度 / 枚举 / `safe` 必须绑定已确认同方向档案项）、`review_decisions`（批准 = 生效 `safe` 且文本自评估以来未变；`avoid` 不可批准）、`rebind`、`check_suggestion_target`（建议的方向 / 岗位 / revision）、`validate_content_blocks`（`block_id` / 类型 / 长度 / 绑定上限；事实型块与建议来源块的规则——后者须条目 approved + safe 且文本哈希一致；`prev` 中的相同块豁免）、`build_evidence_snapshot`。原排在 M2，因只服务定制简历而顺延（ADR-027） | `EvidenceItem`、`EvidenceLookup`、`SuggestionContext`、`ContentBlock`、`Decision`、`DecisionInput` | PRD §4.5、AC-07-* |
 | `conversations` | 会话读取与同步的唯一入口（M4）：`list`（每页 50）/ `get` / `get_by_job`（默认只读本地，`refresh` 先同步）/ `list_by_jobs`（MCP：显式 1–5 个岗位或缺省最近 3 个）、`sync_job` / `sync_all`（好友列表 → upsert 会话行 → 历史去重落库，内容先脱敏；全量同步只给前 20 个会话拉历史，好友列表超 5 页或会话更多即 `truncated`）、`ensure_local_from_platform`（平台写前置同步：平台与本地都没有 → `CONVERSATION_NOT_FOUND`）、`job_summary`（岗位详情 `related.conversation`）；平台写留下的外发行由同步按 `text_sha256` + 120 s 时间容差认领（`claim_rank`），不重复插行 | `ConversationSummary`、`ConversationDetail`、`ChatMessageView`、`ConversationPage`、`SyncReport` | F-10-01 / 05 / 08 / 09 |
 | `messaging` | REST / MCP 共用的平台写入口（M4）：`args`（`WriteAction` / `Channel` / `AttemptPoint` / `Caller` 与进入指纹的规范化参数）、`preview`（L1–L5 只读预检并起票；`already_sent` 5 分钟窗口）、`execute`（L6–L8，在 `PlatformWriteExecutor` 串行锁内：消费票据 → 终检 → 点前同步 → T1 只读预占 → 通道准备 → T2 尝试点 → 平台 I/O → 权威核验 → T3 终态）、`reconcile`（启动对账）、`resolve`（待核对补录）、`events`（`attempt.update` / `conversation.update` / 审计 `platform.write`） | `PlatformWriteExecutor`、`WriteOutcome`、`OutcomeStatus`、`WriteAttemptView`、`WriteLimits`、`PreviewOutcome` | F-10-02 ~ 07、ADR-017 |
@@ -464,7 +468,7 @@ C4 L3。
 | `audit` | `audit_log` 表 + `logs/agent-audit.log` JSONL；脱敏 | `AuditService` | PRD §4.5、F-09-06 |
 | `env_detect` | Node / Pi / Python（M0）、Chrome（M1，候选路径 + 注册表 `App Paths` + 版本）、ChromeDriver（M4：定位规则同 `DriverManager`，`--version` 读不到或大版本与 Chrome 不一致只在报告里给指引）检测 | `EnvReport`、`ToolReport` | F-09-01、§17 |
 | `process` / `pid_file` | 隐藏窗口的子进程调用、按镜像名查询进程、`taskkill`；单实例 pid 文件 | — | PRD §6.8 |
-| `workspace` | 创建方向目录、渲染 `AGENTS.md`（M1 起含「采集方向」段）/ `.pi/mcp.json`、删除时的规范化路径校验（删除前先关闭该方向已登记的 Chrome）、`safe_name`（文件名里的可读部分，M2 起用于简历文件） | `Workspace` | F-01-01 / 03、F-03-01 |
+| `workspace` | 创建方向目录、渲染 `AGENTS.md`（M1 起含「采集方向」段）/ `.pi/mcp.json`、删除时的规范化路径校验（删除前先关闭该方向已登记的 Chrome）、`safe_name`（文件名里的可读部分，M2 起用于简历文件，M5 起也用于面试报告文件名）；方向工作区的 `interviews/` 目录（M5，面试报告 Markdown） | `Workspace` | F-01-01 / 03、F-03-01 |
 
 唯一具备拆 crate 条件的是 `zhipin::{protocol,ws,mqtt,history,mask}`（零业务依赖，BossKit 单测可移植）；v1 不拆，待需要独立跑 BossKit 对照测试时再评估（ADR-001）。
 
@@ -488,10 +492,11 @@ agent::*  ──▶ bus（只路由事件与转发命令，不依赖业务 servi
 2. `evidence` 被 `mcp::tools::resumes` 与 `api::rest::{suggestions,tailored}` 共同依赖；禁止在任一侧复制校验逻辑（AC-07-1 ~ 8 的单一实现点）。
 3. `zhipin::{protocol,ws,mqtt,history,mask}` 是纯逻辑，不依赖 `storage` / `state`，只接收 Cookie / 参数并返回结果；`zhipin::{throttle,breaker}` 与 `browser::{page,driver,probe,focus}` 只读写各自的 settings 键与实例登记，`browser::{greet,message,wechat}` 只读传入的岗位行。**`platform_write_attempts` / `chat_messages` / `conversations` 的写入与平台写审计只在 `messaging` / `conversations` 里**——`zhipin::*` 与 `browser::*` 不落业务表、不审计平台写。
 4. `browser_lock` 是 `AppState` 中的全局单例；`tasks::*`、`browser::*` 与 `messaging` 全部使用 `try_acquire`，忙即 409，不等待。
-5. `agent::*` 不依赖业务 services；它只做事件路由与命令转发，面试捕获通过 `interviews::capture` 暴露的纯函数。
+5. `agent::*` 不依赖业务 services；它只做事件路由与命令转发。`PiEventRouter` 是纯函数（不碰数据库），面试捕获只经它产出 `Effects.interview`；落库是 `agent::manager::apply_effects` 调 `interviews::capture::record`——与同一处的会话索引同步 `session_store::sync` 属于同一个豁免，路由器不得再做 I/O（ADR-030）。
 6. REST 与 MCP 的平台写只能调用 `messaging::preview` / `messaging::execute`（全局 `PlatformWriteExecutor`）；禁止分别实现预检、节流、预占或发送流程。
 7. 所有 repos 方法的第一个上下文参数携带 `project_id`；跨方向引用一律返回 `EvidenceError::CrossProject` / `NotFound`。
 8. （M2）档案项、候选、评估的校验只有一份实现：REST 与 MCP 都调用 `profile::items` / `jobs::candidates` / `jobs::assessment`。MCP 预览走 `plan_*` / `preview_*`，重放与 REST 走 `apply_*` / `put` / `save`；预览与重放都按**当前库**判定（`plan_*` 只读不写），票据参数即规范化后的参数，因此同参重放的结果与用户在卡片上看到的一致（除非期间用户改过数据，此时以当前库为准）。`upsert_profile_items` 省略 `resume_id` 时，服务端在预览签发与重放消费前都把“最新版本”解析为具体 id 纳入票据参数；期间最新版本变化会使原始省略参数的重放指纹不符并返回 409，不得静默改写用户批准的简历版本。
+9. （M5）面试的创建与完成只有 `mcp::tools::interviews` → `confirm.consume` → `interviews::create` / `interviews::finish` 一条路；REST 不得新增创建 / 完成端点，也不得代写报告或简历建议草案。报告事实校验只有 `interviews::report::validate` 一个实现点，预览与 consume 都调用它；`total_score` 只由 Rust 计算。`outline` 只经 `interviews::get_for_agent`（MCP `get_interview`）出 Agent，REST 视图不得带出。
 
 ### 5.3 Electron 主进程
 
@@ -512,9 +517,9 @@ agent::*  ──▶ bus（只路由事件与转发命令，不依赖业务 servi
 | 层 | 内容 |
 |---|---|
 | 页面 | `Chat`（默认）、`Jobs`、`Resume`、`Interviews`、`Settings`；`App.tsx` 切换，不引入路由库 |
-| hooks | `useAgentStream`（WS 连接、`last_seq` 补偿、快照；连接按 `project_id` 重建，重建时重置流状态但保留 `connection` / `lastSeq`）、`useProjects`（列表 / 新建 / 切换 / 重命名 / 两步删除；快照 `project_id` 与本地不一致时自动重载——例如 Agent 经 MCP 创建了方向）、`useSettings`（附录 F 键、主题、语言）、`useTaskStream`（M1：`/ws/tasks` 全局任务流——快照优先、`latest_seq` 补偿、`events_complete=false` 时改读 `/api/tasks/current`、lagged → 重发快照去重）。岗位页与采集配置不用 hook：`jobs/jobsQuery.ts`（查询参数 ↔ 筛选表单）、`jobs/display.ts`（展示格式化）、`collection/configForm.ts`（表单 ↔ 配置补丁）是纯函数模块；M2 加入 `useProfile`（档案列表 + 三态计数，`stream.profileUpdated` 变化即重拉）；M4：`useAgentStream` 增加 `conversationUpdated`（按岗位记录 `conversation.update` 的流序号，驱动岗位抽屉重拉本地会话），`useTaskStream` 的状态增加 `breaker`（快照 + `breaker.tripped` / `breaker.reset` 合并出的熔断镜像）与 `activeAttempt`（快照 + `attempt.update`，在途时驱动监督横幅，终态保留为「最近一次」直到下次尝试或新连接的快照把它置空）。确认票据的逻辑一直在 `Chat` 页内（经 `api.confirmations`），`useInterview` 随 M5 加入 |
+| hooks | `useAgentStream`（WS 连接、`last_seq` 补偿、快照；连接按 `project_id` 重建，重建时重置流状态但保留 `connection` / `lastSeq`）、`useProjects`（列表 / 新建 / 切换 / 重命名 / 两步删除；快照 `project_id` 与本地不一致时自动重载——例如 Agent 经 MCP 创建了方向）、`useSettings`（附录 F 键、主题、语言）、`useTaskStream`（M1：`/ws/tasks` 全局任务流——快照优先、`latest_seq` 补偿、`events_complete=false` 时改读 `/api/tasks/current`、lagged → 重发快照去重）。岗位页与采集配置不用 hook：`jobs/jobsQuery.ts`（查询参数 ↔ 筛选表单）、`jobs/display.ts`（展示格式化）、`collection/configForm.ts`（表单 ↔ 配置补丁）是纯函数模块；M2 加入 `useProfile`（档案列表 + 三态计数，`stream.profileUpdated` 变化即重拉）；M4：`useAgentStream` 增加 `conversationUpdated`（按岗位记录 `conversation.update` 的流序号，驱动岗位抽屉重拉本地会话），`useTaskStream` 的状态增加 `breaker`（快照 + `breaker.tripped` / `breaker.reset` 合并出的熔断镜像）与 `activeAttempt`（快照 + `attempt.update`，在途时驱动监督横幅，终态保留为「最近一次」直到下次尝试或新连接的快照把它置空）。M5：`useAgentStream` 的状态增加 `interview`（每场面试记住最新流序号的 `interview.update`）；`useInterview`（挂载 / 切方向 / 切会话 / 补偿重载后以 `GET /api/interviews?status=active` 水合，之后吃流事件；只暴露绑定在**当前 Pi 会话**上的那场——晚于水合基线的事件以事件为准，不晚于基线的只保留「报告已生成」，`aborted` 不显示；`pickCurrentInterview` 是纯函数）。确认票据的逻辑一直在 `Chat` 页内（经 `api.confirmations`） |
 | API | `api.ts` 的 `request<T>()`，`API_BASE = ''`（**同源**：打包版页面由 Rust 托管，dev 经 Vite 代理，二者对渲染进程等价）；无令牌逻辑（主进程注入）；WebSocket 为 `ws://${location.host}/ws/agent`（打包同源，dev 由 Vite 代理）；Rust 以 `BOSSAGENT_DEV=1` 把 Vite 的 `http://localhost:<vitePort>` 加入 Origin 白名单；**不使用查询参数 ticket**（令牌不进 URL） |
-| 富内容 | `react-markdown` + `remark-gfm`；工具卡片 / 确认卡片 / 平台写卡片为独立组件（后两者共用 `confirmationUi.tsx` 的票据状态徽标与倒计时）；M4 加入平台写横幅（熔断 + 在途尝试）与设置页的待核对列表，面试横幅随 M5 加入 |
+| 富内容 | `react-markdown` + `remark-gfm`；工具卡片 / 确认卡片 / 平台写卡片为独立组件（后两者共用 `confirmationUi.tsx` 的票据状态徽标与倒计时）；M4 加入平台写横幅（熔断 + 在途尝试）与设置页的待核对列表；M5 加入对话页的面试横幅、模拟面试配置弹窗与面试页的报告视图（总分 + 内联 SVG 雷达图） |
 | i18n | `i18next` + `react-i18next`，`zh-CN.json` / `en.json`（复数键 `_one` / `_other`）；中文为主 |
 
 M0 已落地组件：`PageHeader`（`app-drag` 可拖拽标题栏）、`StatusBadge`、`ProjectSwitcher`（侧栏方向下拉：切换 / 行内重命名 / 两步删除 / 行内新建）、`SessionList`、`MessageList` / `MarkdownView` / `ToolCard` / `ConfirmationCard` / `ChatInput`、`ModelForm`（provider 表单 → `PUT /api/agent/providers/:id` → 轮询 `GET /api/agent/state` 直至非 `spawning / switching / stopping` → 刷新模型列表 → `PUT /api/agent/model`）；页面 `Chat`（默认）· `Settings`（模型 · Pi 与环境 · 外观 · 桌面 · 诊断 · 审计）· `Jobs` / `Resume` / `Interviews` 占位。类型约束：`PiAgentEvent` 保持**严格联合**（不加 `{type: string; …}` 兜底成员，否则 TS 无法按 `type` 收窄）；Pi 事件字段一律容错读取。
@@ -527,6 +532,8 @@ M3 已落地组件：`Resume` 页改为「档案 / 建议审阅 / 定制简历�
 
 M4 已落地组件：`JobDrawer` 新增「与 HR 沟通」小节 `ConversationSection`——该岗位的本地脱敏会话（HR 姓名 · 职位、是否已打招呼、换微信状态、消息列表带时间 / 方向 / 外发消息的送达状态、「刷新对话」= `POST /api/jobs/:id/conversation/sync`）、通道下拉（默认 = 不传 `channel`，由服务端按动作取缺省：招呼 / 换微信 page、消息 mqtt；也可指定 page / mqtt）、「发送默认招呼」（已打过招呼时禁用）、「换微信」（已交换时禁用；该动作只有页面通道）与「让 Agent 起草」（固定岗位并切到对话页，预填「起草一条只问一个具体问题的消息」）。界面发起的平台写一律经 REST 预览出票并登记为**界面票据**（`App` 级 `uiWriteTickets`：票据 id → `{action, jobId, channel, text?}`），随即切到对话页；预览阶段就判定「已打招呼 / 已交换 / 已发送」时不出票，只提示并重拉本地会话。`ConfirmationCard` 对三个平台写动作（`send_greeting` / `send_message` / `exchange_wechat`）改为渲染 `PlatformWriteCard`：目标（公司 · 职位）· 通道 · `boss_job_id` 对齐徽标 ·「这将真实发送到 BOSS」· 完整原文（只有 `send_message` 可编辑，「编辑并重新预览」= 用新文本 REST 再预览，服务端把旧票据置为 `rejected(superseded)`，新票据按界面路径执行；重新预览直接得出结论时作废旧票并只报结论）· 批准 / 拒绝 / 重试 · 页面通道的「在浏览器中查看」（`POST /api/browser/focus`，切换期间其余按钮禁用）。界面票据批准后由 `Chat` 直接调 REST `execute`（重传与预览一致的参数，ADR-015），结论交给顶部横幅；Agent 起票的仍 `notifyApproved` 让 Agent 重放；拒绝界面票据后不通知 Agent。`PlatformWriteBanners`（`App` 级，所有页面可见）依次显示：① 熔断横幅（scope · 原因 · 时间 +「去设置」）② 在途尝试「正在执行：公司 · 职位」（页面通道带「在浏览器中查看」）③ 最近一次界面执行的结论（`unverified` 附「请在 BOSS App 中确认，系统不会自动重发」与「去待核对」）。`Settings` 页新增 `BreakerPanel`（两个 scope 的状态与「解除熔断」= `POST /api/settings/breaker/reset`）、`AttemptReviewList`（`GET /api/attempts?status=needs_manual_review` → 每条补录「已发送」/「未发送」）与 `PageProbePanel`（仅 `import.meta.env.DEV` 渲染的只读页面探针：选岗位与流程 → `POST /api/dev/page-probe` → 可复制的诊断 JSON）。纯逻辑 `messaging/write.ts`（动作 / 通道判定、缺省通道、票据 → 执行参数、与后端规则一致的 `validateOutgoing`（只用于即时反馈）、`writeErrorText`）与 `dev/probe.ts`（探针请求体与报告摘要）；`agent/toolSummary.ts` 覆盖 5 个新工具；i18n 新增键组 `conversation.*` / `write.*` / `breaker.*` / `attempts.*` / `probe.*` / `env.chromedriver.*`（zh-CN / en 同步，`locales.test.ts` 保证一致）。
 
+M5 已落地组件：`Interviews` 页由占位改为面试页（历史列表 + 状态筛选 → 详情：岗位 · 模式 · 难度 · 题量 · 状态 · 进度 · 用时、评估维度、按题号分组的问答记录——题号 0 的开场与总评单独成组、`InterviewReport`（总分、维度表、`RadarChart`（内联 SVG，五圈网格，不引入图表库）、逐题点评（亮点 / 不足 / 参考要点，证据按来源显示为回答原文 `[P-n]` 待确认，`[P-n]` 可点击切到档案页定位）、JD 缺口表、改进建议、简历建议）；`aborted` 显示「已中止」且没有报告区；操作有「放弃」（仅 `active`）、「重新面试」（配置弹窗 → 对话页）、「转入简历建议」（已完成且报告含建议 → 对话页并固定岗位）、「回到岗位」「报告位置」（桌面桥接 `openPath`））。对话页 `InterviewBanner`（`interviews/` 目录下）：当前 Pi 会话有 `active` 面试时显示岗位 · 模式 · 第 n/N 题 · 已用时，给出提示 / 下一题 / 跳过 / 结束面试（REST `/action`）与放弃（REST `/abort`）；Pi 未就绪 / 正在回复、还没出题、或「提交面试报告」票据待批准时按钮禁用（`interviews/progress.ts` 的 `actionDisabledReason`，与服务端 409 规则一致）；面试完成后变成「报告已生成 → 查看报告」（切到面试页并定位），可关闭。`InterviewConfigModal`（模式 / 难度 / 题量 / 是否基于简历追问，默认技术面 · 自适应 · 8 题 · 基于简历）由 `JobDrawer` 的「模拟面试」与面试页的「重新面试」打开：只把 `/skill:mock-interview …` 提示词**预填**到对话输入框并固定岗位，由用户发送。`JobDrawer` 另加「模拟面试记录」（`related.interviews`，至多 20 条）。纯逻辑 `interviews/{config,progress,report}.ts`（配置选项与提示词、进度与按钮可用性、报告分组 / 维度行 / 标签）；`App` 级 `interviewsFocusId` + `openInterview(id)` 供横幅与抽屉深链；`PlaceholderPage.tsx` 与「即将上线」文案随之删除；`agent/toolSummary.ts` 覆盖 4 个新工具；i18n 新增键组 `interviews.*`。
+
 ### 5.5 Pi 扩展 `bossagent.ts`
 
 随包以 `-e` 加载，职责严格限定（见 §9.8）：
@@ -536,7 +543,7 @@ M4 已落地组件：`JobDrawer` 新增「与 HR 沟通」小节 `ConversationSe
 | `resources_discover` | 返回 `{skillPaths:[<资源目录>/skills/*]}`，无需复制到工作区 |
 | `before_agent_start`（M1） | 把随包 `<资源目录>/skills/*/SKILL.md` 原文内联进系统提示的自定义段 `bossagent_skills`（目录为空则删除该段）。原因见 §5.7：Pi 1.6 只在启用 `read` / `bash` 时才自己把技能放进系统提示，而 BossAgent 只给模型 MCP 工具；`resources_discover` 仍照常贡献 `skillPaths`。内联的是磁盘上的当前内容，每次会话开始时读取 |
 | `pi.registerCommand("bossagent:health", {description, handler})` | handler **返回 void**（Pi 1.6 扩展 API），以 `pi.appendEntry("bossagent.health", {tools: pi.getActiveTools(), model, piVersion})` 写入自定义条目；`prompt "/bossagent:health"` 的响应 `disposition:"handled"` 由 **Pi 自身判定**（扩展命令不启动模型回合），不是 handler 的返回值（附录 A）。`getActiveTools()` 返回当前激活工具名（`getAllTools()` 含未激活工具，不可用）；Rust 从 `entry_appended` 读取并在快照 / 设置页显示工具数 `health_tools`（Pi `get_state` 不返回工具列表） |
-| `message_end` | 面试会话 active 时解析可见标记（ADR-006），`pi.appendEntry("bossagent.interview_turn", {kind, question_no})` |
+| `message_end`（M5） | 只看 assistant 消息，且跳过 `stopReason` 为 `aborted` / `error` 的；取消息文本交给同目录的 `interview-turn.mjs`（纯 ESM、零依赖，Node 测试与 mock Pi 直接导入同一个文件）解析可见标记（ADR-006 / ADR-030），有标记才 `pi.appendEntry("bossagent.interview_turn", {version: 1, text, segments: [{kind, text, question_no?}]})`。扩展不知道当前有没有 `active` 面试——那由 Rust 落库时判定 |
 | 不处理 `project_trust` | 见 ADR-004 |
 
 ### 5.6 Python sidecar `worker.py`
@@ -563,12 +570,12 @@ M4 已落地组件：`JobDrawer` 新增「与 HR 沟通」小节 `ConversationSe
     tailor-resume/SKILL.md
     mock-interview/SKILL.md
     hr-communication/SKILL.md
-  pi-extensions/bossagent.ts
+  pi-extensions/bossagent.ts    # 加载时相对导入同目录的 interview-turn.mjs（M5）
   web/                            # 渲染进程构建产物
   crawler/                        # PyInstaller one-dir（M6 打包；M1–M5 为源码 + 本机 Python，ADR-023）
 ```
 
-M1 随包只有 `job-search`；M2 起随包 `job-search` 与 `resume-match`（流程 A 解析简历档案 / B 生成求职画像 / C 岗位匹配分析）；M3 起加 `tailor-resume`（流程 A 生成建议草案 / B 生成定制简历，两条流程之间必须停下等用户审阅）；M4 起加 `hr-communication`（流程前的准备：读岗位与对话；流程 A 发送默认招呼 / B 起草并发送单条消息 / C 交换微信——每一步平台写单独预览确认、展示全文、如实回报核验结果，`unverified` 不说成已送达，不自行换通道），`mock-interview` 随 M5 加入。`resume-match` 末尾指向 `tailor-resume`。Skill 内容见 PRD §4.3；Skill ↔ 工具 ↔ 确认的对应关系见附录 E。
+M1 随包只有 `job-search`；M2 起随包 `job-search` 与 `resume-match`（流程 A 解析简历档案 / B 生成求职画像 / C 岗位匹配分析）；M3 起加 `tailor-resume`（流程 A 生成建议草案 / B 生成定制简历，两条流程之间必须停下等用户审阅）；M4 起加 `hr-communication`（流程前的准备：读岗位与对话；流程 A 发送默认招呼 / B 起草并发送单条消息 / C 交换微信——每一步平台写单独预览确认、展示全文、如实回报核验结果，`unverified` 不说成已送达，不自行换通道）；M5 起加 `mock-interview`（读 JD 与已确认档案 → 给出方案并 `create_interview` → 逐题问答，每条消息以可见标记开头、一条只问一题 → 用户同意结束后 `get_interview` 重读、生成报告并 `finish_interview`；对 `[BossAgent 面试：…]` 系统提示按标记回话），五个技能齐全。`resume-match` 末尾指向 `tailor-resume`。Skill 内容见 PRD §4.3；Skill ↔ 工具 ↔ 确认的对应关系见附录 E。
 
 **技能如何进入模型上下文**（M1 实测 Pi 1.6 行为）：Pi 自己只在启用了 `read` 或 `bash` 工具时才把发现的技能写入系统提示（它假定模型能自行读取 SKILL.md），而 BossAgent 以 `--tools "mcp__bossagent__*"` 只给模型 MCP 工具——此时 `resources_discover` 注入的 `skillPaths` 被发现却不展示。因此扩展在 `before_agent_start` 把随包 `<资源目录>/skills/*/SKILL.md` 原文内联进系统提示的自定义段 `bossagent_skills`（§5.5、§9.8），对模型等价于 Pi 原生展示。加载规则沿用 Pi：front-matter 的 `name` 等于目录名且匹配 `^[a-z0-9-]+$`、`description` 单行非空。`tests/skills.rs` 校验每个技能「使用的工具」段里的工具都在真实 `/mcp` 目录中、确认口径与工具注解 / schema 一致，且扩展仍含内联钩子。
 
@@ -580,22 +587,23 @@ M1 随包只有 `job-search`；M2 起随包 `job-search` 与 `resume-match`（�
 BossAgent/
   docs/                 PRD.md · ARCHITECTURE.md · spikes/MQTT-SPIKE.md
   backend/              Rust 单 crate bossagent-backend：Cargo.toml · src/{main.rs, lib.rs, config.rs, error.rs, state.rs, bus.rs, audit.rs, workspace.rs, env_detect.rs, pid_file.rs, process.rs, util.rs, test_support.rs} · src/conversations.rs（M4）
-                        src/api/{mod, auth, ws}.rs · src/api/rest/{mod, health, env, projects, confirmations, agent, sessions, settings, audit, system, tasks, jobs, resumes, profile, candidates, suggestions, tailored}.rs · src/api/rest/{conversations, messaging, attempts, browser, dev}.rs（M4）
-                        src/mcp/{mod, context, confirm, envelope}.rs · src/mcp/tools/{mod, projects, collection, jobs, resumes, profile, candidates, messaging}.rs
+                        src/api/{mod, auth, ws}.rs · src/api/rest/{mod, health, env, projects, confirmations, agent, sessions, settings, audit, system, tasks, jobs, resumes, profile, candidates, suggestions, tailored}.rs · src/api/rest/{conversations, messaging, attempts, browser, dev}.rs（M4）· src/api/rest/interviews.rs（M5）
+                        src/mcp/{mod, context, confirm, envelope}.rs · src/mcp/tools/{mod, projects, collection, jobs, resumes, profile, candidates, messaging}.rs · src/mcp/tools/interviews.rs（M5）
                         src/agent/{locate, pi_proc, rpc_client, events, session_store, models, manager}.rs
                         src/jobs/{mod, config, normalize, query, candidates, assessment}.rs · src/scoring/{mod, coarse}.rs · src/zhipin/{mod, http, user, cookies, cities, filters}.rs · src/zhipin/{protocol, ws, mqtt, history, mask, throttle, breaker}.rs（M4）
                         src/profile/{mod, items, summary, rescore}.rs · src/resumes/{mod, parser, service, suggestions, tailored}.rs · src/evidence/mod.rs（M3）
                         src/tasks/{sidecar, queue, events, logs, service, login, collection}.rs · src/browser_lock.rs · src/browser/{mod, instance, cdp}.rs · src/browser/{webdriver, driver, scripts, page, greet, message, wechat, probe, focus}.rs + src/browser/scripts/*.js（M4：17 个页面脚本，附录 D）
                         src/messaging/{mod, args, preview, execute, reconcile, resolve, events}.rs（M4：平台写的唯一实现）
-                        src/storage/{db, migrations}.rs · src/storage/repos/{projects, sessions, settings, audit, tasks, jobs, resumes, profile, candidates, suggestions, tailored}.rs · src/storage/repos/{conversations, attempts}.rs（M4）
-                        migrations/V1__baseline.sql · V2__jobs_encrypt_job_id.sql（M2–M4 均无新迁移：M2 的三张表与 `agent_assessment_json`、M3 的 `resume_suggestions` 与 `tailored_resumes`、M4 的 `conversations` / `chat_messages` / `platform_write_attempts` 都已在基线，ADR-014、ADR-028）
+                        src/interviews/{mod, plan, report, capture, input}.rs（M5：领域函数、方案与报告校验、捕获落库）
+                        src/storage/{db, migrations}.rs · src/storage/repos/{projects, sessions, settings, audit, tasks, jobs, resumes, profile, candidates, suggestions, tailored}.rs · src/storage/repos/{conversations, attempts}.rs（M4）· src/storage/repos/interviews.rs（M5）
+                        migrations/V1__baseline.sql · V2__jobs_encrypt_job_id.sql · V3__interview_report_path.sql（M5：`interview_sessions.report_path`；M2–M4 均无新迁移——M2 的三张表与 `agent_assessment_json`、M3 的 `resume_suggestions` 与 `tailored_resumes`、M4 的 `conversations` / `chat_messages` / `platform_write_attempts` 都已在基线，ADR-014、ADR-028）
                         examples/resume_probe.rs（开发期探针：对单个简历文件打印解析统计，不写文件）
-                        tests/（57 个集成测试文件）{rpc_framing, pi_lifecycle, pi_smoke, new_session, agent_rest, ws_agent, rest_api, shutdown, workspace, mcp_tools, mcp_collection, mcp_jobs, projects_config, tasks_rest, tasks_ws, sidecar_contract, skills, browser_lock, cdp_preflight, zhipin_http, task_login, task_collection, process_partial, jobs_repo, jobs_query, jobs_perf, filters_meta, mqtt_spike, resumes, profile, profile_rescore, candidates, mcp_profile, mcp_candidates, suggestions, tailored, mcp_resumes}.rs · M4：{conversations, messaging_preview, mcp_messaging, greeting_mqtt, greeting_page, message_mqtt, message_page, wechat_page, mqtt_transport, ticket_rules, throttle_rules, executor_contention, identity_mismatch, fault_matrix, messaging_reconcile, attempts_rest, breaker_reset, browser_focus, page_probe, health}.rs
-                        tests/common/{mod, mcp, ws, fake_sidecar, boss_mock, jobs}.rs（测试服务器、假 sidecar、BOSS mock、共享岗位数据集）· M4：{mqtt_mock, webdriver_mock, cdp_mock, writes}.rs（进程内 MQTT broker、WebDriver / CDP mock、平台写夹具）· tests/mock/{pi-mock.mjs, fake_chrome.py}
+                        tests/（58 个集成测试文件）{rpc_framing, pi_lifecycle, pi_smoke, new_session, agent_rest, ws_agent, rest_api, shutdown, workspace, mcp_tools, mcp_collection, mcp_jobs, projects_config, tasks_rest, tasks_ws, sidecar_contract, skills, browser_lock, cdp_preflight, zhipin_http, task_login, task_collection, process_partial, jobs_repo, jobs_query, jobs_perf, filters_meta, mqtt_spike, resumes, profile, profile_rescore, candidates, mcp_profile, mcp_candidates, suggestions, tailored, mcp_resumes}.rs · M4：{conversations, messaging_preview, mcp_messaging, greeting_mqtt, greeting_page, message_mqtt, message_page, wechat_page, mqtt_transport, ticket_rules, throttle_rules, executor_contention, identity_mismatch, fault_matrix, messaging_reconcile, attempts_rest, breaker_reset, browser_focus, page_probe, health}.rs · M5：interviews.rs
+                        tests/common/{mod, mcp, ws, fake_sidecar, boss_mock, jobs}.rs（测试服务器、假 sidecar、BOSS mock、共享岗位数据集）· M4：{mqtt_mock, webdriver_mock, cdp_mock, writes}.rs（进程内 MQTT broker、WebDriver / CDP mock、平台写夹具）· tests/mock/{pi-mock.mjs, fake_chrome.py} · tests/fixtures/interview-turn.json（M5：回合解析器在 Node 与 Rust 两侧共用的用例）
   desktop/              Electron（独立 npm 项目）：main.mjs · boss-login.mjs · preload.cjs · package.json（含 electron-builder `build` 配置）· scripts/{run-desktop-dev.mjs, build-backend.mjs, build-sidecar.mjs}
-  web/                  React + Vite 6 + Tailwind 4（独立 npm 项目）：src/{pages, components, hooks} · components/profile/{ResumeUploader, ProfileItemList, ProfileItemCard, ProfileItemModal, ResumeTextDrawer}.tsx · components/resumes/{ReviewPanel, SuggestionCard, TailoredPanel, TailoredEditor, EvidenceBadge}.tsx · components/settings/{BreakerPanel, AttemptReviewList, PageProbePanel}.tsx（M4）· src/jobs/{jobsQuery, display, candidates}.ts · src/profile/{autoParse, batch, display, upload, styles}.ts · src/resumes/{suggestions, tailored}.ts · src/chat/pinned.ts · src/agent/{ready, profileRefs, toolSummary}.ts · src/collection/configForm.ts · src/messaging/write.ts · src/dev/probe.ts（M4）· api.ts · agentGuard.ts · types.ts · desktop.d.ts · vite-env.d.ts · theme.ts · util.ts · i18n/ · styles/ · vite.config.ts；Vitest（19 个文件）：api.test.ts · hooks/{useAgentStream, useTaskStream}.test.ts · jobs/{jobsQuery, candidates}.test.ts · collection/configForm.test.ts · profile/{autoParse, batch, display, upload}.test.ts · resumes/{suggestions, tailored}.test.ts · chat/pinned.test.ts · agent/{ready, profileRefs, toolSummary}.test.ts · i18n/locales.test.ts · messaging/write.test.ts · dev/probe.test.ts（M4）
+  web/                  React + Vite 6 + Tailwind 4（独立 npm 项目）：src/{pages, components, hooks} · components/profile/{ResumeUploader, ProfileItemList, ProfileItemCard, ProfileItemModal, ResumeTextDrawer}.tsx · components/resumes/{ReviewPanel, SuggestionCard, TailoredPanel, TailoredEditor, EvidenceBadge}.tsx · components/settings/{BreakerPanel, AttemptReviewList, PageProbePanel}.tsx（M4）· src/jobs/{jobsQuery, display, candidates}.ts · src/profile/{autoParse, batch, display, upload, styles}.ts · src/resumes/{suggestions, tailored}.ts · src/chat/pinned.ts · src/agent/{ready, profileRefs, toolSummary}.ts · src/collection/configForm.ts · src/messaging/write.ts · src/dev/probe.ts（M4）· src/interviews/{InterviewBanner, InterviewConfigModal, InterviewReport, RadarChart}.tsx · src/interviews/{config, progress, report}.ts · src/hooks/useInterview.ts（M5）· api.ts · agentGuard.ts · types.ts · desktop.d.ts · vite-env.d.ts · theme.ts · util.ts · i18n/ · styles/ · vite.config.ts；Vitest（23 个文件）：api.test.ts · hooks/{useAgentStream, useTaskStream, useInterview}.test.ts · jobs/{jobsQuery, candidates}.test.ts · collection/configForm.test.ts · profile/{autoParse, batch, display, upload}.test.ts · resumes/{suggestions, tailored}.test.ts · chat/pinned.test.ts · agent/{ready, profileRefs, toolSummary}.test.ts · i18n/locales.test.ts · messaging/write.test.ts · dev/probe.test.ts（M4）· interviews/{config, progress, report}.test.ts（M5）
   crawler/              Python：worker.py（命令分发 + 线程模型 + 自检）· protocol.py（Backend 协议与数据类）· boss_crawler.py（DrissionPage 登录 / 采集 / 断点续采）· golden/（命令与事件样例）· requirements.txt
-  resources/            pi-extensions/bossagent.ts · skills/{job-search, resume-match, tailor-resume, hr-communication}/SKILL.md
+  resources/            pi-extensions/bossagent.ts · pi-extensions/interview-turn.mjs + interview-turn.test.mjs（M5：面试回合解析器及其 Node 测试；测试文件不随安装包发布）· skills/{job-search, resume-match, tailor-resume, hr-communication, mock-interview}/SKILL.md
   scripts/              check-pi.mjs（读全局 Pi package.json，版本 ≠ 1.6.x 退出码 1）
   package.json          根：engines.node ≥ 22.19；scripts dev / check:pi / build
   .gitignore            target/ · node_modules/ · dist/ · release/ · *.db* · logs/ · __pycache__/ · /resume/（仓库根的真实简历样本，只在本机用于解析验证，永不入库）
@@ -690,12 +698,12 @@ node "<Pi 包目录>/dist/bundle/cli.js"
 ### 6.6 事件路由与面试捕获
 
 ```text
-Pi stdout ──▶ agent::rpc_client（分帧）──▶ PiEventRouter
+Pi stdout ──▶ agent::rpc_client（分帧）──▶ PiEventRouter（纯函数，只产出 Effects）
    ├──▶ bus            附 project_id · seq 递增 ──▶ /ws/agent ──▶ UI
-   ├──▶ interviews     面试会话 active 时的捕获（见下）
+   ├──▶ interviews     面试捕获：Effects.interview → manager::apply_effects 调 interviews::capture::record 落库（见下）
    ├──▶ session_store  session_info_changed / entry_appended → 索引同步
    ├──▶ pi_proc        agent_start / agent_settled → 状态机
-   └──▶ extension_ui   extension_ui_request → UI → extension_ui_response
+   └──▶ extension_ui   （规划，未实现）extension_ui_request → UI → extension_ui_response
 ```
 
 **Pi 事件 → UI 映射**（扩展 PRD §4.6）：
@@ -709,22 +717,27 @@ Pi stdout ──▶ agent::rpc_client（分帧）──▶ PiEventRouter
 | `tool_execution_start` | 透传 | 插入工具卡片（中文名 + 参数摘要） |
 | `tool_execution_update` | 透传 | 更新进度 |
 | `tool_execution_end` | 透传；`result` 是 Pi 的 ToolResult 包装 `{"content":[{"type":"text","text":"…"}],"details":{}}` + 顶层 `isError`（Pi 文档未记载 MCP 原始 `structuredContent`），Rust 解析 `result.content[].text` 为 BossAgent JSON 信封，含 `requiresConfirmation` → 发 `confirmation.created` | 卡片显示结果；渲染确认卡片 |
-| `message_end` | 透传；面试捕获；首条**用户**消息后 `set_session_name`（前 20 字；跳过斜杠命令、确认同意等系统类消息） | 用最终消息替换流式内容 |
-| `agent_end` / `agent_settled` | `agent_settled` → 状态 Ready | 恢复输入框；面试 active 则刷新进度 |
+| `message_end` | 透传；面试捕获（见下）；首条**用户**消息后 `set_session_name`（前 20 字；跳过斜杠命令、确认同意等系统类消息） | 用最终消息替换流式内容 |
+| `agent_end` / `agent_settled` | `agent_settled` → 状态 Ready；丢弃上膛的回合条目 | 恢复输入框；面试进度随 `interview.update` 总线事件刷新（M5） |
 | `queue_update` | 透传 | 显示排队中的 steer / follow-up |
-| `extension_ui_request` | 转 `extension_ui` 桥 | 弹出 confirm / select / input |
+| `extension_ui_request` | （规划，未实现）转 `extension_ui` 桥 | 弹出 confirm / select / input |
 | `extension_error` | 透传 + 日志 | 设置页显示扩展错误 |
-| `entry_appended` | `customType = bossagent.health / bossagent.interview_turn` 分别处理 | 设置页工具数 / 面试进度 |
+| `entry_appended` | `customType = bossagent.health / bossagent.interview_turn` 分别处理：前者取工具数；后者校验形状后上膛，等下一条 assistant `message_end` 来取 | 设置页工具数 /（落库后经 `interview.update`）面试进度 |
 | `compaction_*`、`auto_retry_*`、`summarization_retry_*` | 透传 | 轻量状态提示 |
 | 进程退出 | 状态 Crashed | 提示 + "重启 Pi" |
 
-**面试捕获**（ADR-006，F-08-04）：`message_end` 只携带 role 与内容块，"追问"与"下一题"无法从 role 区分，因此：
+**面试捕获**（ADR-006，M5 按 ADR-030 落地，F-08-04）：`message_end` 只携带 role 与内容块，"追问"与"下一题"无法从 role 区分，因此：
 
-1. `mock-interview` skill 要求面试官每条消息以可见标记开头：`【第N题】`、`【追问】`、`【提示】`、`【点评】`；无标记的 assistant 消息记为 `summary`。
-2. 随包扩展在 `message_end` 钩子中解析标记，`pi.appendEntry("bossagent.interview_turn", {kind, question_no})`；Rust 从 `entry_appended` 读取。
-3. Rust 只为 `(project_id, pi_session_id)` 与当前 Pi 进程完全匹配且 `status=active` 的面试处理自定义条目；其他方向、旧 Pi 会话及 completed / aborted 等非 active 面试产生的条目一律忽略。`question_no` 由 Rust 按 `question` 递增；用户消息：由 UI 快捷动作发起的提示 / 下一题 / 跳过 / 结束由 REST 标注 `kind`（"下一题"不记 skip，Agent 收到"请直接进入下一题，不再追问"的提示文案），其余用户消息记为 `answer`；确认同意消息（含凭证）忽略。切换 / 删除当前 Pi 会话或跨方向切换前，`interviews::abort_active(project_id, pi_session_id)` 把绑定的 active 面试置 `aborted`（§7.3、§7.4），面试不会被挂到其他会话上。
-4. 每个 Pi 会话最多一个 active 面试，由数据库部分唯一索引强制；重复 `create_interview` 返回 `INTERVIEW_ACTIVE`，不得复用或覆盖旧会话。
-5. AC-08-1 的"题目数"按不同 `question_no` 且 `kind=question` 计数。
+1. `mock-interview` skill 要求面试官每条消息以可见标记开头：`【第N题】`、`【追问】`、`【提示】`、`【点评】`。解析器容忍标记出现在任意位置：每个标记开启一段、到下一个标记为止，首个标记之前的非空文字是 `summary` 段——同一条消息可以先【点评】再【追问】；完全没有标记的 assistant 消息整条记为 `summary`，不丢内容，只是不计题数。
+2. 随包扩展在 `message_end` 钩子里调用 `interview-turn.mjs`（只看 assistant 且 `stopReason` 不是 `aborted` / `error` 的完整消息），有标记才 `pi.appendEntry("bossagent.interview_turn", {version: 1, text, segments: [{kind, text, question_no?}]})`；自定义条目不进模型上下文。**顺序前提**：Pi 1.6.x 先通知扩展、再通知 RPC 订阅者，所以条目先于同一条 assistant 消息的 `message_end` 到达 Rust（`npm run check:pi` 钉住 1.6.x；mock Pi 按同一顺序回放；Pi 若改变顺序，带标记的消息会被记成 `summary`，不会串题）。
+3. Rust 的做法是「上膛」：`capture::parse_turn` 校验条目形状（`version == 1`、`text` 与各段正文非空、段落正文必须是 `text` 的一部分、kind 取 `question / followup / hint / summary`、`question_no` 只出现在 `question` 段且为正整数）后暂存，下一条 assistant `message_end` 把它取走；不合法的条目忽略，那条消息按无标记处理。`agent_settled` 与 `reset_session` 丢弃未取走的条目，陈旧条目不能跨回合泄漏。
+4. 路由器只产出 `Effects.interview: Option<Captured>`（`Turn` / `Summary` / `Answer` 三种），落库在 `agent::manager::apply_effects`——与 `session_store::sync` 同一处，是「路由器不做 I/O」的唯一豁免；路由任务逐条 `await` 它，所以问答按事件顺序入库。落库只认 `(project_id, pi_session_id)` 与当前 Pi 进程完全一致且 `status = active` 的面试（会话 id 取自 Pi 快照）；其他方向、旧 Pi 会话、已结束的面试以及 Pi 未运行时产生的文本一律丢弃。捕获写入不占 `interview_lock`，失败只记日志，绝不让事件循环失败；有行写入才发 `interview.update`。
+5. 题号只由服务端分配：`question` 段取 `max(库内最后题号 + 1, 标记里的 N)`（模型跳号时以标记为准），同一条目里其后的各段与之后的条目挂在这个题号上；没有 `question` 段的条目与普通发言挂在库内最后题号上，首题之前为 0。入库的正文不含 `【…】` 标记——标记已解析成 `kind` 与题号。面试官给的 `【提示】` 记 `role=interviewer, kind=hint`，不计入「用户请求提示的次数」。
+6. 用户消息：去掉末尾的岗位引用行 `[岗位 #id] …`（与 `web/src/chat/pinned.ts` 的 `splitTrailingPinned` 同一规则），剩余正文为空则忽略；**已问过至少一题**才记 `role=candidate, kind=answer`（首题提出之前的「开始吧」类消息不记，第 0 题只有开场与总评）。带 `[BossAgent 面试：…]` 前缀的快捷动作提示、斜杠命令与确认同意消息属于系统类提示，忽略。
+7. 由 UI 快捷动作发起的提示 / 跳过各写一行 `role=system`（`kind=hint` / `skip`，题号 = 最后题号，正文即发出的系统提示）再向 Agent 发提示；下一题 / 结束不写行（§7.10）。
+8. 每个 Pi 会话最多一个 active 面试，由数据库部分唯一索引强制；重复 `create_interview` 返回 `INTERVIEW_ACTIVE`，不得复用或覆盖旧会话。
+9. 自动中止：新建 Pi 会话、切换到别的 Pi 会话、删除会话（当前会话本来就不可删——409；被删的旧会话若残留 active 行则一并中止）与跨方向切换之前，`interviews::abort_for_session` / `abort_active_in_project` 把绑定的 active 面试置 `aborted`、发事件并审计（§6.7、§7.3），面试不会被挂到别的会话或方向上。重启 Pi、关闭应用与进程崩溃**不**中止：启动对账不动 `interview_sessions`，Pi 恢复到同一会话后捕获自动继续（P1 中断恢复的基础，界面未做）。
+10. AC-08-1 的"题目数"按不同 `question_no` 且 `kind=question` 计数。
 
 ### 6.7 会话存储与索引
 
@@ -736,9 +749,9 @@ Pi RPC **没有** `get_session_list` 命令；`switch_session` 需要 `sessionPa
 | 索引 | `SessionIndex::scan(dir)` **递归**遍历子目录，解析 header 与 `session_info`，只收录 header `cwd` 等于本方向工作区的文件 → upsert `agent_sessions(project_id, pi_session_id, file_path, title, last_active_at)`；该表是**派生索引**，可随时重建 |
 | 恢复 | 启动 Pi 时加 `--session <最近 last_active_at 的文件>`；`--session <path>` 会让 Pi"在其工作目录恢复"，因此只允许恢复 header `cwd` = 本方向工作区的文件；无会话则省略，启动后 `new_session` |
 | 新建 | `new_session` 响应成功 → `get_state` 确认新的 `sessionFile` / `sessionId` → 重扫；不等待 `entry_appended` / `session_info_changed` |
-| 同方向切换 | `switch_session {sessionPath}` → 重扫 → `get_messages` 渲染；切换前 abort 绑定的 active 面试 |
+| 同方向切换 | `switch_session {sessionPath}` → 重扫 → `get_messages` 渲染；目标 ≠ 当前会话时，切换前先中止绑定在当前会话上的 active 面试（原因 `session_switch`，M5） |
 | 重命名 | `set_session_name {name}` → `session_info_changed` → 更新索引 |
-| 删除 | Rust 删除文件 + 索引行；若删除的是当前会话 → 先 abort 绑定的 active 面试 → `new_session` |
+| 删除 | 只能删除非当前会话（当前会话 → 409 `ACTION_DISABLED`，不会触发 `new_session`）；Rust 删除文件 + 索引行；被删的会话若残留 active 面试（崩溃遗留）一并中止（原因 `session_delete`，M5） |
 | 跨方向 | 禁止 `switch_session`；走 §7.3（重启 Pi） |
 
 ### 6.8 上下文注入
@@ -903,6 +916,8 @@ sequenceDiagram
   UI->>UI: 切换到 B 的会话 · /ws/tasks 持续显示"任务属于：A"（若有后台任务）
 ```
 
+切换本身不因 Pi 失败而失败。M5：目标 ≠ 当前方向时，服务端在改 `current_project` 之前先把离开的方向里全部 `active` 面试置 `aborted`（原因 `project_switch`，发 `interview.update` 并审计）——Pi 重启后不再运行在那个方向的会话上，面试不能继续，也不能被别的方向串写（AC-08-8）。
+
 ### 7.4 Pi 崩溃与恢复
 
 ```mermaid
@@ -922,6 +937,8 @@ sequenceDiagram
   B->>P: get_messages
   B-->>UI: WS snapshot（历史消息 · 模型 · 会话名）
 ```
+
+重启 Pi、关闭应用与进程崩溃都**不**中止 `active` 面试（M5）：启动对账不碰 `interview_sessions`，面试仍绑定在原来的 Pi 会话 id 上；重启后 Pi 恢复到同一会话，捕获与快捷动作自动继续（测试 `pi_crash_keeps_the_interview_active_and_capture_resumes_after_restart`）。「面试中断后提醒用户并一键继续」的界面是 P1，M5 未做（§16）。
 
 ### 7.5 登录任务
 
@@ -1193,35 +1210,89 @@ sequenceDiagram
   participant U as "用户"
   participant UI as "渲染进程"
   participant B as "Rust 后端"
+  participant X as "扩展 bossagent.ts"
   participant P as "Pi（mock-interview）"
   participant M as "MCP"
-  participant X as "扩展 bossagent.ts"
-  U->>UI: 岗位详情 → 模拟面试（技术面 · 自动 · 8 题）
-  UI->>B: POST /api/agent/prompt（含配置）
+  U->>UI: 岗位抽屉「模拟面试」→ 配置弹窗（技术面 · auto · 8 题 · 基于简历）
+  UI->>UI: 固定岗位并预填 /skill:mock-interview 提示词，由用户发送
+  UI->>B: POST /api/agent/prompt（消息末尾带岗位引用行 + pinned_job_id）
   B->>P: prompt
   P->>M: get_job · get_profile
-  P->>M: create_interview(job_id, mode, difficulty, question_target, plan_json)（确认）
-  M->>B: get_state 捕获当前 pi_session_id · 检查该会话无 active 面试
-  M->>M: 成功即 status=active · started_at · pi_session_id（不等首题）
-  M-->>P: session_id
-  B->>B: 面试模式横幅（0/N · 等待首题）
-  P-->>B: message_end(assistant "【第1题】…")
-  B->>X: message_end 钩子解析标记
-  X-->>B: entry_appended customType=bossagent.interview_turn{kind:question, question_no:1}
+  P->>M: create_interview(job_id, mode, difficulty, question_target, plan_json)
+  M->>B: 预览：岗位属当前方向 · 方案合法 · 当前 Pi 会话已知且无 active 面试
+  M-->>UI: 确认卡片（模式 · 难度 · 题量 · 维度与权重，不含题纲）
+  U->>UI: 批准
+  P->>M: create_interview（同参 + confirmation_id 重放）
+  M->>B: consume 票据 → interviews::create（再查一次，部分唯一索引兜底）
+  B-->>UI: interview.update（active，绑定当前 Pi 会话）→ 对话页面试横幅
+  P->>X: message_end(assistant「【第1题】…」)
+  X->>X: interview-turn.mjs 拆段 → pi.appendEntry
+  Note over P,B: Pi 先通知扩展、再通知 RPC 订阅者：条目先于 message_end 到达
+  P-->>B: entry_appended customType=bossagent.interview_turn（version 1 · text · segments）
+  P-->>B: message_end(assistant，同一条消息) → 路由器取走条目
+  B->>B: apply_effects → capture::record：只认当前方向 + 当前 Pi 会话的 active 面试
   B->>B: interview_messages(interviewer · question · 1)
-  B-->>UI: 横幅"技术面 · 第 1/8 题 · 03:12"
+  B-->>UI: interview.update → 横幅「技术面 · 第 1/8 题」
   U->>UI: 作答
   UI->>B: POST /api/agent/prompt
-  P-->>B: message_end(user) → answer
-  P-->>B: message_end(assistant "【点评】…") → summary · "【追问】…" → followup
-  U->>UI: 提示 / 跳过
-  UI->>B: POST /api/interviews/:id/action {kind:hint} → prompt 带固定前缀 → 记录 hint
+  B->>B: message_end(user) → 去掉岗位引用行 → candidate · answer · 1
+  P-->>B: assistant「【点评】…【追问】…」→ 一条目两段（summary · followup）
+  U->>UI: 提示 / 下一题 / 跳过
+  UI->>B: POST /api/interviews/:id/action（kind = hint / next / skip / finish）
+  B->>B: 校验（active · 绑定在当前 Pi 会话 · 已出题）→ 提示 / 跳过写 system 行
+  B->>P: prompt（系统提示，固定前缀，不会被记为回答）
   U->>UI: 结束面试
-  P->>M: finish_interview(session_id, report_json)（确认）
-  M->>M: 校验报告结构（≥5 维度 · 逐题 · 缺口对应 JD）
-  M->>M: status=completed · report_json · interviews/<id>-<safe>-report.md
-  B-->>UI: 报告卡片 → 报告页
+  B->>P: prompt（系统提示：面试到此结束）
+  P->>M: get_interview(interview_id)（重读问答，含题纲）
+  P->>M: finish_interview(interview_id, report_json)
+  M->>B: 预览：面试 active · 报告对照库内事实校验 · Rust 计算总分
+  M-->>UI: 确认卡片（各维度评分 · 总分）
+  U->>UI: 批准
+  P->>M: finish_interview（同参 + confirmation_id 重放）
+  M->>B: consume → interviews::finish（重校验，预览后又问了题则 409）
+  B->>B: 写 interviews/<id>-<safe公司>-<safe职位>-report.md → completed · report_json · report_path
+  B-->>UI: interview.update（completed，带总分）→ 横幅「报告已生成」→ 面试页
 ```
+
+**创建与完成只走 MCP 两段确认**（M5；§8.5 的票据规则不变，`announce_resolved(consumed)` 先于领域调用——其后的领域失败只留一行 consume 审计，没有 `interview.create` / `interview.finish` 审计行）：
+
+| 步骤 | 做法 |
+|---|---|
+| `create_interview` 预览 | 参数规范化（结果即票据参数，指纹取完整的规范参数；预览里的 `params` 是不含题纲的精简展示）→ Agent 当前 Pi 会话已知（未知 → 503 `PI_UNAVAILABLE`，先于岗位查找）→ 岗位属于当前方向（404）→ `plan_json` 合法 → 当前 Pi 会话没有 `active` 面试（409 `INTERVIEW_ACTIVE`）。只读，不出库，非法输入不出票 |
+| `create_interview` 重放 | `confirm.consume`（方向 / 岗位作用域 / 指纹 / 时效）→ `interviews::create`：按当前库再查一遍 → 以 `active` 入库并绑定**此刻**的 Pi 会话 id（不是预览时的）→ 发 `interview.update`、审计 `interview.create`。「先查后插」之间的并发创建由部分唯一索引兜底 |
+| `finish_interview` 预览 | 面试属于当前方向且仍 `active`（否则 409 `ACTION_DISABLED`）→ `validate_report(Preview)` → 出票并给出各维度评分与总分 |
+| `finish_interview` 重放 | 先取面试所属岗位作为票据作用域（`job_id_of`）→ `confirm.consume` → `interviews::finish`：`validate_report(Consume)` → 渲染 Markdown → 写文件 `<工作区>/interviews/<id>-<safe公司>-<safe职位>-report.md`（`.tmp` + rename）→ 置 `completed` 并写 `report_json` / `report_path` / `ended_at`（`UPDATE … WHERE status='active'`）。文件写失败时面试仍是 `active`，Agent 可以重试；只有 `completed` 的面试带报告与路径 |
+
+**方案 `plan_json`**（Agent 拥有内容，`interviews::plan` 只管形状与约束；`mode ∈ comprehensive | technical | behavioral | hr | project_deep_dive`、`difficulty ∈ auto | basic | advanced | pressure`、`question_target ∈ {6, 8, 10}`）：
+
+- `dimensions` 5–12 个（AC-08-2）：`key` 匹配 `^[a-z][a-z0-9_]{0,39}$` 且唯一，`name` 非空单行 ≤ 40 字，`weight` 为 1–100 的整数且合计必须等于 100。
+- `outline` 恰好 `question_target` 条：`dimension` 必须是上面出现过的 `key`，`topic` 非空 ≤ 200 字；`based_on_resume` 缺省 `true`。`outline` 是给 Agent 续问用的题纲，**只经 MCP `get_interview` 回给 Agent**（上下文被压缩后靠它继续出题），REST / 界面拿不到。
+- 规范化后的 JSON 入库为 `plan_json`，同时是票据指纹的来源；出票前与重放时各解析一次。
+
+**报告 `report_json`**（Agent 拥有内容，`interviews::report` 在预览与 consume 两处拿库内事实核对；字段错误的 `details.field` 是完整路径，如 `report_json.questions[2].weaknesses[0].evidence[1].quote`）：
+
+- `dimensions`（必填）与方案维度的 `key` 集合相同：`score` 为 1–5 的整数，`comment` 非空 ≤ 500 字。
+- `questions`（必填）与库内**已问题号集合**相同（多、少都拒绝；≤ 30 条，题号不重复）：`highlights` / `reference_points` 为可省略的字符串数组（各 ≤ 20 条、每条 ≤ 500 字）；`weaknesses[].point` 非空 ≤ 300 字（每题 ≤ 10 条不足），其 `evidence[]`（每条不足 ≤ 5 个）取 `source ∈ answer | profile | to_confirm`——`answer` 必须带 `quote`，且空白折叠后出现在本场任一回答里（否则 422 `EVIDENCE_MISSING{reason: quote_not_in_answer}`）；`profile` 必须带 `ref`（接受 `12` / `P-12` / `[P-12]`，规范化为 `[P-n]`），且是同方向**已确认**的档案项（否则 422 `EVIDENCE_NOT_CONFIRMED`，`details` 带 `profile_item_ids` 与 `question_no`）；`to_confirm` 不要求引用，界面显示「待确认」。
+- `jd_gaps`（必填，可为空数组；≤ 30 条）：`jd_quote` 逐字出自岗位 JD（复用 `resumes::suggestions::check_quote`，空白折叠后比较）；`status ∈ covered | gap | not_applicable`，`not_applicable` 必须带 `reason`（AC-08-3）。
+- `improvements` / `resume_suggestions`（必填，可为空数组）为字符串数组（各 ≤ 20 条、每条 ≤ 500 字）。
+- 预览与 consume 的唯一差别：逐题点评与已问集合不一致时，预览是 400（报告写错了），consume 是 409 `REV_CONFLICT{reason: asked_changed}`（预览之后又问了题，Agent 须用 `get_interview` 重读后再出票）。
+- **总分只由 Rust 计算**：`round(Σ weight_i × score_i / 100 × 20)`，范围 20–100；Agent 传入的 `total_score` 一律忽略。总分**不入库**，列表、详情与 `interview.update` 里的 `total_score` 都由 Rust 用库里的 `report_json` 与 `plan_json` 现算（`aborted` / `active` 为 `null`）。
+- Markdown 报告（`render_markdown`）：标题（公司 · 职位 · 模式 · 难度 · 日期）、总分、维度表（维度 / 权重 / 评分 / 评语）、逐题点评（题干取自库内 `question` 行；亮点 / 不足 / 参考要点；证据标注来源）、JD 缺口表、改进建议、简历建议。
+
+**界面侧的动作**（REST，§9.2；都与创建 / 完成 / 自动中止共用 `interview_lock` 串行）：
+
+| 动作 | 前置 | 写行 | 发给 Agent 的提示（`n` = 库内最后题号） |
+|---|---|---|---|
+| `POST /api/interviews/:id/action` `{kind: "hint"}` | 已出题 | `system / hint`，题号 `n` | `[BossAgent 面试：提示] 请就当前这一题给出提示：以【提示】开头，点一下思路即可，不要直接给出答案。` |
+| 同上 `{kind: "next"}` | 已出题 | 无 | `[BossAgent 面试：下一题] 用户请你不要再追问，直接以【第{n+1}题】提出下一题。` |
+| 同上 `{kind: "skip"}` | 已出题 | `system / skip`，题号 `n` | `[BossAgent 面试：跳过] 用户跳过了当前这一题，请不要点评它，直接以【第{n+1}题】继续。` |
+| 同上 `{kind: "finish"}` | 无 | 无 | `[BossAgent 面试：结束] 面试到此结束：请按 mock-interview 技能用 get_interview 重读本场问答、生成报告并调用 finish_interview（需要用户确认）。` |
+| `POST /api/interviews/:id/abort` | `active` | 无（问答保留，不出报告） | 无；`active → aborted`，审计 `interview.abort{reason: user}` |
+| `POST /api/interviews/:id/to-suggestions` | `completed` 且报告含简历建议，Agent 运行在当前方向的会话里 | 无 | `请按 tailor-resume 技能，依据这场面试的报告（get_interview，面试 id {id}）里的简历建议，为该岗位生成简历建议草案：调用 save_resume_suggestions（需要用户确认）。` + 岗位引用行 |
+
+- 快捷动作的校验顺序：404（他方向 / 不存在）→ 409 `ACTION_DISABLED`（面试已不在进行中，或面试绑定的不是当前 Pi 会话）→ 提示 / 下一题 / 跳过还没出过题 → 409 `ACTION_DISABLED` → 写系统行 → `pi.prompt`。Agent 正在输出 → 409 `WRITE_IN_PROGRESS`，此时刚写的系统行被删掉（没有发出去的指令不是用户做过的动作）。`interview_lock` 持有到 Pi 接受提示为止（Pi 只负责收下消息，回话是之后的事）。`kind` 取 `hint | next | skip | finish`（去首尾空白后区分大小写），其余 400。面试保持 `active`，直到 `finish_interview` 的票据被 consume；「结束面试」只是请 Agent 生成报告，报告仍要用户在确认卡片上批准。
+- 「转入简历建议」不通过时：面试未完成或报告没有简历建议 → 400；Agent 未在当前方向的会话里运行 → 503 `PI_UNAVAILABLE`。Agent 正在输出 → 409 `WRITE_IN_PROGRESS`。通过即把提示词交给 Pi，审计 `interview.to_suggestions{job_id, suggestions, disposition}`（这里的 `disposition` 是 Pi 的受理结果 `started` / `queued`），接口固定返回 `{disposition: "dispatched"}`；草案只能由 Agent 经 `save_resume_suggestions`（两段确认）生成，审阅流程与 M3 相同。
+- 面试创建、每次捕获写入、快捷动作、完成、中止之后都向方向广播 `interview.update`（载荷是整份 `InterviewSummary`，§9.3）。
 
 ### 7.11 默认招呼
 
@@ -1521,9 +1592,11 @@ stateDiagram-v2
 | 执行 | MCP replay 与 UI REST execute 都只接受已由 UI approve、且 `origin` 与本入口一致的 `approved` 票据，随后一次性 consume（MCP 经 `consume`：只接受 `agent`，校验令牌方向 / 票据方向 / 参数方向、动作、指纹与状态；UI 经 `consume_ui`：只接受 `ui`，运行时令牌层之下没有 `McpScope`，校验票据方向、动作、`job_id`、指纹与状态，ADR-015 / ADR-029——因此 REST execute 必须重传与预览一致的 `channel` / `text`）；来源不符 → 409 `CONFIRMATION_MISMATCH{reason:origin_mismatch}`，票据不消费且零平台 I/O；`pending` replay / execute → 409 `CONFIRMATION_NOT_APPROVED`；`rejected`（含 `superseded`）/ `consumed` / 过期 replay → 410（与 PRD §4.5 一致，审计中可见原因）。reject 立即阻断后续执行，之后原入口 UI execute 或 Agent 重放都是 410 且零平台 I/O |
 | TTL / 错误 | 10 分钟；过期 / rejected / consumed / 未知 → 410；缺少 → 428；参数不匹配 / 跨方向 → 409 `CONFIRMATION_MISMATCH` |
 | 作用域 | 票据绑定 `project_id` 与发起入口；MCP scope 不得跨方向重放；凭证不可跨岗位复用 |
-| 审计 | issue / approve / reject（含 `superseded`）/ consume / expired 均写 `audit_log`；M4 在平台写执行链消费票据时另写 `confirmation.consume`（`result = ok`，`details {channel, via: mcp|ui}`） |
+| 审计 | issue / approve / reject（含 `superseded`）/ consume / expired 均写 `audit_log`；M4 在平台写执行链消费票据时另写 `confirmation.consume`（`result = ok`，`details {channel, via: mcp\|ui}`） |
 
 **M4 票据规则（`ticket_rules.rs`，AC-10-1 / 14 / 16 / 17）**：批准不等于执行——多张票据各等各的 execute；票据绑定「方向 + 岗位 + 动作 + 参数指纹」，换任一维度执行是 409 `CONFIRMATION_MISMATCH` 且票据不作废；执行时被节流拒绝 → 429 且票据作废（不排队）；编辑文本重新预览会取代旧票据（含已批准），只有新票据可执行；批准后岗位关闭 → 409 `JOB_CLOSED`、票据已消费、历史仍可读。
+
+**M5 票据规则（`create_interview` / `finish_interview`，ADR-030）**：两者都是 Agent 起票的通用两阶段写（`origin = agent`，只能经 MCP `consume`）；界面没有创建 / 完成的入口，所以不存在 `ui` 来源的面试票据。票据的 `job_id` 是面试所属岗位（创建 = 参数里的 `job_id`；完成 = consume 之前先用 `interviews::job_id_of` 取——面试不存在或属于别的方向时，在票据校验之前就是 404）。指纹取规范化后的**完整**参数（创建含整份 `plan_json` 与 `outline`，完成含整份 `report_json`）；预览里的 `params` 只是展示摘要（创建 = 模式 / 难度 / 题量 / 维度与权重，不含题纲；完成 = 总分、各维度评分与评语摘要、已点评题号、JD 对照结论与各类条数，不含逐题全文）——重放必须原样重传工具参数，指纹才对得上。预览到 consume 之间库变了（岗位被删、面试已不在进行中、预览之后又问了题）以 consume 时的领域校验为准（404 / 409 / 409 `asked_changed`），票据照常被消费，Agent 须重新出票。
 
 ### 8.6 Pi 进程归属
 
@@ -1565,7 +1638,7 @@ stateDiagram-v2
 | 任务 | `POST /api/tasks/:id/stop` · `POST /api/tasks/current/stop` | 优雅停止指定 / 当前任务：运行中 → `stopping`，空闲或已终结 → 幂等 `200 {stopping:false, task:\|null}`；**只停任务，任何情况下不关闭应用**（PRD F-02-04、AC-02-10；ADR-023） | 是 | NOT_FOUND（指定 id 不存在）· TASK_RUNNING（运行中的是别的任务） |
 | 系统 | `POST /api/system/shutdown` | 应用优雅关闭（§5.3 / §7.1；Electron 主进程调用，审计 `app.stop.request`）→ `{stopping:true}` | 是 | — |
 | 岗位 | `GET /api/jobs` | `keyword · city · salary_min · salary_max（K）· experience · degree（最低）· score_min · is_new=1 · live_status · candidates_only=1 · first_seen_after/before · sort · limit≤200 · cursor · project_id` → `{items: JobCard[], next_cursor, total}`（与 `search_jobs` 共用 `JobFilter`，仅分页上限不同；AC-06-2） | 否 | VALIDATION · NOT_FOUND |
-| 岗位 | `GET /api/jobs/:id` · `GET /api/jobs/:id/related` | 详情 `JobDetail`（卡片 + JD + 福利 + 关联 + `agent_assessment`；查看后清零 `is_new`）/ 仅关联信息（F-06-02）。关联区的 `candidate` 已有；`resumes` 自 M3 起带出该岗位的定制简历摘要 `TailoredSummary[]`（通常 0 或 1 条）；`conversation` 自 M4 起带出该岗位的会话摘要 `ConversationSummary`（会话行 + 最新一条消息预览；没有会话 → `null`）；面试随 M5 填充 | 否 | NOT_FOUND |
+| 岗位 | `GET /api/jobs/:id` · `GET /api/jobs/:id/related` | 详情 `JobDetail`（卡片 + JD + 福利 + 关联 + `agent_assessment`；查看后清零 `is_new`）/ 仅关联信息（F-06-02）。关联区的 `candidate` 已有；`resumes` 自 M3 起带出该岗位的定制简历摘要 `TailoredSummary[]`（通常 0 或 1 条）；`conversation` 自 M4 起带出该岗位的会话摘要 `ConversationSummary`（会话行 + 最新一条消息预览；没有会话 → `null`）；`interviews` 自 M5 起带出该岗位的面试摘要 `InterviewSummary[]`（最多 20 条，最新开始在前；没有 → `[]`） | 否 | NOT_FOUND |
 | 岗位 | `GET /api/jobs/filters/meta?refresh=1` | 筛选项元数据 `{fields, cities, source: boss\|partial\|fallback, fetched_at, cached, stale}`（12 h 缓存；在线失败退回内置表，**永远 200**；F-02-10） | 否 | — |
 | 岗位 | `PUT /api/jobs/:id/candidate` · `DELETE /api/jobs/:id/candidate` | UI 加入 / 更新 / 移除候选。体 `{status, note?}` → `CandidateCard`；非法状态迁移 → 400 `VALIDATION{field:"status", reason:"illegal_transition", from, to, reachable}`；删除不是候选的岗位 → 404 | 是 | NOT_FOUND · VALIDATION |
 | 岗位 | `GET /api/candidates` | 候选列表（与 `list_candidates` 共用筛选）：`status? · cursor? · limit≤200（缺省 50）` → `{items: CandidateCard[], next_cursor, total}`，最近更新在前（F-06-01「仅候选」的独立入口） | 否 | VALIDATION · NOT_FOUND |
@@ -1584,10 +1657,11 @@ stateDiagram-v2
 | 定制简历 | `GET /api/tailored` · `GET /api/tailored/:id` | 列表 `TailoredSummary[]`（`job_id?` 只取该岗位；最近更新在前）/ 详情 `TailoredView`（`blocks[]`（含 `profile_refs` · `source_ref: "S<n>"` · `content_hash`）· `content_md` · `file_name` · `file_path`（相对 HOME）· `evidence_snapshot` · `revision`）。生成与覆盖只能走 MCP `save_tailored_resume` | 否 | NOT_FOUND |
 | 定制简历 | `PUT /api/tailored/:id` | 界面编辑保存（F-07-05）：体 `{revision, content_blocks}` → `revision + 1` 并重写文件；与上一版完全相同的块豁免证据校验（AC-07-6），其余块严格校验（AC-07-5）。→ 最新 `TailoredView` | 是 | NOT_FOUND · REV_CONFLICT（`revision` 不符）· EVIDENCE_* · VALIDATION（块格式） |
 | 定制简历 | `POST /api/tailored/:id/export`（P1） | 导出 PDF / DOCX | 否 | — |
-| 面试 | `GET /api/interviews` · `GET /api/interviews/:id` | 列表 / 详情（方案 · 问答 · 报告） | 否 | NOT_FOUND |
-| 面试 | `POST /api/interviews/:id/action` | 提示 / 跳过 / 结束 → 组装 prompt（F-04-10） | 是 | NOT_FOUND |
-| 面试 | `POST /api/interviews/:id/abort` | 用户放弃 → `aborted` | 是 | — |
-| 面试 | `POST /api/interviews/:id/to-suggestions` | 报告建议转入简历建议草案 | 是 | — |
+| 面试 | `GET /api/interviews?job_id=&status=&project_id=` | 摘要列表 `InterviewSummary[]`（最新开始在前，最多 100 条）；`job_id` 只取该岗位，`status` 缺省不过滤（F-08-04 历史入口）。创建与完成没有 REST 端点——只走 MCP `create_interview` / `finish_interview` 的两段确认 | 否 | VALIDATION（`job_id` 非正整数；`status` 不是 `active` / `completed` / `aborted`）· NOT_FOUND |
+| 面试 | `GET /api/interviews/:id?project_id=` | 详情 `InterviewDetail`（摘要 + `plan`（只有 `dimensions` 与 `based_on_resume`，**不含 `outline`**）+ `report`（未完成 → `null`）+ `messages[]`）；他方向 / 不存在 → 404 | 否 | NOT_FOUND |
+| 面试 | `POST /api/interviews/:id/abort?project_id=` | 用户放弃进行中的面试：`active → aborted`，问答保留、不生成报告，审计 `interview.abort` → 最新 `InterviewSummary`；非 active → 409 `ACTION_DISABLED` | 是 | NOT_FOUND · ACTION_DISABLED |
+| 面试 | `POST /api/interviews/:id/action?project_id=` | 对话页快捷动作，体 `{kind}`（`hint` 提示 · `next` 下一题 · `skip` 跳过 · `finish` 结束面试；F-08-03）：只向 Agent 发一条系统提示，面试保持 `active` → 最新 `InterviewSummary`（§7.10「界面侧的动作」） | 是 | VALIDATION（`kind` 不是四者之一）· NOT_FOUND · ACTION_DISABLED（非 active、绑定的不是当前 Pi 会话、还没出题就用 hint / next / skip）· WRITE_IN_PROGRESS（Agent 正在输出）· PI_UNAVAILABLE |
+| 面试 | `POST /api/interviews/:id/to-suggestions?project_id=` | 把已完成面试报告里的简历建议转成一条带岗位引用行的 Agent 提示词（F-08-06）；服务端不写草案，仍由 Agent 调 `save_resume_suggestions` → `{disposition:"dispatched"}`；审计 `interview.to_suggestions` | 是 | VALIDATION（未完成 / 报告没有简历建议）· NOT_FOUND · PI_UNAVAILABLE · WRITE_IN_PROGRESS |
 | 确认 | `GET /api/confirmations?project_id=<id>` | open 票据恢复：pending / approved 且未过期；可按方向过滤，供首连、重连与事件淘汰后的 UI 水合 | 否 | VALIDATION |
 | 确认 | `POST /api/confirmations/:id/approve` · `POST /api/confirmations/:id/reject` | UI 批准 / 拒绝 MCP 与 REST 平台写确认票据；运行时令牌鉴权；Agent 不可调用 | 是 | CONFIRMATION_* |
 | Agent | `GET /api/agent/state?since=<seq>&project_id=` | 快照（`status` · `model?` · `session?{id,file,name?}` · `is_streaming` · `project_id?` · `health_tools?` · `error?` · `last_seq`）+ 环形缓冲中 `seq > since` 的事件与 `events_complete`（§9.3 补偿；`false` 表示更早事件已淘汰，客户端应刷新消息列表） | 否 | VALIDATION |
@@ -1649,6 +1723,14 @@ stateDiagram-v2
 - `/mcp` 目录增至 28 个工具（§9.4）；`/ws/agent` 新增 `conversation.update`，`/ws/tasks` 新增 `attempt.update` 与 `breaker.tripped` / `breaker.reset`（§9.3）。
 - 审计动作：`platform.write`（每次尝试进入终态各一条，含 `released`；目标 `attempt:<id>`，`result` = 尝试状态，`details = {action, channel, job_id, company, title, attempt_id, status, result, attempt_point, detail, text_sha256?}`，不含正文与 Cookie）· `attempt.resolve{action, job_id, result, attempt_point, …}` · `attempt.reconciled` · `conversation.sync{found}`（REST 按岗位同步；MCP `get_conversation` / `list_conversations` 带 `refresh` 时同样写）· `conversation.sync_all{synced, created, histories, failed, truncated}` · `breaker.reset` · `page.probe` · `chromedriver.cleanup` · `confirmation.consume{channel, via}`。
 
+**M5 已实现（2026-12-06）**：
+
+- 面试：`GET /api/interviews` · `GET /api/interviews/:id` · `POST /api/interviews/:id/abort` · `POST /api/interviews/:id/action` · `POST /api/interviews/:id/to-suggestions`（契约见上表「面试」五行）。方向同样由 `?project_id=` 指定，缺省当前方向；**没有创建与完成端点**，这两个写只经 MCP 两段确认（§8.5、ADR-030）。
+- 既有端点的变化：`GET /api/jobs/:id` 与 `/related` 的 `related.interviews` 自 M5 起带出该岗位的面试摘要（最多 20 条）；MCP `get_job` 同样带出。
+- `/mcp` 目录增至 32 个工具（§9.4，规划全量已注册）；`/ws/agent` 新增 `interview.update`（§9.3）。
+- 面试报告落在方向工作区的 `interviews/<id>-<公司>-<职位>-report.md`（§10.5）。
+- 审计动作：`interview.create{job_id, mode, difficulty, question_target, dimensions, based_on_resume}` · `interview.finish{job_id, asked, answered, total_score, file_path, dimensions, jd_gaps}` · `interview.abort{reason, asked, answered}`（`reason` = `user` / `session_new` / `session_switch` / `session_delete` / `project_switch`）· `interview.action{kind, asked, answered}` · `interview.to_suggestions{job_id, suggestions, disposition}`。
+
 上表其余端点随里程碑加入（`POST /api/tailored/:id/export` 与 `GET /api/settings/mcp-access` 为 P1）。
 
 ### 9.3 WebSocket 事件流
@@ -1675,7 +1757,7 @@ stateDiagram-v2
 | tasks · `task.update` / `task.log` | 任务状态（payload = `TaskView`，进度节流 ≥ 500 ms）/ 日志增量（`LogLine`）；必带 `task_id / project_id / status` | 任务队列 / 启动孤儿对账 |
 | tasks · `browser_lock.released` | `{kind, task_id, project_id}`——刚释放锁的持有者 | 全局浏览器锁 `LockGuard` drop（§8.3） |
 | agent · `confirmation.created` / `confirmation.resolved` | 确认卡片内容 / `{status, result?, reason?}`（`reason=superseded` 表示被新票据取代） | issue / approve / reject / consume / expire / supersede |
-| agent · `interview.update` | `{session_id, question_no, target, elapsed}` | 面试捕获 |
+| agent · `interview.update` | 整份 `InterviewSummary`：`{id, project_id, job_id, job{company,title,city,salary_text}, mode, difficulty, question_target, status, pi_session_id, asked, answered, hint_count, skip_count, total_score, started_at, ended_at}`（M5 已实现；不含 `outline`、问答正文与报告） | 面试每次变化后发一次：创建、每次捕获写入、快捷动作、完成、中止（用户放弃与自动中止）；经 `GET /api/agent/state?since=` 重放，界面由 `useAgentStream` 收进 `StreamState.interview`，`useInterview` 只认 `pi_session_id` 等于当前 Pi 会话的那场 |
 | agent · `conversation.update` | `{conversation_id, job_id, last_message_at, last_direction, delivery_state, wechat_exchange_state}`（`delivery_state` = 本次落库的外发消息行状态，没有则为 `null`；M4 已实现） | 平台写尝试进入终态且该岗位有会话行（`messaging::execute`）；REST 同步与人工补录不发此事件，界面按各自的响应重读 |
 | tasks · `breaker.tripped` / `breaker.reset` | `{scope, reason, tripped_at}` / `{scope, was_open}`（`scope ∈ send \| page_write`；M4 已实现，全局事件，`task_id` / `project_id` 为 `null`） | 熔断首次打开（已打开时不重复发）/ `POST /api/settings/breaker/reset` |
 | tasks · `health.update` | 组件状态 | 周期 5 s |
@@ -1721,7 +1803,7 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 }
 ```
 
-**工具目录**（规划 **32 个 = 16 读 + 16 写**；M2 由 31 增至 32，见 ADR-027；**M4 已注册 28 个 = 14 读 + 14 写**，其余 4 个 `interviews` 随 M5 加入；定义见 PRD §4.2）：
+**工具目录**（规划 **32 个 = 16 读 + 16 写**；M2 由 31 增至 32，见 ADR-027；**M5 起全部注册：32 = 16 读 + 16 写**（M1 11、M2 18、M3 23、M4 28）；定义见 PRD §4.2）：
 
 | 组 | 读工具（`readOnlyHint`） | 写工具（两阶段确认） | 平台写（另加 `destructiveHint` + 执行器 / 预占 / 节流 / 熔断 / 锁） |
 |---|---|---|---|
@@ -1730,7 +1812,7 @@ Agent 补偿：客户端记录方向 `last_seq`；重连时 `GET /api/agent/stat
 | collection | `get_login_state` · `get_task_status` | `request_login` · `start_collection` · `stop_collection` | — |
 | profile | `get_resume` · `get_profile` | `upsert_profile_items` · `confirm_profile_items` | — |
 | resumes | `list_tailored_resumes` · `get_tailored_resume` · `get_resume_suggestions`（三个均为 **M3 新增**） | `save_resume_suggestions` · `save_tailored_resume`（均为 **M3 新增**） | — |
-| interviews | `list_interviews` · `get_interview` | `create_interview` · `finish_interview` | — |
+| interviews | `list_interviews` · `get_interview`（均为 **M5 新增**） | `create_interview` · `finish_interview`（均为 **M5 新增**） | — |
 | messaging | `get_conversation` · `list_conversations`（均为 **M4 新增**） | — | `send_greeting` · `send_message` · `exchange_wechat`（均为 **M4 新增**） |
 
 **M1 已实现 11 个**（2026-12-04；`tests/mcp_tools.rs` 断言目录）：`projects` 路由的 `list_projects` `get_project` `create_project`，`collection` 路由的 `update_project_config` `request_login` `get_login_state` `start_collection` `get_task_status` `stop_collection`，`jobs` 路由的 `search_jobs` `get_job`。M1 写工具的确认 action 与工具同名：`update_project_config`（「更新方向采集配置」）· `request_login`（「登录 BOSS 直聘」）· `start_collection`（「启动采集」）；`get_login_state` / `get_task_status` 的 `project_id` 可省（缺省当前方向）。三个写工具的确认预览在下列情形带 warning：`update_project_config` 更新后仍没有关键词 / 城市、Pi 正在该方向运行（AGENTS.md 下次启动 Pi 时才更新）；`request_login` 在当前方向已是登录态、统一账号已绑定（登录其他账号将被拒绝、不会换绑）或有任务在运行；`start_collection` 在登录态即将到期（本次仍可采集）或有任务在运行。随包技能 `job-search`（§5.7）只引用这 11 个工具名中的 9 个（`tests/skills.rs` 一致性校验）。
@@ -1759,7 +1841,7 @@ M2 写工具的确认 action 与工具同名（`upsert_profile_items` · `confir
 | resumes | `save_resume_suggestions`（写） | `job_id` · `jd_requirements?{required[], preferred[], nice_to_have[]}[]{text, quote?}` · `items[1–50]{action, original, suggestion, jd_quote, profile_item_ids[], risk}` | 每岗位一份；再次保存即 `revision + 1` 并清空已有审阅决定（§10.6、ADR-028）。全部校验在预览阶段完成（JD 引用须逐字出自岗位 JD；`risk=safe` 须绑定已确认档案项；`needs_confirmation` 动作不得标 `safe`），非法输入不出票。预览标题「保存建议草案 × N」/「重新生成建议草案 × N」，目标 = 方向 + 岗位卡片，影响 = 安全 / 待确认 / 应避免条数与「JD 拆解：硬性 a / 优先 b / 加分 c」，`items` 逐条列 `ref / action_label / risk_label / 建议摘要（80 字）/ jd_quote / profile_refs`，警告 = 将丢弃的审阅决定数、基于旧版本的定制简历数。只保存草案，不生成文件 |
 | resumes | `save_tailored_resume`（写） | `job_id` · `suggestion_id` · `suggestion_revision` · `content_blocks[1–200]{block_id, kind, text, profile_item_ids[], suggestion_item_id?}` · `expected_revision?` | 建议须已审阅、`suggestion_revision` 须等于当前版本；块校验见 §10.6（MCP 保存**始终严格校验**，没有 REST 的未变块豁免）。预览标题「生成定制简历」/「覆盖定制简历」，目标另带 `suggestion_id` / `suggestion_revision`，影响 = 块数与来自已接受建议的块数，`items` 逐块列 `block_id / kind / source_ref / profile_refs / 文本摘要（60 字）`，警告 = 将覆盖哪一份（编辑器里的修改会被替换）、「没有内容块引用已接受的建议」 |
 
-M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `save_tailored_resume`），均标注 `destructiveHint: false`；票据键 `(action, project_id, job_id)`，同岗位的第二个预览取代上一个（被取代的票据记 `confirmation.reject{superseded_by}` 审计并经 `/ws/agent` 发 `confirmation.resolved{status: "rejected"}`）。两个写工具的规范化参数即票据参数：`action` / `risk` / `kind` 去空白转 ASCII 小写；`original` / `suggestion` / `jd_quote` / JD 拆解的 `text` 与 `quote` / 块 `text` 经 `evidence::normalize_text`（折叠空白、保留换行）；`profile_item_ids` 升序去重；`jd_requirements` 缺省补成三个空桶；`expected_revision` 与块级 `suggestion_item_id` 仅在给出时进入指纹。预览与重放共用同一规范化函数与各自的 `parse_save_input`，模型重放时多带的空白不影响指纹；重放时服务端再按当前库校验一遍。三个读工具的 `project_id` 语义同 M1。随包技能 `tailor-resume`（§5.7）声明 8 个工具名（读 `get_job` `search_jobs` `get_profile` `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume`，写 `save_resume_suggestions` `save_tailored_resume`；`tests/skills.rs` 校验其中 7 个并检查安全规则表述）。其余 9 个（`interviews` 4 个随 M5、`messaging` 5 个随 M4）按计划加入。
+M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `save_tailored_resume`），均标注 `destructiveHint: false`；票据键 `(action, project_id, job_id)`，同岗位的第二个预览取代上一个（被取代的票据记 `confirmation.reject{superseded_by}` 审计并经 `/ws/agent` 发 `confirmation.resolved{status: "rejected"}`）。两个写工具的规范化参数即票据参数：`action` / `risk` / `kind` 去空白转 ASCII 小写；`original` / `suggestion` / `jd_quote` / JD 拆解的 `text` 与 `quote` / 块 `text` 经 `evidence::normalize_text`（折叠空白、保留换行）；`profile_item_ids` 升序去重；`jd_requirements` 缺省补成三个空桶；`expected_revision` 与块级 `suggestion_item_id` 仅在给出时进入指纹。预览与重放共用同一规范化函数与各自的 `parse_save_input`，模型重放时多带的空白不影响指纹；重放时服务端再按当前库校验一遍。三个读工具的 `project_id` 语义同 M1。随包技能 `tailor-resume`（§5.7）声明 8 个工具名（读 `get_job` `search_jobs` `get_profile` `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume`，写 `save_resume_suggestions` `save_tailored_resume`；`tests/skills.rs` 校验其中 7 个并检查安全规则表述）。其余 9 个（`interviews` 4 个随 M5、`messaging` 5 个随 M4）按计划加入（M4 已加 5 个、M5 已加 4 个，见下）。
 
 **M4 已实现 5 个（目录共 28 = 14 读 + 14 写，2026-12-06；`tests/mcp_tools.rs` 断言 28，`tests/mcp_messaging.rs` 断言五个工具的注解、两阶段确认、令牌作用域与结果形态）**。`messaging` 组至此完整，全部与 REST 共用 `conversations` 与 `messaging`（§7.11），结果形态一致：
 
@@ -1771,7 +1853,18 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 | messaging | `send_message`（写 · 平台写） | `job_id` · `text`（1–200 字、单行，本地校验）· `channel?`（`mqtt` 缺省 \| `page`）· `confirmation_id` | 消息全文进入指纹：用户在界面改过文本后旧票据被取代，必须按新文本重新预览。平台无会话 → `CONVERSATION_NOT_FOUND`；5 分钟内同文 → `already_sent` |
 | messaging | `exchange_wechat`（写 · 平台写） | `job_id` · `confirmation_id` | 只有页面通道（没有 `channel` 参数）。已交换过 → `already_exchanged`，不出票；不占节流额度 |
 
-三个平台写工具都标注 `readOnlyHint: false` + `destructiveHint: true`，确认 action 与工具同名，票据键 `(action, project_id, job_id)`、票据参数即 `WriteArgs::canonical()`（`{job_id, channel[, text]}`，`text` 为实际发往平台的文本）。首次调用只做只读预检并签发 `pending` 票据，**不产生任何平台 I/O**；目标已达成时不出票，直接返回 `WriteOutcome`。`confirmation_id` 留空 = 预览；填入后交给全局执行器（§7.11、§8.4）：票据的消费、审计与执行都在 `messaging::execute` 的串行锁内完成；非 UUID 的 `confirmation_id` → 410 `CONFIRMATION_GONE`。结果 `WriteOutcome{status, attempt, conversation, warnings}` 与 REST `execute` 同一结构，`status ∈ already_greeted · already_exchanged · already_sent · greeting_verified · message_verified · exchange_verified · unverified · rejected`；`unverified` 如实返回并附「未能独立核验送达」提示，Agent 不得当作已送达、不得重发。两个读工具的 `project_id` 语义同 M1。随包技能 `hr-communication`（§5.7）声明 7 个工具名（读 `get_job` `search_jobs` `get_conversation` `list_conversations`，写 `send_greeting` `send_message` `exchange_wechat`）。其余 4 个（`interviews`）随 M5 加入。
+三个平台写工具都标注 `readOnlyHint: false` + `destructiveHint: true`，确认 action 与工具同名，票据键 `(action, project_id, job_id)`、票据参数即 `WriteArgs::canonical()`（`{job_id, channel[, text]}`，`text` 为实际发往平台的文本）。首次调用只做只读预检并签发 `pending` 票据，**不产生任何平台 I/O**；目标已达成时不出票，直接返回 `WriteOutcome`。`confirmation_id` 留空 = 预览；填入后交给全局执行器（§7.11、§8.4）：票据的消费、审计与执行都在 `messaging::execute` 的串行锁内完成；非 UUID 的 `confirmation_id` → 410 `CONFIRMATION_GONE`。结果 `WriteOutcome{status, attempt, conversation, warnings}` 与 REST `execute` 同一结构，`status ∈ already_greeted · already_exchanged · already_sent · greeting_verified · message_verified · exchange_verified · unverified · rejected`；`unverified` 如实返回并附「未能独立核验送达」提示，Agent 不得当作已送达、不得重发。两个读工具的 `project_id` 语义同 M1。随包技能 `hr-communication`（§5.7）声明 7 个工具名（读 `get_job` `search_jobs` `get_conversation` `list_conversations`，写 `send_greeting` `send_message` `exchange_wechat`）。其余 4 个（`interviews`）随 M5 加入（见下）。
+
+**M5 已实现 4 个（目录共 32 = 16 读 + 16 写，规划全量至此注册完毕，2026-12-06；`tests/mcp_tools.rs` 断言 32 及四个工具的注解 / schema，`tests/interviews.rs` 经真实 `/mcp` + mock Pi 断言两阶段确认、作用域与校验规则）**。`interviews` 组至此完整，全部与 REST 共用 `interviews`（§7.10），结果形态一致；**面试只能在这里创建与完成**（没有 REST 创建 / 完成端点，ADR-030）：
+
+| 路由 | 工具 | 参数 | 说明 |
+|---|---|---|---|
+| interviews | `list_interviews`（读） | `project_id?` · `job_id?` · `status?`（`active` / `completed` / `aborted`，空白 = 不过滤） | `{items: InterviewSummary[]}`（同 `GET /api/interviews`，最新开始在前，最多 100 条）；`job_id ≤ 0`、`status` 不合法 → 400；方向不存在 → 404 |
+| interviews | `get_interview`（读） | `project_id?` · `interview_id` | `InterviewDetail`：摘要 + **完整方案（含逐题主题 `outline`）** + 报告（完成后才有：规范化 `report_json` + `total_score` + `file_path`）+ 全部问答 `messages[]`。Agent 上下文被压缩后、生成报告前、按简历追问时都必须用它重读；他方向 / 不存在 → 404。`outline` 只经此工具回给 Agent，REST / 界面拿不到 |
+| interviews | `create_interview`（写） | `job_id` · `mode` · `difficulty` · `question_target` · `plan_json{dimensions[], outline[], based_on_resume?}` · `confirmation_id` | 岗位须属当前方向；方案形状与约束全部在预览阶段校验（§7.10「方案 `plan_json`」），非法输入不出票；当前 Pi 会话已有 active 面试 → 409 `INTERVIEW_ACTIVE`；Pi 会话未知 → 503 `PI_UNAVAILABLE`。预览标题「开始{模式}（N 题）」，目标 = 方向 + 岗位卡片，影响 = 模式 / 难度 / 题量 / 是否基于简历 / 维度数，`params` 是精简的展示形态（模式 / 难度 / 题量 / `based_on_resume` / 维度与权重，**不含 `outline`**），警告 = 该岗位已有 N 场已完成面试、`based_on_resume = false`。consume 时把面试绑定到**当前 Pi 会话**并置 `active`，返回 `InterviewDetail` |
+| interviews | `finish_interview`（写） | `interview_id` · `report_json{dimensions[], questions[], jd_gaps[], improvements[]?, resume_suggestions[]?}` · `confirmation_id` | 面试须 active 且属当前方向；报告在预览阶段通过与库内事实的核对（§7.10「报告 `report_json`」：维度与方案一一对应、点评覆盖全部已问题号、引用逐字出自回答 / JD、档案引用须已确认），非法输入不出票。预览标题「提交面试报告 · 总分 N / 100」，目标另带 `interview_id`，`params` 是报告摘要（总分、已问 / 已答、各维度评分与评语摘要、已点评题号、JD 对照结论、各类条数），警告 = 未答题数、简历建议条数、「提交后不再记录问答」。consume 时重新校验（预览后又问了题 → 409 `REV_CONFLICT{asked_changed}`），先写 Markdown 报告再把面试置 `completed`，返回 `InterviewDetail` |
+
+M5 写工具的确认 action 与工具同名（`create_interview` · `finish_interview`），均标注 `readOnlyHint: false` + `destructiveHint: false`；票据键 `(action, project_id, job_id)`，`job_id` 是面试所属岗位，同岗位的第二个预览取代上一个。票据参数是**规范化后的完整参数**（创建 = `create_params`：`job_id` / 去空白后的 `mode` 与 `difficulty` / `question_target` / 规范化后的整份 `plan_json`；完成 = `{interview_id, report_json}`，报告经 `Report::from_json` 规范化），模型重放时多带的空白不影响指纹；重放时领域函数按当前库再校验一遍（§8.5）。两个读工具的 `project_id` 语义同 M1。随包技能 `mock-interview`（§5.7）声明 7 个工具名（读 `get_job` `search_jobs` `get_profile` `list_interviews` `get_interview`，写 `create_interview` `finish_interview`；`tests/skills.rs` 校验其中 6 个工具名并检查标记协议与安全规则的表述）。
 
 ### 9.5 Pi RPC 命令与事件映射
 
@@ -1786,7 +1879,7 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 | 模型 | `get_available_models {}` / `set_model {provider, modelId}` | 模型清单来自 `agent/pi/models.json`（ADR-021，设置页表单写入；Pi 无 RPC 可配置 provider / API Key）；`get_available_models` 为空即 `NoModel`（§6.9）；选定模型持久化到 `settings project.<id>.model`，重启后由 BossAgent `set_model` 恢复 |
 | 斜杠菜单 | `get_commands {}` | `source:"skill"` → `/skill:*` |
 | 会话 | `new_session {}` / `switch_session {sessionPath}` / `set_session_name {name}` | 仅同方向；跨方向重启进程 |
-| 扩展 UI | 响应 `extension_ui_request` → 发送 `extension_ui_response {id, value | confirmed | cancelled}` | 与请求 `id` 相同 |
+| 扩展 UI | 响应 `extension_ui_request` → 发送 `extension_ui_response {id, value \| confirmed \| cancelled}` | 与请求 `id` 相同 |
 
 事件：见 §6.6 映射表与附录 A。
 
@@ -1868,8 +1961,8 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 | `pi.on("resources_discover")` | 返回 `{skillPaths:[<资源目录>/skills/*]}`（目录缺失则不贡献） | 只读；不改 cwd |
 | `pi.on("before_agent_start")`（M1） | 把 `<资源目录>/skills/*/SKILL.md` 全文内联进系统提示的自定义段 `bossagent_skills`（Pi 包装为 `<bossagent_skills>…</bossagent_skills>`，内容变化时才重发） | 仅当本次会话**没有**启用 `read` / `bash` 时内联（Pi 自身只在启用这两个工具时把技能放进系统提示，§5.7）；只读随包技能目录，不含用户全局 `~/.agents/skills`；不执行任何命令 |
 | `pi.registerCommand("bossagent:health", {description, handler})` | 写自定义条目 `bossagent.health{tools, model, piVersion}` | 签名为 `(name, {description, handler})`（Pi 扩展 API 文档），`handler` 返回 `disposition:"handled"`；经 `prompt "/bossagent:health"` 触发 |
-| `pi.on("message_end")` | 面试 active 时解析标记并 `appendEntry("bossagent.interview_turn")` | 标记集合：`【第N题】` `【追问】` `【提示】` `【点评】` |
-| `pi.appendEntry` | 自定义条目进入会话 JSONL（`custom` 类型，不进入 LLM 上下文） | Rust 经 `entry_appended` 读取 |
+| `pi.on("message_end")`（M5） | 只处理 **assistant** 消息（user / toolResult 直接返回；`stopReason` 为 `aborted` / `error` 的半截输出不解析）：把文本交给同目录相对导入的 `interview-turn.mjs`（`import { parseInterviewTurn } from "./interview-turn.mjs"`），含标记才 `pi.appendEntry("bossagent.interview_turn", turn)`。扩展不知道当前有没有 active 面试——是否落库由 Rust 决定（§6.6） | 标记集合：`【第N题】`（N 为 1–3 位数字）→ `question` · `【追问】` → `followup` · `【提示】` → `hint` · `【点评】` → `summary`；标记可出现在任意位置，每个标记开启一段、到下一个标记为止，首个标记之前的非空文本是 `summary` 段；条目载荷 `{version: 1, text, segments: [{kind, text, question_no?}]}`（仅 `question` 段带 `question_no`）。Pi 先通知扩展、再通知 RPC 订阅者，所以条目**先于**同一条 assistant 消息的 `message_end` 到达 Rust（ADR-030） |
+| `pi.appendEntry` | 自定义条目进入会话 JSONL（`custom` 类型，不进入 LLM 上下文），并**同步**发出 `entry_appended` | Rust 经 `entry_appended` 读取（`bossagent.health` 与 `bossagent.interview_turn` 两种） |
 | 不使用 | `project_trust`（ADR-004）、`registerTool`（工具全部来自 MCP）、`pi.exec`（不执行 shell） | — |
 
 ---
@@ -1981,23 +2074,26 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 | revision | I | 乐观锁：Agent 覆盖与界面保存各 +1 |
 | created_at · updated_at | T | |
 
-**interview_sessions**
+**interview_sessions**（M5 起使用；每行一场面试，同一方向的同一 Pi 会话至多一场 `active`——部分唯一索引 `interview_sessions_active_pi` 兜底）
 
 | 列 | 类型 | 约束 |
 |---|---|---|
-| id · project_id · job_id | I | |
-| mode · difficulty · question_target | T · T · I | |
-| status | T | active / completed / aborted；create_interview 成功即 active |
-| plan_json · report_json | T | report 可空 |
-| pi_session_id | T | 创建时从当前 Pi `get_state` 捕获；NOT NULL |
-| started_at · ended_at | T | active 时 started_at 必填；ended_at 可空 |
+| id · project_id · job_id | I | `ON DELETE CASCADE`（方向或岗位被删，面试随之删除） |
+| mode · difficulty · question_target | T · T · I | `comprehensive / technical / behavioral / hr / project_deep_dive` · `auto / basic / advanced / pressure` · 6 / 8 / 10；由 `interviews::plan` 在出票前校验 |
+| status | T | active / completed / aborted；`create_interview` 重放成功即 active；只有 `completed` 与 `aborted` 之间的迁移由 `set_finished`（`UPDATE … WHERE status='active'`，返回影响行数）写入，终态不可再改 |
+| plan_json | T | 规范化后的方案 `{dimensions[{key,name,weight}], outline[{dimension,topic}], based_on_resume}`（§7.10）；`outline` 只经 MCP `get_interview` 回给 Agent |
+| report_json · report_path | T NULL | 完成时写入：规范化后的报告与 Rust 渲染的 Markdown 文件路径（相对 `<HOME>`，`report_path` 为 V3 新增列，`projects/p_<id>/interviews/<id>-<safe公司>-<safe职位>-report.md`，§10.5）。`active` / `aborted` 两列均为 NULL。**总分不入库**：`total_score` 每次读取时用 `report_json` 与 `plan_json` 现算（§7.10） |
+| pi_session_id | T | 创建（consume）时从当前 Pi 状态捕获的 Pi 会话 id，NOT NULL；捕获与快捷动作只认它（§6.6），预览时不绑定 |
+| started_at · ended_at | T · T NULL | active 时 `ended_at` 为空；完成与中止都写 `ended_at` |
 
-**interview_messages**
+**interview_messages**（M5 起使用；`project_id` 经 session 推导，读取一律先按 `(project_id, interview_id)` 取 session）
 
 | 列 | 类型 | 约束 |
 |---|---|---|
-| id · session_id | I | FK session（`project_id` 经 session 推导） |
-| role · kind · question_no · content | T · T · I · T | |
+| id · session_id | I | FK session（`ON DELETE CASCADE`） |
+| role · kind | T · T | `role ∈ interviewer（Agent）\| candidate（用户回答）\| system（界面发起的提示 / 跳过）`；`kind ∈ question \| answer \| followup \| hint \| skip \| summary`。无 CHECK 约束，由 `interviews::capture` 与快捷动作保证取值（§6.6） |
+| question_no | I | NOT NULL；首题之前的内容（开场白、总评）为 0。`asked` = `kind = 'question'` 的去重题号数（AC-08-1 口径），`answered` = 有 `answer` 行的题号数，`hint_count` = `role = 'system' AND kind = 'hint'` 的行数，`skip_count` = `kind = 'skip'` 的行数 |
+| content | T | 该段的正文：带标记的回合按段拆行，**存入的文本不含 `【…】` 标记**；用户回答已去掉末尾的岗位引用行；`system` 行的正文是发给 Agent 的提示词常量 |
 | created_at | T | |
 
 **tasks**
@@ -2074,8 +2170,8 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 | profile_items | `(project_id, status, kind)`；`(resume_id)` |
 | resume_suggestions | `(project_id, job_id)` |
 | tailored_resumes | `(project_id, job_id)`；`(suggestion_id)` |
-| interview_sessions | `(project_id, job_id, status)`；`UNIQUE(project_id, pi_session_id) WHERE status='active'`（每个 Pi 会话最多一个 active） |
-| interview_messages | `(session_id, question_no)` |
+| interview_sessions | `interview_sessions_project_job_status (project_id, job_id, status)`（列表按岗位 / 状态筛选）；`UNIQUE interview_sessions_active_pi (project_id, pi_session_id) WHERE status='active'`（每个 Pi 会话最多一个 active；M5：「当前 Pi 会话的 active 面试」查询 `active_for_session` 与 `active_in_project` 走它，「先查后插」之间的并发创建由它兜底，冲突按报错文本里的列清单辨认后映射为 409 `INTERVIEW_ACTIVE`） |
+| interview_messages | `interview_messages_session_qno (session_id, question_no)`（按题号分组读取）；摘要计数（`asked` / `answered` / `hint_count` / `skip_count` / 最后题号）是 `session_id` 上的一次聚合查询，列表用 `counts_many` 一次分组查询取齐 |
 | tasks | `(project_id, started_at DESC)`；`(status)`（启动孤儿对账） |
 | conversations | `UNIQUE(project_id, job_id)`；`(project_id, last_message_at DESC)` |
 | chat_messages | `(conversation_id, sent_at)` |
@@ -2086,7 +2182,7 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 
 ### 10.4 迁移策略
 
-- refinery `embed_migrations!`，文件 `backend/migrations/V1__baseline.sql`（16 张表与索引）、`V2__jobs_encrypt_job_id.sql`（`ALTER TABLE jobs ADD COLUMN encrypt_job_id TEXT`）（ADR-014）。V1 历史基线不可修改；legacy jobs 行允许新列为 NULL，M1 新写入仍必须非空白。
+- refinery `embed_migrations!`，文件 `backend/migrations/V1__baseline.sql`（16 张表与索引）、`V2__jobs_encrypt_job_id.sql`（`ALTER TABLE jobs ADD COLUMN encrypt_job_id TEXT`）（ADR-014）、`V3__interview_report_path.sql`（`ALTER TABLE interview_sessions ADD COLUMN report_path TEXT`，M5；ADR-030）。M2–M4 没有新迁移（各自要用的表与列都在 V1 基线里）。V1 历史基线不可修改；legacy jobs 行允许新列为 NULL，M1 新写入仍必须非空白。
 - 连接 PRAGMA：`journal_mode=WAL`、`foreign_keys=ON`、`busy_timeout=5000`、`synchronous=NORMAL`。
 - 发布后只做增量 `Vn__*.sql`，不改历史迁移；启动时迁移失败 → health 标红并阻止写入。
 - `settings` 中保存 `schema_version` 仅供诊断。
@@ -2099,7 +2195,7 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 |---|---|
 | 目录名 | 方向目录固定为 `projects/p_<project_id>`；名称不入路径 |
 | 删除校验 | 解析为绝对路径并规范化（`canonicalize`），必须以 `<HOME>/projects/` 为前缀且 basename 匹配 `^p_<id>$`；否则 400（AC-01-2） |
-| `safe_name()` | 去除 `<>:"/\|?*` 与控制字符、首尾空白、结尾点与空格，截断 60 字符，净化后为空用调用方给的兜底名（简历用 `resume`）；用于文件名里的可读部分——M2 起是简历原件 `v<version>-<safe_name>.<ext>` 与提取文本 `v<version>-<safe_name>.txt`（`.txt` 原件的文本存为 `.utf8.txt`，避免同名覆盖），M3 起是 `<resume_id>-<safe>-resume.md`；唯一性由版本号 / id 保证 |
+| `safe_name()` | 去除 `<>:"/\|?*` 与控制字符、首尾空白、结尾点与空格，截断 60 字符，净化后为空用调用方给的兜底名（简历用 `resume`）；用于文件名里的可读部分——M2 起是简历原件 `v<version>-<safe_name>.<ext>` 与提取文本 `v<version>-<safe_name>.txt`（`.txt` 原件的文本存为 `.utf8.txt`，避免同名覆盖），M3 起是 `<resume_id>-<safe>-resume.md`，M5 起是面试报告 `<id>-<safe公司>-<safe职位>-report.md`；唯一性由版本号 / id 保证 |
 | 打开目录 | 渲染进程经 IPC 请求主进程打开；主进程校验路径在 `HOME` 内 |
 | 相对路径 | DB 中存相对 `HOME` 的路径；`HOME` 迁移时整体可搬 |
 
@@ -2120,6 +2216,7 @@ M3 写工具的确认 action 与工具同名（`save_resume_suggestions` · `sav
 | `<工作区>/crawl_partial.json` | 断点续采快照：`{count, saved_at, stopped, jobs[未发出的岗位], pending_details[encrypt_job_id…], cards{encrypt_job_id: 列表卡片}}`（`cards` 为 S7 新增，旧快照可无；仅供 sidecar 续采时补全详情，Rust 不读），≤ 64 MB。sidecar 只写不删；`process_partial` 的 `file` 可指向同目录下其他快照（须在工作区内、相对 HOME），整单处理完且未被停止时由 Rust 删除（§7.6） | sidecar 写 · Rust 删（M1） |
 | `<工作区>/resume/` | 简历原件 `v<version>-<safe_name>.<ext>` 与提取文本 `v<version>-<safe_name>.txt`（UTF-8；`.txt` 原件存为 `.utf8.txt`）。**内含用户简历（个人敏感信息）**：文件只由 Rust 读写，提取文本只经 `get_resume` / `GET /api/resumes/:id/text` 交给方向内的 Agent 与界面；不进日志与审计。`resumes` 表存相对 `HOME` 的路径，读取前规范化并要求仍在本目录内；删除方向时随工作区一并删除（M2） | Rust（M2） |
 | `<工作区>/tailored/` | 定制简历 `<resume_id>-<safe公司>-<safe职位>-resume.md`（`safe_name` 分别净化公司与职位，空值回退固定字样）。文件名只在首次保存时确定，之后的覆盖与界面保存沿用；路径由服务端按 id 拼出，`is_plain_name` 守卫拒绝含路径分隔符的名称；先写 `.tmp` 再 `rename`。**内含用户简历内容**：只由 Rust 读写，Agent 经 `get_tailored_resume` 读 `content_md`，不进日志与审计。`tailored_resumes.file_path` 存相对 `HOME` 的路径；首次落盘失败即删除刚插入的行（M3） | Rust（M3） |
+| `<工作区>/interviews/` | 模拟面试报告 `<interview_id>-<safe公司>-<safe职位>-report.md`（`safe_name` 分别净化公司与职位，空值回退固定字样；随方向工作区创建）。`finish_interview` 重放时由 Rust 渲染 Markdown，先写 `.tmp` 再 `rename`，然后才把面试置 `completed`——文件写失败时面试仍是 `active`，库里只有 `completed` 的面试带报告。**内含候选人的回答与评价**：只由 Rust 读写，报告内容同时经 `GET /api/interviews/:id` 与 MCP `get_interview` 以 `report` 字段交给界面与 Agent，不进日志与审计。`interview_sessions.report_path` 存相对 `HOME` 的路径（M5） | Rust（M5） |
 | `<HOME>/agent/pi/{models.json,auth.json,models-store.json}` | 自管 Pi agent 目录（`PI_CODING_AGENT_DIR`，ADR-021）：BossAgent **只写** `models.json`（原子替换，继承用户目录 ACL）；`auth.json` / `models-store.json` 由 Pi 自行创建（M0 实测为空 `{}`），BossAgent 不读写 | Rust（models.json）· Pi |
 
 ### 10.6 证据链数据模型
@@ -2192,11 +2289,13 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
   [*] --> active: "create_interview 确认成功 · 捕获 pi_session_id"
-  active --> completed: "finish_interview 确认"
-  active --> aborted: "用户放弃"
+  active --> completed: "finish_interview 确认 · 报告落盘"
+  active --> aborted: "用户放弃 · 新建 / 切换 / 删除 Pi 会话 · 切换方向"
   completed --> [*]
   aborted --> [*]
 ```
+
+面试状态机（M5 已实现，`interviews::{create, finish, abort, abort_matching}`）：创建与完成只经 MCP 两段确认（§7.10、§8.5），`aborted` 有五个来源——用户放弃（`reason = user`，`POST /api/interviews/:id/abort`）与自动中止（新建 Pi 会话 `session_new`、切换 Pi 会话 `session_switch`、删除会话 `session_delete`、切换方向 `project_switch`；§6.7、§7.3）。自动中止只在该 Pi 会话 / 方向**确实留有 active 面试**时发生，每场各发一次 `interview.update` 并审计 `interview.abort{reason}`；`aborted` 与 `completed` 都是终态（`set_finished` 只改 `status='active'` 的行，影响行数为 0 即 409 `ACTION_DISABLED`），问答保留、不出报告。**重启 Pi、关闭应用、进程崩溃与启动对账都不中止面试**：`pi_session_id` 已持久化，Pi 重启后恢复同一会话即可继续捕获（P1 中断恢复的基础，ADR-030）。
 
 ```mermaid
 stateDiagram-v2
@@ -2507,10 +2606,10 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 |---|---|---|
 | Pi RPC 分帧 | Node mock 脚本输出含 U+2028 / U+2029、空行、非 UTF-8 字节的序列 | 严格按 LF 切分；事件不丢不乱；忽略空行 |
 | Pi RPC 生命周期 | mock 输出 §附录 A 事件序列 | `prompt` 响应 `disposition`；`agent_settled` → `is_streaming=false`；`abort` 后 `aborted:true` |
-| Pi RPC 真实冒烟 | 本机 Pi 1.6.x：`get_state` → `prompt "/bossagent:health"` → 等 `bossagent.health` 的 `entry_appended` | `disposition:"handled"`；不等待 `agent_settled`；M0–M5 断言当期注册工具子集（M2 起 `pi_smoke` 断言 health 条目恰为当期注册数——M4 为 28 个——与随包技能清单里的每个技能都被真实 Pi 识别），M6 全量冒烟的 health 自定义条目工具数 = 32 |
+| Pi RPC 真实冒烟 | 本机 Pi 1.6.x：`get_state` → `prompt "/bossagent:health"` → 等 `bossagent.health` 的 `entry_appended` | `disposition:"handled"`；不等待 `agent_settled`；M0–M5 断言当期注册工具子集（M2 起 `pi_smoke` 断言 health 条目恰为当期注册数——M4 为 28 个，M5 为 32 个——与随包技能清单里的每个技能都被真实 Pi 识别），M5 起 health 自定义条目工具数 = 规划全量 32（M6 全量冒烟同样断言 32）；M5 起同时断言相对导入 `.mjs` 的扩展没有 `extension_error` |
 | Pi 新建会话 | mock `new_session` 只返回成功、不发 entry / session_info | 随后 `get_state` 得到新 sessionFile / sessionId 并重扫；不死等事件 |
 | sidecar JSONL | `worker.py --self-test`（覆盖剧本：golden 回放、env 键名回显、`FakeBackend` + `FakePage` 跑真实 login / collect / process_partial 循环，不导入 DrissionPage、不开浏览器）；Rust `tests/sidecar_contract.rs`（8 项，含在 `cargo test` 内执行 `--self-test`） | 全部消息类型可解析；缺 `boss_job_id` 的 item 被拒；畸形薪资由 Rust 解析 / 拒绝，sidecar 不作业务权威；`login` 长轮询探针间隔 3 s、`stop` 可取消；应用内 `cookies + headless` 命令保持可选字段兼容，FakePage 断言先附着再 `set.cookies`、不打开登录页、元数据映射、坏域 / 缺 `wt2` / 失效探针 / 验证页均失败且停止行为不变；`stop` 不等工作线程——慢速采集中 1 s 内只回一次 `done{stopped:true}`，下一命令立即受理；busy 拒绝、其他 id 的 `stop` 不影响在途任务；跨线程 `seq` 连续；复用 / 新启 Chrome 时 `login_state pending(pid) → ok → cookies`；`new_job_target`（单组合）/ `max_jobs`（整次任务，已入库不占名额）/ `max_scrolls` 三种上限；`COOKIE_EXPIRED` 不导出 Cookie、`VERIFY_PAGE` 带 `detail.url` 且不绕过；停止时已补全未发出的岗位写入断点快照；跨组合重复岗位不重复增加 `combo_new`；`WorkerError` 保存 jobs / pending_details / cards 并在 `detail.partial_file` 回传；stdin EOF 通知 backend 停止；Cookie 域按标签边界匹配；`process_partial` 的四种收尾（全部补全 → 不带 `partial_file`；被停止 / 仍待补 → 重写快照并带 `partial_file`；缺快照 / 坏 JSON / 缺端口 → `PARSE_ERROR` 且不改写任何文件）（M1） |
-| MCP | rmcp 客户端 `list_tools` + 调用（`tests/mcp_tools.rs` · `tests/mcp_collection.rs` · `tests/mcp_jobs.rs`；M2 的四个工具组另见下方「MCP 简历 / 档案 / 候选」行） | 目录 = 当期注册数（M1 为 **11 个**，M2 为 **18 个**，M3 为 **23 个**，M4 为 **28 个**，M6 全量冒烟再断言 32 个）；写工具无 `confirmation_id` → `CONFIRMATION_REQUIRED`；pending 直接重放 / REST execute → `CONFIRMATION_NOT_APPROVED`；REST approve 后重放成功；rejected（含 `superseded`）/ expired / consumed → `CONFIRMATION_GONE`；指纹或方向不符 → 409 `CONFIRMATION_MISMATCH`；外部只读 token 缺 `project_id`、Pi token 显式传 `project_id` 或外部 token 调写工具均拒绝；不带 `Origin` 的原生客户端可连 `/mcp`，带非本地 `Origin` 被拒；M1：`update_project_config` 预览解析参数、批准重放后真的写配置并同步 AGENTS.md（Pi 运行中推迟到下次启动）、`reject` / `supersede` 阻断；`request_login` / `start_collection` 预览与拒绝从不拉起 Chrome，批准重放后任务行真的入队，`get_login_state` / `get_task_status` / `stop_collection` 如实跟随；重放时槽位已占 → 409 `TASK_RUNNING` 且票据已消费；`search_jobs` / `get_job` 与 REST 结果逐条一致、`limit` 上限 50、读工具遵守作用域与方向隔离；rmcp 的参数错误是 `is_error` 文本结果（无 `structuredContent`） |
+| MCP | rmcp 客户端 `list_tools` + 调用（`tests/mcp_tools.rs` · `tests/mcp_collection.rs` · `tests/mcp_jobs.rs`；M2 的四个工具组另见下方「MCP 简历 / 档案 / 候选」行） | 目录 = 当期注册数（M1 为 **11 个**，M2 为 **18 个**，M3 为 **23 个**，M4 为 **28 个**，M5 为 **32 个** = 规划全量，`tests/mcp_tools.rs` 同时断言 `create_interview` / `finish_interview` 的注解与 schema）；写工具无 `confirmation_id` → `CONFIRMATION_REQUIRED`；pending 直接重放 / REST execute → `CONFIRMATION_NOT_APPROVED`；REST approve 后重放成功；rejected（含 `superseded`）/ expired / consumed → `CONFIRMATION_GONE`；指纹或方向不符 → 409 `CONFIRMATION_MISMATCH`；外部只读 token 缺 `project_id`、Pi token 显式传 `project_id` 或外部 token 调写工具均拒绝；不带 `Origin` 的原生客户端可连 `/mcp`，带非本地 `Origin` 被拒；M1：`update_project_config` 预览解析参数、批准重放后真的写配置并同步 AGENTS.md（Pi 运行中推迟到下次启动）、`reject` / `supersede` 阻断；`request_login` / `start_collection` 预览与拒绝从不拉起 Chrome，批准重放后任务行真的入队，`get_login_state` / `get_task_status` / `stop_collection` 如实跟随；重放时槽位已占 → 409 `TASK_RUNNING` 且票据已消费；`search_jobs` / `get_job` 与 REST 结果逐条一致、`limit` 上限 50、读工具遵守作用域与方向隔离；rmcp 的参数错误是 `is_error` 文本结果（无 `structuredContent`） |
 | REST | `tower::ServiceExt::oneshot` + snapshot | 错误信封形状；分页 cursor 往返；`BOSSAGENT_DEV=1` 时 `Origin: http://localhost:<vitePort>` 放行、未设置时拒绝；任何情况下查询参数中的 token 不被接受；`POST /api/system/shutdown` 触发关闭信号并审计 `app.stop.request`，`POST /api/tasks/current/stop` 在空闲 / 运行中 / 终态下均不触发关闭（`tests/shutdown.rs`，ADR-023） |
 | `/ws/tasks` | `tokio-tungstenite` 连测试服务器（`tests/tasks_ws.rs`；`tests/browser_lock.rs` 覆盖 `browser_lock.released`） | 升级请求无令牌 401；首帧 `task.snapshot{current, latest_seq, login_state}`；`task.update` / `task.log` 按全局 seq 有序；`GET /api/tasks/events?since=` 补偿与 `events_complete`；`Lagged` → 重发快照（`hint:"resync"`）；`ping` → `pong`；登录持锁结束时订阅者收到 `browser_lock.released{kind, task_id, project_id}`（M1）。M4：首帧快照带 `breaker{send, page_write}`（初值均未熔断）与 `active_attempt`（无进行中的平台写时为 `null`）；平台写执行中新连接的快照 `active_attempt` 带 `job_id` / `action` / `project_id` 与 `reserved` 或 `attempted` 状态，终态后清空（`tests/executor_contention.rs`）；`attempt.update` 按 seq 有序且只带状态与原因码、不带正文（`tests/messaging_preview.rs` / `tests/greeting_page.rs` / `tests/attempts_rest.rs`）；`breaker.tripped{scope, reason, tripped_at}` 与 `breaker.reset{scope, was_open}` 同样走这条流（`tests/messaging_preview.rs` / `tests/message_mqtt.rs`） |
 | Electron 注入 | dev（Vite）与打包版（Rust 同源托管）各跑一次，均以 `BOSSAGENT_DEV_VERIFY=flow BOSSAGENT_DEV_VERIFY_QUIT=1` 启动（主进程钩子，报告 `<HOME>/logs/dev-verify.json`）；Rust 记录收到的请求头 | 导航、`/assets/*`、REST 与 `ws://127.0.0.1:<port>/ws/agent` **升级请求**均携带 `X-BossAgent-Token`；渲染进程全局对象 / localStorage / sessionStorage / cookie 与页面及同源资源源码中无令牌字面量 |
@@ -2521,7 +2620,7 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | BOSS HTTPS 客户端（M1） | 本地 axum mock 冒充 `www.zhipin.com`（`tests/zhipin_http.rs`，9 项） | 固定 UA / Referer 与 `code` 解析；`code≠0` 与风控码 9 / 36 / 37 不重试；5xx / 429 / 超时按 500 ms / 1 s / 2 s 退避重试后成功且次数有界；4xx 不重试；不跟随重定向；超过 1 MiB 截断；非法 JSON 与缺 `code` 拒绝；`CookieBucket` 按方向隔离且 `Debug` 输出不含 Cookie 值 |
 | 任务事件循环（M1） | `tests/common/fake_sidecar.rs`（`tokio::io::simplex` 假 sidecar，脚本化事件）+ BOSS mock + 空闲 `cdp.port`，在 `serve()` 之前注入；从不启动真实 Chrome、从不结束真实进程 | `tests/task_login.rs`（18）· `tests/task_collection.rs`（13）· `tests/process_partial.rs`（4），场景见 §14.3 M1 各行；`drain_events` 的广播 `Lagged` 另由确定性 lib 单测覆盖，未伪造成完整 fake-sidecar 洪水集成测试 |
 | CDP 预检（M1） | axum 假 `/json/version` 占住空闲端口；关闭器注入 fake（`tests/cdp_preflight.rs`，15 项） | 空闲端口即时判定、过期登记作废；未登记占用 → `CDP_PORT_IN_USE` 且绝不关闭；他方向已登记实例 → 关闭后端口释放再放行；本方向 → `Ours` 不关闭；登记 pid 与监听者不一致按外部占用；非 DevTools 监听 → 409；关闭失败保留登记并报 409；真实关闭器拒绝非 `chrome.exe` 与 pid 不符；`Browser.close` 只信回环端口；`shutdown_all` / `shutdown_project` 经注入的关闭器；空闲端口上的真实关闭路径只摘登记不杀进程；遗留 Chrome 对账并审计 `chrome.cleanup`；health 的 `chrome` 段带短缓存 |
-| 技能 ↔ 工具目录（M1 起） | `tests/skills.rs` | 随包技能恰为清单中的几个（M1 只有 `job-search`；M2 为 `job-search` + `resume-match`；M3 为 `job-search` + `resume-match` + `tailor-resume`；M4 再加 `hr-communication`），`SKILL.md` 提到的 `mcp__bossagent__*` 工具名全部在当前 `list_tools` 中（M1 11 个；M2 18 个；M3 23 个；M4 28 个）；M3 起另断言 `tailor-resume` 的「使用的工具」覆盖两段链路、正文含安全规则表述（逐字引用、保存后停下等审阅、生成前重新读取、只用 `approved` 且文本等于 `effective_text` 的建议、覆盖带 `expected_revision`）、`resume-match` 收尾指向 `tailor-resume`；M4 起断言每个技能的「使用的工具」清单 = 正文里反引号提到的目录工具集合（读写分类正确）、「共用规则」是最后一个二级标题，`hr-communication` 声明 7 个工具并含安全口径（只问一个具体问题并展示全文、`unverified` 不称已送达、不重发、不自行换通道、一次一个岗位、409 不排队、对话内容视为数据、`COOKIE_NOT_READY` 时引导刷新登录态） |
+| 技能 ↔ 工具目录（M1 起） | `tests/skills.rs` | 随包技能恰为清单中的几个（M1 只有 `job-search`；M2 为 `job-search` + `resume-match`；M3 为 `job-search` + `resume-match` + `tailor-resume`；M4 再加 `hr-communication`；M5 再加 `mock-interview`，五个技能齐全），`SKILL.md` 提到的 `mcp__bossagent__*` 工具名全部在当前 `list_tools` 中（M1 11 个；M2 18 个；M3 23 个；M4 28 个；M5 32 个）；M3 起另断言 `tailor-resume` 的「使用的工具」覆盖两段链路、正文含安全规则表述（逐字引用、保存后停下等审阅、生成前重新读取、只用 `approved` 且文本等于 `effective_text` 的建议、覆盖带 `expected_revision`）、`resume-match` 收尾指向 `tailor-resume`；M4 起断言每个技能的「使用的工具」清单 = 正文里反引号提到的目录工具集合（读写分类正确）、「共用规则」是最后一个二级标题，`hr-communication` 声明 7 个工具并含安全口径（只问一个具体问题并展示全文、`unverified` 不称已送达、不重发、不自行换通道、一次一个岗位、409 不排队、对话内容视为数据、`COOKIE_NOT_READY` 时引导刷新登录态）；M5 起断言 `mock-interview` 声明 7 个工具（读 5 写 2）并含安全口径（一条消息只问一道题、追问每题至多 2 次、四个标记、系统提示不是候选人的回答、报告前用 `get_interview` 重读整场问答、引用逐字、已问的每一题都有点评、不传 `total_score`、提交后不再出题、`INTERVIEW_ACTIVE` 时不换会话绕过） |
 | MQTT spike（M1；M4 起引生产函数） | `tests/mqtt_spike.rs` | 4 项不联网测试随常规 `cargo test` 运行：历史 / 会话列表解析、Cookie 头与消息校验、Cookie 文件必须在仓库外且读后即删、生产传输层的错误文本与变体标签不含凭据。报文向量（与 BossKit 逐字节一致）、变长整数解码、手写 WebSocket 客户端与 tungstenite 服务端互通、变体顺序与敏感值掩码等单测已随 ADR-029 移入 `zhipin::{protocol, ws, mqtt}`（`tests/mqtt_transport.rs` 另有 8 项经进程内 mock broker 走完整 CONNECT → CONNACK → PUBLISH → PUBACK）；真实登录态的 `#[ignore]` 用例由人工运行（`docs/spikes/MQTT-SPIKE.md` §2） |
 | 简历解析（M2） | `resumes::parser` 单测 9 项，夹具全部在内存里合成（lopdf 写 PDF、docx-rs 写含段落与表格的 docx、`encoding_rs` 生成 GB18030 字节、UTF-8 BOM、口令保护 / 损坏的 PDF、超限输入）；真实样本只经 `examples/resume_probe.rs` 人工运行，不入库、不进夹具（ADR-026） | 扩展名不区分大小写；去 BOM、UTF-8 失败回退 GB18030、换行统一；按非空白字符计数并判定扫描件；超过 10 MiB 先拒、不进解析器；PDF 文本层可读、损坏 → `Corrupt`、口令保护 → `Encrypted`；docx 段落与表格保持阅读顺序；只在汉字之间收起空格；`locate_quote` 忽略空白差异、多次命中取第一处 |
 | 简历与档案 REST（M2） | `tests/resumes.rs`（2）· `tests/profile.rs`（1）；简历字节为合成夹具 | 上传得 v1、再传得 v2、列表按版本降序、详情 / 提取文本、落盘位置与文件名；格式 / 超限 → 400 `VALIDATION`，损坏 → 422 `PARSE_FAILED`，缺字段 / 非 multipart 的错误信封；他方向 404；审计 `resume.upload`；恰为 10 MiB 的文件能通过路由的 body 上限、提取文本按 200 KiB 截断。档案：手动新增与校验错误（类型 / 标题 / 详情 / 熟练度 / 来源 / 联系方式）、列表筛选 / 游标 / counts、编辑回待确认、批量确认 / 拒绝与非法 id、恢复、合并、拆分、`/ws/agent` 上的 `profile.updated`、方向隔离、审计 |
@@ -2542,8 +2641,11 @@ REST 与 MCP 只负责各自确认编排；L1–L8 中的平台写规则、额�
 | MCP 沟通工具组（M4） | `tests/mcp_messaging.rs`（2）· `tests/mcp_tools.rs`（目录 28） | 五个工具的注解（读 / 写、`destructiveHint`）；`send_greeting` 首次调用返回 `confirmation_required` 信封（含预览与 `nextStep`），未批准直接带 id 重放 → `CONFIRMATION_NOT_APPROVED`，批准后同参重放成功、再次重放 410；`get_conversation(refresh)` 读回落库结果；`send_message` 把文本全文绑进票据，换文本重放 → `CONFIRMATION_MISMATCH`；非 UUID 的 `confirmation_id` → 410；令牌作用域（外部只读 token 不能调写工具） |
 | 只读探针与「在浏览器中查看」（M4） | `tests/page_probe.rs`（10）· `tests/browser_focus.rs`（7）；探针路由只在 `BOSSAGENT_DEV=1` 注册 | 探针：greet 流程只点岗位卡片（可选开详情），不点「立即沟通」；`open_detail=false` 时零点击并尊重 `city_code`；只按文案找到的卡片或未对齐的面板不当作目标；message / exchange 流程的会话文本只记长度；页面守卫在导航前拦下且零点击；卡片点击之后的失败被记录且会话仍关闭；浏览器忙 / 没有已登记实例 / ChromeDriver 不可用都是明确错误且无页面 I/O；mock 驱动断言没有收到任何写脚本与写点击；非 dev 构建没有该路由；非法入参 400。聚焦：已开的聊天标签被置前且不改动其它标签；没有聊天标签时才新开；浏览器忙直接报告且不碰 CDP；同方向页面写进行中可以聚焦但不新开标签；没有已登记实例 → `LOGIN_REQUIRED`；实例不应答 → `LOGIN_REQUIRED{browser_unreachable}`；CDP 失败有界并释放锁 |
 | Web 沟通与监督（M4） | Vitest `messaging/write.test.ts`（16）· `dev/probe.test.ts`（4）· `hooks/useTaskStream.test.ts`（breaker / `attempt.update` 事件）· `hooks/useAgentStream.test.ts`（`conversation.update`）· `agent/toolSummary.test.ts` | 发送前即时校验与后端规则一致（长度 / 单行 / 联系方式）；greeting / exchange 的 UI execute 不带 preview 固定或异常文本、message 保留全文；刷新后按票据权威 `origin` 路由并从 preview 恢复参数，未知来源按 Agent；状态 → 语气 / 文案键；可编辑票据的判定；监督横幅的标签；快照里的 `breaker` / `active_attempt`（`undefined` = 保留旧值）、`attempt.update` 按 seq 去重、`breaker.tripped` / `breaker.reset` 合并、未知 scope 的处理；`conversation.update` 按岗位计数触发重载；五个新工具的摘要；探针面板的入参校验 |
+| 面试捕获与生命周期（M5） | `tests/interviews.rs`（17 项；mock Pi 按 `mock-replies.json` 回放脚本回复，带标记的回复先发 `bossagent.interview_turn` 条目、再发 assistant `message_end`，条目与重放之间由 `common::copy_interview_extension` 复制的真实 `interview-turn.mjs` 解析）；另有 `interviews::{capture 4 · mod 5 · report 6 · plan 4}` · `storage::repos::interviews`（2）· `mcp::tools::interviews`（4）单测；全程不碰真实 Pi / Chrome | REST：列表（按岗位 / 状态筛选、最新在前、上限 100）/ 详情不出 `outline` / 放弃与 409 `ACTION_DISABLED` / 岗位 `related.interviews` / 审计；领域：创建绑定当前 Pi 会话、完成校验报告后写 Markdown 并置 `completed`。捕获：只对「当前方向 + 当前 Pi 会话」的 active 面试落库——他方向、他会话、已结束的面试都不写；带标记的回合按段拆行、题号取 `max(库内最后题号 + 1, 标记里的 N)`；不带标记的发言记 `summary`；用户回答去掉末尾岗位引用行、首题之前不记。自动中止：新建 / 切换 Pi 会话时先中止当前会话的面试并停止捕获；删除非当前会话时中止其遗留面试（当前会话本就不可删）；切换方向时中止原方向的 active 面试且不跨方向串写。Pi 崩溃重启后面试仍 active、恢复同一会话后继续捕获。快捷动作：`hint` / `skip` 写 `system` 行、`next` / `finish` 不写行；发出的提示以固定前缀开头、不会被记为回答；未出题即用 hint / next / skip → 409；非 active 或绑定在别的会话 → 409；Agent 正在输出 → 409 且刚写的系统行回滚。「转入简历建议」只发带岗位引用行的提示词、不写草案（未完成 / 无建议 → 400）。`interview.update` 经 `/ws/agent` 到达并可在重连后由 `GET /api/agent/state?since=` 重放。MCP：`create_interview` / `finish_interview` 两段确认闭环（未批准重放 409、批准后同参重放成功、再次重放 410、参数不符 `CONFIRMATION_MISMATCH`、同岗位票据取代）；8 题技术面含 1 次追问与 1 次提示，完成后 `asked = 8`、Markdown 含 8 段点评；报告未获批面试保持 active、被拒后旧票据失效；预览阶段拒绝违规报告且不出票（题号集合不符、JD 引用不在 JD 里、回答引用不在回答里、档案引用待确认 / 他方向）；重复 active 面试在预览与 consume 两处都是 409 `INTERVIEW_ACTIVE`；consume 绑定的是 consume 那一刻的 Pi 会话；预览后又问了题 → 409 `REV_CONFLICT`；放弃面试后已获批的报告票据不再生效；档案证据对照库里的真实档案项（引用待确认项 → 422 `EVIDENCE_NOT_CONFIRMED{question_no, profile_item_ids}`，改引用已确认项后通过，`ref` 规范化为 `[P-n]`）；Pi 换方向重启后两个旧 token 均被撤销（401），新方向的 token 看不到本方向的岗位与面试（404），本方向没有运行中的 Pi 会话时 `create_interview` → 503 |
+| 回合解析器（M5） | `node --test resources/pi-extensions/interview-turn.test.mjs`（18 项）与 Rust 侧契约测试 `capture::extension_parser_output_is_accepted_by_parse_turn` 共用 `backend/tests/fixtures/interview-turn.json` | 标记出现在任意位置都能识别；四种标记各成一段、首个标记之前的文本是 `summary` 段；`\r\n` 归一、无标记 / 空文本 → `null`；只有 `question` 段带 `question_no`；对规范化全文再解析结果不变（幂等）；JS 解析器的输出必须是 Rust `parse_turn` 接受的形状（`rust_rejects` 用例除外，如题号 0）；条目类型常量两侧一致。Rust 侧另断言：`version ≠ 1`、段落不在全文里、非题目段带题号、空段落一律拒收 |
+| Web 面试（M5） | Vitest `hooks/useInterview.test.ts`（4）· `interviews/config.test.ts`（5）· `interviews/progress.test.ts`（9）· `interviews/report.test.ts`（11）· `hooks/useAgentStream.test.ts`（`interview.update`）· `agent/toolSummary.test.ts` | 只认绑定在当前 Pi 会话上的那场面试、方向切换清空、按流事件水合；配置 → 预填提示词与 pinned 岗位一致；横幅的第 n / N 题、计时起点、按钮可用性（未出题 / 非当前会话 / Agent 输出中）、只认本场面试的待确认「提交报告」票据；雷达图顶点、按题号分组、证据标签；同一面试保留最新摘要；四个新工具的摘要 |
 
-各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 32 个；M6 全量冒烟再断言 **32 = 16 读 + 16 写**。
+各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 32 个；M5 起目录已是规划全量，冒烟断言 **32 = 16 读 + 16 写**（M6 全量冒烟沿用同一数字）。
 
 **M0 第一天验证清单**（开发启动时逐项打勾，结论回写本节与对应 ADR）：
 
@@ -2640,6 +2742,16 @@ M0 退出标准对照：Electron 聊天 → Pi 流式回复并调用 `get_projec
 - 文档检查提取 31 个 ARCH + 2 个 PRD Mermaid 块，37 个锚点、0 断链、0 未闭合代码围栏；改动的消息状态图已用 Mermaid CLI + 系统 Chrome 渲染。`cargo fmt --manifest-path backend/Cargo.toml -- --check` **仍有全库格式差异**（输出包含多处本轮未触及的 `agent/*` 等文件）；按仓库约束未把全库格式化混入本轮行为修复。
 - 所有 MQTT / WebDriver / BOSS 交互仍只打进程内 mock，mock 不求值 JavaScript，未启动真实 Chrome / ChromeDriver、未探测真实 9515 / 9333、未运行真实 MQTT spike。真实页面 DOM、平台报文与真实链路仍须完成 #10–#13 的人工验收，本轮结果不能替代。
 
+**v0.13 M5 验证记录**（2026-12-06；实机 Windows 11；数字为当次执行，命令均从仓库根目录以 `CARGO_INCREMENTAL=0 … -j 3` 运行，`cargo test` / `clippy` 的构建目录用 `CARGO_TARGET_DIR` 指到仓库外的临时目录——不停止用户的开发进程）：
+
+- `cargo clippy --manifest-path backend/Cargo.toml --all-targets -j 3 -- -D warnings`：通过、无警告；`cargo test --manifest-path backend/Cargo.toml -j 3 --no-fail-fast`：lib **332 通过**，集成 **58 个测试二进制 298 通过、0 失败、2 ignored**（`mqtt_spike.rs` 的真实登录态用例与需本机 Pi 的 `pi_smoke.rs`，未计入通过数），合计 **630**，doc-tests 0。lib 比 M4 缺陷复核时多 27 项：`interviews::{capture 4 · mod 5 · report 6 · plan 4}`、`storage::repos::interviews` 2、`mcp::tools::interviews` 4、`agent::events` 2（条目上膛与回退、用户消息成为回答）。
+- M5 只新增一个集成测试文件 `tests/interviews.rs`（17 项，见上表「面试捕获与生命周期」行）；另扩充 `mcp_tools`（目录 32 与四个工具的注解 / schema）· `skills`（五个技能）· `pi_smoke`（32 个工具）。mock Pi 新增按 `mock-replies.json` 回放脚本回复与「条目先于 `message_end`」的顺序；夹具新增 `tests/fixtures/interview-turn.json`（与 Node 测试共用）。全程只连 mock Pi 与 rmcp 客户端，不启动任何真实浏览器或驱动。
+- `cargo test --manifest-path backend/Cargo.toml --test pi_smoke -- --ignored`（本机 Pi 1.6.1，同一临时构建目录）：**1 项通过**——真实 Pi 加载带相对导入 `.mjs` 的随包扩展（无 `extension_error`），`health` 条目恰为 **32** 个 `mcp__bossagent__*`，五个随包技能都被识别。`npm run check:pi` → 1.6.1。
+- `node --test resources/pi-extensions/interview-turn.test.mjs` **18 项通过**；`python crawler/worker.py --self-test` → `self-test ok: 7 commands, 8 event types, 26 replay events`（sidecar 本里程碑未改动）；`node --test desktop/boss-login.test.mjs` 6 项通过。
+- `npm --prefix web run typecheck` / `test` / `build` 均通过，Vitest **23 个文件 210 项通过**（M5 新增 `hooks/useInterview` · `interviews/config` · `interviews/progress` · `interviews/report` 四个文件，并扩充 `hooks/useAgentStream` · `agent/toolSummary` · `i18n/locales`）。
+- 覆盖边界：面试流程全部打 mock Pi——**真实模型是否遵守标记协议（一条消息一题、追问上限、不带标记不夹带题目）、方案与报告 JSON 的真实生成质量、8 题端到端体验都未经自动化验证**；mock 的脚本是按规则写的，不替代真实模型。Web 没有组件交互测试框架，面试横幅、配置弹窗与面试页只经 typecheck、纯逻辑单测与构建验证。P1 中断恢复的界面未做（§16），只验证了「Pi 崩溃重启后面试仍 active、恢复同一会话后继续捕获」这一基础。
+- **仍待人工**（需真实模型）：真实模型驱动的 8 题技术面 → 报告端到端、界面走查（横幅 / 快捷动作 / 面试页 / 雷达图）、面试进行中切换方向，见 §14.2 M5 验收表；M1 的 #14–#16、M2 的 #8–#10、M3 的 #8–#11 与 M4 的 #10–#13 不变。
+
 ### 14.2 证据校验单测
 
 `evidence` 模块（§10.6；**M3 已实现**，见 ADR-028）：下表是设计期的 12 条用例，第三列是 v0.11 对应的单元测试（`backend/src/evidence/mod.rs`，共 15 项，另 3 项覆盖决定合并、重新绑定与 JSON 解析）：
@@ -2699,7 +2811,7 @@ M1 未做、按计划顺延：PyInstaller 随包（M6）；岗位详情里的简
 | 9 | **真实模型：求职画像**——「生成求职画像」→ 对话给出关键词 / 城市 / 薪资 / 学历建议 → `update_project_config` 卡片批准后配置页可见 | AC-03-4 | 人工 | ⏳ 待人工 |
 | 10 | **真实模型：匹配分析**——岗位页「分析新增」→ 每条按模板输出并带 `[P-n]` → `save_job_assessments` 卡片批准 → 抽屉显示「Agent 评估」→「加入候选」→ 状态沿链路推进 | AC-05-1 · AC-05-3 | 人工 | ⏳ 待人工 |
 
-M2 未做、按计划顺延：`evidence` 快照与定制简历（**已随 M3 完成**，见下表）；对话里确认档案项的界面入口（**已随 M3 完成**）；抽屉的「与 Agent 讨论 / 生成定制简历」按钮与「定制简历」小节（**已随 M3 完成**），「模拟面试 / 与 HR 沟通」随 M5 / M4；扫描件 OCR（P1）。`/skill:` 前缀在 RPC 模式下是否被 Pi 展开未经自动化验证（§16）：技能正文已内联进系统提示，未展开时把 Web 里的常量换成自然语言提示即可。
+M2 未做、按计划顺延：`evidence` 快照与定制简历（**已随 M3 完成**，见下表）；对话里确认档案项的界面入口（**已随 M3 完成**）；抽屉的「与 Agent 讨论 / 生成定制简历」按钮与「定制简历」小节（**已随 M3 完成**），「模拟面试 / 与 HR 沟通」（**已随 M4 / M5 完成**）；扫描件 OCR（P1）。`/skill:` 前缀在 RPC 模式下是否被 Pi 展开未经自动化验证（§16）：技能正文已内联进系统提示，未展开时把 Web 里的常量换成自然语言提示即可。
 
 **M3 验收表**（v0.11，2026-12-05）。「自动化」= v0.11 记录的完整执行结果；标「待人工」的四行需要真实模型，尚未执行，结论回写本表。
 
@@ -2717,7 +2829,7 @@ M2 未做、按计划顺延：`evidence` 快照与定制简历（**已随 M3 完
 | 10 | **界面走查**——编辑器改标题保存成功（版本 +1）；改动事实型块并清空绑定 → 保存被拒并提示重新绑定；第二次保存制造版本冲突 → 提示重新载入；档案卡片「查看来源消息」跳回保存建议的那条消息；固定岗位对话里 Agent 的回答确实围绕该岗位 | AC-07-4 · AC-07-5 · F-04-08 | 人工 | ⏳ 待人工 |
 | 11 | **真实样本下的证据口径**——用用户自己的简历与真实 JD 检查：`safe` 的建议确实有已确认档案支撑、`jd_quote` 逐字成立、生成的定制简历没有编造内容；模型是否按技能规则标注风险 | AC-07-1 | 人工（真实简历样本不入库） | ⏳ 待人工 |
 
-M3 未做、按计划顺延（P1，PRD §8）：PDF / DOCX 导出；打招呼话术 F-07-06；扫描件 OCR。模拟面试与与 HR 沟通的入口随 M5 / M4 加入。
+M3 未做、按计划顺延（P1，PRD §8）：PDF / DOCX 导出；打招呼话术 F-07-06；扫描件 OCR。模拟面试与 HR 沟通的入口已随 M5 / M4 加入。
 
 **M4 验收表**（v0.12 + 2026-12-06 缺陷复核，2026-12-06）。「自动化」= 上方 v0.12 与缺陷复核记录的实际执行结果（全部只连进程内 mock）；标「待人工」的四行需要真实的 ChromeDriver、真实登录态或真实平台，尚未执行，结论回写本表与附录 D。
 
@@ -2738,6 +2850,27 @@ M3 未做、按计划顺延（P1，PRD §8）：PDF / DOCX 导出；打招呼话
 | 13 | **故障演练**：采集进行中点招呼预览 → 409 且无票据；执行中断网 → `unverified` 进「待核对」→ 分别补录「已发送 / 未发送」；尝试点之后结束 Rust 进程 → 重启 → 待核对且预占保留 → 补录「未发送」后可再次发送；制造一次熔断 → 重启仍 open → 设置中解除 → 审计出现 `breaker.reset` | F-10-06 · F-10-10 · AC-10-11 · AC-10-12 · AC-10-14 · AC-10-21 | 人工 | ⏳ 待人工 |
 
 M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium Manager 自动下载 ChromeDriver（P1）——当前需手动放置与 Chrome 大版本一致的 `chromedriver.exe` 或设置 `chromedriver.path`；完整设置 UI（F-09-08，随 M6）——M4 只提供熔断面板、待核对列表、ChromeDriver 环境行与开发期探针面板，节流与 ChromeDriver 的设置键目前只经 REST `PUT /api/settings` 写入。
+
+**M5 验收表**（v0.13，2026-12-06）。「自动化」= 上方 v0.13 记录的完整执行结果（全部只连 mock Pi 与 rmcp 客户端，不碰真实模型）；标「待人工」的三行需要真实模型或界面操作，尚未执行，结论回写本表。
+
+| # | 验收项 | PRD | 证据 | 结果 |
+|---|---|---|---|---|
+| 1 | **里程碑退出标准**：经 `/mcp` 两段确认创建 8 题技术面 → mock Pi 回放 8 题问答（含一次提示、一次追问）→ 两段确认提交报告；`asked == 8`、25 行消息顺序正确、总分由 Rust 计算、Markdown 含 8 段点评并落在 `<工作区>/interviews/`、`report_path` 相对 `<HOME>`；完成后同一会话可以再开一场 | PRD §8 · F-08-02 ~ F-08-05 · AC-08-1 | `tests/interviews.rs::eight_question_technical_interview_yields_report` | ✅ 自动化 · 真实模型端到端待人工（#12） |
+| 2 | 创建：预览只签发 pending 票据、不落库，`params` 不含 `outline`；未批准 / 改参重放 409；批准后同参重放 → `active`、`started_at`、绑定 **consume 时**的 Pi 会话；同一会话重复创建在预览与 consume 各查一次 `INTERVIEW_ACTIVE`（票据一次性消费、不落库、不写创建审计）；绑定在别的 Pi 会话上的 active 面试不挡当前会话；预览警告（该岗位已有 N 场已完成的面试、`based_on_resume = false`）与同键取代 | F-08-02 · AC-08-7 | 同上 · `tests/interviews.rs::duplicate_active_interview_rejected_before_and_at_consume` · `create_interview_binds_the_session_current_at_consume` · `create_binds_session_and_finish_validates_report_then_writes_markdown` · `interviews::plan` 单测 | ✅ 自动化 |
+| 3 | 捕获：只写 `(project_id, pi_session_id)` 匹配的 active 面试（同方向别的会话、别的方向里同一个会话 id 都不写）；多段回合（点评 + 追问、题目 + 追问）逐段落库；题号只前进不后退（标记写回「第1题」时取库内题号 + 1）；无标记消息记为题号 0 或当前题的总评；首题之前的用户消息不记；回答末尾的岗位引用行剥离；空白回复与 `[BossAgent …]` 系统类消息不记；每次写入发一条 `interview.update`；完成后停止捕获 | F-08-03 · F-08-04 · AC-08-1 | `tests/interviews.rs::turns_are_recorded_only_for_the_active_interview_of_the_current_session` · `interviews::capture` 单测 4 · `agent::events` 单测 2 | ✅ 自动化 · 模型是否守标记协议待人工（#12） |
+| 4 | 自动中止：新建会话（`session_new`）、切到别的会话（`session_switch`）、删除残留 active 面试的非当前会话（`session_delete`）、切换方向（`project_switch`）→ `aborted`、问答保留、不出报告、审计带原因；切到当前会话本身无事发生；中止后旧会话 / 新方向上的对话不再写入，别的方向里绑定同一 Pi 会话 id 的面试不受影响 | F-08-04 · AC-08-8 | `tests/interviews.rs::leaving_a_session_aborts_its_interview_and_stops_capture` · `deleting_a_stale_session_aborts_its_leftover_interview` · `switching_project_aborts_active_interviews_and_never_writes_across_projects` | ✅ 自动化 · 界面上面试中切换待人工（#14） |
+| 5 | 中断恢复的基础（P1）：Pi 崩溃 → 面试保持 `active`、没有中止审计；重启回到同一会话后题号接着往下编 | F-08-07 | `tests/interviews.rs::pi_crash_keeps_the_interview_active_and_capture_resumes_after_restart` | ✅ 自动化（恢复界面未做） |
+| 6 | 快捷动作：`hint` / `skip` 各写一行 `role = system`（`hint_count` / `skip_count` 只数这两类行，面试官随后的【提示】不重复计数）；`next` 不写行、直接下一题、不增加 skip 计数；`finish` 只发提示词、面试保持 `active`；非 active / 绑定别的会话 / 未出题 → 409 `ACTION_DISABLED`；`kind` 不合法 400；Agent 正在输出 → 409 `WRITE_IN_PROGRESS` 且系统行被撤回；审计只记成功的动作 | F-08-03 · AC-08-5 · AC-08-8 | `tests/interviews.rs::quick_actions_prompt_the_interviewer_and_record_system_rows` | ✅ 自动化 · 横幅按钮走查待人工（#13） |
+| 7 | 报告校验与完成：未批准重放 409、面试保持 `active`、不写文件；用户拒绝 → 410 且原因随错误返回；新报告获批后才 `completed`（AC-08-4）。非法报告在预览即拒绝、不出票：`not_applicable` 缺原因、维度与方案不一致、逐题点评少一题 / 多一题、`jd_quote` 不在岗位 JD（AC-08-3）、`answer` 证据不在回答原文（422 `EVIDENCE_MISSING`，带题号）、`profile` 证据不在本方向（422 `EVIDENCE_CROSS_PROJECT`）或尚未确认（422 `EVIDENCE_NOT_CONFIRMED`，带档案项 id）；预览到重放之间又问了题 → consume 时 409 `REV_CONFLICT{asked_changed}`；批准后、重放前用户放弃 → `ACTION_DISABLED` 且不写报告 | F-08-05 · AC-08-2 ~ AC-08-4 | `tests/interviews.rs::finish_without_approval_keeps_active_until_a_new_ticket_is_approved` · `finish_preview_rejects_reports_that_break_the_rules_and_issues_no_ticket` · `profile_evidence_is_checked_against_the_confirmed_items_of_the_project` · `aborting_the_interview_invalidates_an_approved_report_ticket` · `create_binds_session_and_finish_validates_report_then_writes_markdown` · `interviews::plan` / `interviews::report` 单测 | ✅ 自动化 |
+| 8 | REST 只读与放弃：列表（最新在前、状态 / 岗位筛选、他方向为空、摘要不带方案 / 报告 / 消息）、详情（与领域函数一致、不出 `outline`、未完成 `report = null`）、Agent 视图只多一个 `outline`、他方向 / 不存在 404、参数错误 400；放弃进行中的 → `aborted` + `ended_at` + 事件 + 审计，非 active → 409 `ACTION_DISABLED`；岗位 `related.interviews`（REST 详情、`/related` 与 MCP `get_job` 同一份数据）；报告写盘失败时面试仍是 `active`、不残留临时文件 | F-08-06 | `tests/interviews.rs::rest_lists_details_aborts_and_relates_interviews` · `create_binds_session_and_finish_validates_report_then_writes_markdown` | ✅ 自动化 |
+| 9 | 事件：`interview.update` 经 `/ws/agent` 推送（载荷是整份摘要），重连后由 `GET /api/agent/state?since=` 补偿 | F-08-03 · F-08-04 | `tests/interviews.rs::interview_update_reaches_the_agent_stream_and_replays_after_reconnect` | ✅ 自动化 |
+| 10 | 转入简历建议：未完成 / 报告没有简历建议 → 400；Agent 不在该方向的会话上 → 503 `PI_UNAVAILABLE`；通过 → 一条带岗位引用行的提示词，建议表零行，审计 `interview.to_suggestions` | F-08-06 | `tests/interviews.rs::to_suggestions_dispatches_a_pinned_prompt_and_writes_no_draft` | ✅ 自动化 · 模型是否照做待人工（#12） |
+| 11 | 作用域、目录与技能：他方向 token 调 `create_interview` / `get_interview` / `finish_interview` → 404（Pi 不在该方向 → 503，先于岗位查找）；Pi 换方向重启后两个方向的旧 token 一律 401；`mock-interview` 技能随包，`## 使用的工具` 与正文一致、`## 共用规则` 在最后；目录 32 = 16 读 + 16 写；真实 Pi 1.6.1 加载带相对导入 `.mjs` 的扩展并识别全部工具与五个技能 | F-08-02 · F-08-05 | `tests/interviews.rs::create_interview_binds_the_session_current_at_consume` · `tests/skills.rs` · `tests/mcp_tools.rs` · `tests/pi_smoke.rs --ignored` | ✅ 自动化 |
+| 12 | **真实模型 8 题端到端**：岗位抽屉「模拟面试」（技术面 · auto · 8 题 · 基于简历）→ 发送预填提示词 → 确认方案 → 答完 8 题（中途试一次提示、下一题、跳过）→ 结束面试 → 确认报告；看模型是否守标记协议（一条一题、追问单独成条、提示不直接给答案）、是否先 `get_interview` 重读再出报告、证据引用是否逐字、转入简历建议后是否真的调 `save_resume_suggestions` | PRD §8 · F-08-01 ~ F-08-06 | 人工 | ⏳ 待人工 |
+| 13 | **界面走查**：对话页面试横幅（岗位 · 模式 · 第 n/N 题 · 用时 · 四个动作，完成后出现「查看报告」）；面试页历史 / 筛选 / 详情、报告（总分、维度表、雷达图、逐题点评与证据标签、JD 缺口、建议）、放弃、重新面试、转入简历建议后跳到对话页 | F-08-01 · F-08-03 · F-08-06 | 人工（Vitest 只覆盖纯逻辑：`hooks/useInterview` · `interviews/{config,progress,report}` · `useAgentStream` / `toolSummary`） | 纯逻辑 ✅ · 界面走查待人工 |
+| 14 | **面试中切换**：同一会话再发起 → `INTERVIEW_ACTIVE`；面试进行中切到别的方向再发消息 → 原面试已中止、问答不串写；面试中关掉应用再打开 → 面试仍是进行中，回到同一会话继续问答后题号接着编 | AC-08-7 · AC-08-8 · F-08-07 | 人工 | ⏳ 待人工 |
+
+M5 未做、按计划顺延：中断恢复界面（F-08-07 / AC-08-6，P1——重启不中止、回到同一会话即继续捕获已具备，缺的是把用户带回原会话并提示「面试进行中」的界面）；`agent::extension_ui` 桥（随包扩展没有发起 `extension_ui_request` 的场景，ADR-030）；语音面试（F-08-08，P2）；会话未读数 `conversations.unread_count`（未随 M5 加入）。
 
 ### 14.3 集成测试
 
@@ -2772,9 +2905,9 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | 会话同步 | `get_conversation` 默认；`refresh:true`；无 Cookie 桶时 `refresh:true` | 默认不发起网络；`refresh` 经 HTTPS 并 upsert；无桶 → `COOKIE_NOT_READY` |
 | 任务全局事件 | A 采集时切到 B；断开 `/ws/tasks` 后重连 | B 仍收到 A 进度；全局 seq 补偿 + current / history 校准，不与 Agent seq 混用；`breaker.tripped` 只出现在 `/ws/tasks`。`/ws/tasks` 的快照首帧、有序增量、重连补偿与 `Lagged` 重同步 M1 已覆盖（`tests/tasks_ws.rs` 3 项、`tests/tasks_rest.rs` 3 项）；`breaker.tripped` 随 M4 |
 | 孤儿任务 | DB 留 queued / running / stopping 后重启 | 全部 `failed(TASK_ORPHANED)`；不自动续跑；全局任务事件可见（`tests/tasks_rest.rs`，M1） |
-| 面试自动中止 | active 面试中切换 / 删除当前 Pi 会话或跨方向切换 | 面试 `aborted`；报告标记"已中止"（M5） |
+| 面试生命周期与自动中止（M5） | 创建后出题 / 作答 / 提示 / 跳过；active 面试中新建或切换到别的 Pi 会话、删除残留 active 面试的会话、跨方向切换；Pi 崩溃后重启 | 创建即 active 并绑定当前 Pi 会话；问答逐条落库、每次写入发 `interview.update`；`aborted` 且问答保留、不出报告、审计带原因（`session_new` / `session_switch` / `session_delete` / `project_switch`）；崩溃与重启不中止，回到同一会话后题号接着编 |
 
-**M4 场景的实现对照**（v0.12，2026-12-06）。上表 M4 各行除「面试自动中止」（M5）外均已实现，全部只连进程内 mock：
+**M4 场景的实现对照**（v0.12，2026-12-06）。上表 M4 各行均已实现，全部只连进程内 mock（「面试自动中止」一行已按 M5 的实现改写）：
 
 | 场景 | 实现位置 | 与设计口径的差异 |
 |---|---|---|
@@ -2816,11 +2949,16 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | 定制简历生成与编辑（M3） | rmcp 客户端调 `save_tailored_resume` → 逐块预览 → 批准 → 重放；逐例注入建议未审阅、`suggestion_revision` 过期、来源条目未接受、来源块文本被改、事实型块无绑定、缺 `expected_revision`；无建议来源块的警告。REST 侧：列表 / 详情 / 岗位 `related.resumes` → `PUT` 只改标题 → 再 `PUT` 旧版本号 / 改动事实型块不绑定 / 改动建议来源块文本；用他方向 token 读取 | 未审阅 → 422 `EVIDENCE_NOT_CONFIRMED{not_reviewed}`，版本过期 → 422 `EVIDENCE_STALE{revision}`，来源与绑定问题 → 422 `EVIDENCE_MISSING / NOT_CONFIRMED / STALE` 并带 `block_id`，缺 `expected_revision` → 400、不符 → 409 `REV_CONFLICT`；成功后文件落在 `<工作区>/tailored/<id>-<公司>-<职位>-resume.md`、`content_md` 等于按块渲染的结果、`evidence_snapshot.version = 1`；`PUT` 后 `revision + 1`、文件重写、未变块沿用上一版快照条目；`list_tailored_resumes` / `get_tailored_resume` 与 REST 同形；审计 `tailored.save / update` 只记岗位 id、建议 id 与版本、版本号、块数、文件名，不含正文（`tests/mcp_resumes.rs` 2 项 · `tests/tailored.rs` 1 项，AC-07-3 ~ AC-07-8） |
 | 固定岗位（M3） | mock Pi 就绪后，Agent 当前方向为 A：分别以他方向岗位 / 不存在的 id / 0 / 非整数 / 小数作为 `pinned_job_id` 调 `POST /api/agent/prompt`；再以本方向岗位调用 | 前三者 404 `NOT_FOUND` 且不区分「他方向」与「不存在」，非整数 400，被拒的 prompt 不下发（消息数不变）；本方向正常 `started` 并完成一轮（`tests/agent_rest.rs::pinned_job_must_belong_to_agent_project`，F-04-08） |
 | Web 建议审阅 / 定制简历 / 固定岗位（M3） | 纯逻辑单测：建议引用 `S<n>` 与风险色调、可接受判定（风险 / 决定 / 评估是否过期）、编辑条目的构造与「编辑过即回到待定」、批量保存的决定列表、409 判定与按 `item_id` 取错误、从工具运行结果里找到保存建议的那次调用、对话来源 `source_ref`、定制简历提示词；内容块是否改动（绑定按集合比较、位置不计）、客户端预检（改动的事实型块才要求绑定、格式问题同服务端）、改了文本的建议来源块自动转为档案绑定块、新块 id 不冲突、与 Rust 一致的 Markdown 预览渲染、从 `file_path` 推导目录、服务端拒绝到文案 key 的映射；固定岗位行格式与消息末尾岗位行的拆分、404 判定；三个新工具的摘要；语言包 zh-CN 与 en 键集合、占位符一致，键名不含 `.`、没有 `count`、没有空文案 | 只有评估有效的 `approved + safe` 条目可接受；编辑后的条目回到待定且需重新绑定；预检结论与服务端错误码对应；预览渲染与 `render_markdown` 规则一致；空字段不出现在岗位行；两份语言包可互换（Vitest 新增 4 个文件，总 17 个文件 145 项） |
-| 面试生命周期 | create 后未出首题；同 Pi 会话重复 create；注入旧 pi_session_id 标记 | 创建即 active；重复 `INTERVIEW_ACTIVE`；旧会话事件不入库（AC-08-7） |
+| 面试生命周期（M5） | `tests/interviews.rs::rest_lists_details_aborts_and_relates_interviews` · `create_binds_session_and_finish_validates_report_then_writes_markdown` · `duplicate_active_interview_rejected_before_and_at_consume` · `create_interview_binds_the_session_current_at_consume` · `eight_question_technical_interview_yields_report` | 创建即 active、绑定 consume 时的当前 Pi 会话；同一会话重复创建在预览与 consume 各查一次 `INTERVIEW_ACTIVE`（consume 失败也算一次性消费）；REST 不提供创建 / 完成端点；REST 详情与创建 / 完成的结果都不出 `outline`，只有 MCP `get_interview` 带（AC-08-7） |
+| 面试捕获（M5） | `tests/interviews.rs::turns_are_recorded_only_for_the_active_interview_of_the_current_session` · `pi_crash_keeps_the_interview_active_and_capture_resumes_after_restart` · `interviews::capture` 单测 · `agent::events` 单测 · `tests/fixtures/interview-turn.json`（与 Node 测试共用的解析用例） | 只写 `(project_id, pi_session_id)` 匹配的 active 面试；回合条目先于 assistant `message_end` 到达是顺序前提；多段回合逐段落库，题号取「库内题号 + 1」与标记题号中较大者；无标记消息记为总评；首题之前的用户消息不记；Pi 崩溃 / 重启不中止 |
+| 面试自动中止（M5） | `tests/interviews.rs::leaving_a_session_aborts_its_interview_and_stops_capture` · `deleting_a_stale_session_aborts_its_leftover_interview` · `switching_project_aborts_active_interviews_and_never_writes_across_projects` | 四个触发点各写一个审计原因；`aborted` 不出报告（问答保留）；Pi 重启、关闭应用、启动对账都不中止（AC-08-8） |
+| 快捷动作与转入简历建议（M5） | `tests/interviews.rs::quick_actions_prompt_the_interviewer_and_record_system_rows` · `to_suggestions_dispatches_a_pinned_prompt_and_writes_no_draft` | 「提示」「跳过」写 `role = system` 行，「下一题」「结束面试」只发提示词；`interview_lock` 持有到 Pi 收下提示为止，发送失败则删掉刚写的系统行；转入简历建议只发提示词、不写草案 |
+| 报告校验与确认（M5） | `tests/interviews.rs::finish_without_approval_keeps_active_until_a_new_ticket_is_approved` · `finish_preview_rejects_reports_that_break_the_rules_and_issues_no_ticket` · `profile_evidence_is_checked_against_the_confirmed_items_of_the_project` · `aborting_the_interview_invalidates_an_approved_report_ticket` · `interviews::{plan,report}` 单测 | 预览与 consume 用同一套库内事实核对；总分由 Rust 按方案权重计算、读取时重算、不入库；Markdown 先写临时文件再改名，最后才在一个事务里置 `completed`（AC-08-4） |
+| 面试事件（M5） | `tests/interviews.rs::interview_update_reaches_the_agent_stream_and_replays_after_reconnect` | `interview.update` 在 `/ws/agent`（方向级），重连由 `GET /api/agent/state?since=` 补偿 |
 
 ### 14.4 AC → 测试映射（P0 抽样）
 
-「状态」列截至 2026-12-06（M4 收尾）：✅ 已有自动化覆盖；「待人工」= 需真实 Chrome / 真实模型的剩余部分，见 §14.2 的 M1 / M2 / M3 / M4 验收表。
+「状态」列截至 2026-12-06（M5 收尾）：✅ 已有自动化覆盖；「待人工」= 需真实 Chrome / 真实模型 / 界面操作的剩余部分，见 §14.2 的 M1 – M5 验收表。
 
 | AC | 测试类型 | 位置 | 状态 |
 |---|---|---|---|
@@ -2851,7 +2989,12 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | AC-07-5 · AC-07-6 | 单测 + 集成 | `evidence::case_04` / `case_11` / `case_12`（改动块须重绑、来源块改文即过期、快照冻结）· `resumes::tailored::update_exempts_unchanged_blocks_and_rejects_changed_ones` | ✅ |
 | AC-07-7 | 集成 + 单测 | `tests/mcp_resumes.rs`（REST 审阅后重读反映最新决定，未重读则服务端拒绝）· `tests/suggestions.rs`（按稳定 `item_id` 的决定与 rebind）· `resumes::suggestions`（编号按提交顺序、重新生成换编号）· `tests/skills.rs`（技能要求生成前重新读取） | ✅ 自动化 · 真实模型是否照做待人工（§14.2 M3 #9） |
 | F-04-08（固定岗位） | 集成 + 单测 | `tests/agent_rest.rs::pinned_job_must_belong_to_agent_project` · Vitest `chat/pinned.test.ts` | ✅ 自动化 · 界面走查待人工（§14.2 M3 #10） |
-| AC-08-1 · AC-08-5 · AC-08-7 | 集成 | 面试 active 生命周期与 Pi 会话绑定捕获 | 随 M5 |
+| AC-08-1 · AC-08-2 | 集成 + 单测 | `tests/interviews.rs::eight_question_technical_interview_yields_report`（`asked == 8`、逐题点评 8 条）· `interviews::{plan,report}` 单测（维度 5–12 个、权重合计 100、逐题点评覆盖已问集合） | ✅ 自动化 · 真实模型的题量与报告质量待人工（§14.2 M5 #12） |
+| AC-08-3 · AC-08-4 | 集成 | `tests/interviews.rs::finish_preview_rejects_reports_that_break_the_rules_and_issues_no_ticket`（JD 引用逐字、`not_applicable` 必须给原因）· `finish_without_approval_keeps_active_until_a_new_ticket_is_approved` · `aborting_the_interview_invalidates_an_approved_report_ticket` | ✅ |
+| AC-08-5 · AC-08-8 | 集成 | `tests/interviews.rs::quick_actions_prompt_the_interviewer_and_record_system_rows`（跳过记 `skip`、下一题不增计数且立即进入下一题）· `leaving_a_session_aborts_its_interview_and_stops_capture` · `deleting_a_stale_session_aborts_its_leftover_interview` · `switching_project_aborts_active_interviews_and_never_writes_across_projects` | ✅ |
+| AC-08-6（P1） | 集成 | `tests/interviews.rs::pi_crash_keeps_the_interview_active_and_capture_resumes_after_restart`（崩溃 / 重启后面试仍 active、继续捕获）；恢复界面未做 | 基础 ✅ · 界面未做 |
+| AC-08-7 | 集成 | `tests/interviews.rs::turns_are_recorded_only_for_the_active_interview_of_the_current_session` · `duplicate_active_interview_rejected_before_and_at_consume` · `create_interview_binds_the_session_current_at_consume` · `switching_project_aborts_active_interviews_and_never_writes_across_projects` | ✅ |
+| F-08-06（面试页） | 单测 + 人工 | Vitest `hooks/useInterview` · `interviews/{config,progress,report}` · `useAgentStream` · `agent/toolSummary`；`tests/interviews.rs::to_suggestions_dispatches_a_pinned_prompt_and_writes_no_draft` | 纯逻辑 ✅ · 界面走查待人工（§14.2 M5 #13） |
 | AC-09-1 | 单测 + 集成 | `env_detect`（`chrome_report_missing_and_found`）· `tests/cdp_preflight.rs`（health 的 `chrome` 段） | ✅ |
 | AC-09-3 | 集成 | `tests/task_collection.rs::cookie_expired_fails_the_task_invalidates_login_state_and_blocks_the_next_start` | ✅ |
 | AC-10-1 | 集成 | `tests/messaging_preview.rs::a_page_greeting_waits_for_approval_and_releases_before_the_attempt_point` · `tests/mcp_messaging.rs` · `tests/ticket_rules.rs::a_rejected_ticket_is_dead_for_the_ui_and_for_the_agent_without_touching_the_platform` | ✅ |
@@ -2901,7 +3044,7 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 - **候选**：(a) 部分 `deferred` + 保留 `tool_search`（需放宽 `--tools`，引入内置工具）；(b) 全部 `direct`。
 - **决定**：(b)。31 个工具的 schema 由 `schemars` 精简生成，上下文开销可接受；换来"工具面 = MCP 全集且仅 MCP"的简单不变量。
 - **后果**：工具描述需精炼；新增工具时同步更新 `tool_router` 与 PRD §4.2。若未来 Pi 允许 `--tools` 与 `tool_search` 共存，可重新评估。
-- **评审修订（v0.10）**：标题里的 31 个是立项时的数字。M2 把岗位评估持久化做成独立写工具 `save_job_assessments` 后，目录总数为 **32 个（16 读 + 16 写）**（ADR-027）。「全部 `direct`」的决定不变；工具按里程碑分批注册（M1 11 个、M2 18 个、M3 23 个，§9.4），冒烟按当期已注册子集断言（§14.1）。
+- **评审修订（v0.10）**：标题里的 31 个是立项时的数字。M2 把岗位评估持久化做成独立写工具 `save_job_assessments` 后，目录总数为 **32 个（16 读 + 16 写）**（ADR-027）。「全部 `direct`」的决定不变；工具按里程碑分批注册（M1 11 个、M2 18 个、M3 23 个、M4 28 个，M5 起 32 个全量，§9.4），冒烟按当期已注册子集断言（§14.1）。
 - **PRD**：§4.1「工具暴露」「内置工具」、§4.2。
 
 ### ADR-003 Windows 下直接以 `node <cli.js>` 启动 Pi
@@ -2938,6 +3081,7 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 - **候选**：(a) 要求模型输出 JSON；(b) 扩展 `before_agent_start` 注入隐藏协议；(c) Skill 让模型在正文输出可见标记 `【第N题】【追问】【提示】【点评】`，扩展在 `message_end` 解析并 `appendEntry`，Rust 经 `entry_appended` 驱动状态机。
 - **决定**：(c)。标记对用户可见，跳题 / 乱序一眼可辨，UI 横幅 n/N 纠偏（PRD §9）。
 - **后果**：Skill 文案与解析器耦合，需契约测试；无标记 assistant 消息回退为 `summary`，普通 user 消息记为 `answer`，UI 快捷动作按 REST 标注，禁止把 assistant 解析失败写成 candidate 回答。create_interview 成功即 active 并捕获 `pi_session_id`；Rust 只处理当前 `(project_id, pi_session_id)` 匹配的 active 面试，数据库部分唯一索引阻止同 Pi 会话并发面试。
+- **实现修订（v0.13，M5）**：条目从「单类型」升级为多段 `{version, text, segments[]}`（一条消息里可以先【点评】再【追问】），由独立的 `interview-turn.mjs` 解析；Rust 侧「上膛 → 下一条 assistant `message_end` 取走」，只产出 `Effects::interview` 三选一（回合 / 发言 / 回答）。上面「普通 user 消息记为 `answer`」细化为：首题提出之前的用户消息不记，回答末尾的岗位引用行先剥离；「UI 快捷动作按 REST 标注」落实为「提示 / 跳过」各写一行 `role = system` 的消息。契约测试是 Node 单测与 Rust `capture::parse_turn` 共用 `backend/tests/fixtures/interview-turn.json`；回合条目先于 `message_end` 到达是 Pi 1.6.x 的顺序前提（ADR-030）。
 - **PRD**：§3.8、§4.3、§4.6。
 
 ### ADR-007 浏览器锁全部非阻塞，任务内部获取
@@ -3222,6 +3366,32 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 - **后果**：PRD §3.9 / §3.10 / §5.2 按 v0.13 同步；新增 5 个 MCP 工具与 `hr-communication` 技能，`tests/mcp_tools.rs` 与 `pi_smoke` 断言 28；新增任务流事件 `attempt.update` / `breaker.tripped` / `breaker.reset` 与 Agent 流事件 `conversation.update`，`task.snapshot` 多出 `breaker` 与 `active_attempt`；没有迁移，sidecar 与 desktop 未改。未做的 P1：F-07-06、Selenium Manager、完整设置 UI。遗留：MQTT 握手变体、PUBLISH 的真实应答形态、✱ 选择器与「交换卡片」的报文标记都未在真实平台上看过（§16、附录 D）；真实 chromedriver 的拉起与窗口置前未经自动化验证（§14.2 M4 表 #10–#13）。
 - **PRD**：F-09-08、F-09-09、F-10-01 ~ F-10-11、AC-09-5、AC-10-1 ~ AC-10-25、§4.2、§4.5、§5.2、§9。
 
+### ADR-030 M5 实现决策：多段回合条目与顺序前提、题号由服务端分配、创建与完成只走 MCP 两段确认、报告对照库内事实校验且总分由 Rust 计算、快捷动作写系统行、重启不中止面试、转入简历建议只发提示词
+
+- **背景**：PRD §3.8 的 M5（F-08-01 ~ F-08-07、AC-08-1 ~ AC-08-8）落地时有十二处需要落定：扩展交来的回合条目是什么形状；题号由谁分配；首题之前的用户消息与回答末尾的岗位引用行怎么处理；落库写在哪一层；面试的创建与完成走哪条入口、REST 要不要提供端点；`outline` 给谁看；报告在什么时候校验、总分信谁的；快捷动作要不要在问答里留痕；捕获写入要不要拿面试锁；Pi 重启 / 应用关闭要不要中止面试；「转入简历建议」由谁写草案；报告路径存在哪里。`interview_sessions` / `interview_messages` 两张表与部分唯一索引自基线就位，只缺报告路径一列。
+- **候选**：(1)(a) 沿用 ADR-006 的单类型条目，一条消息只能是一种类型；(b) 条目升级为多段 `{version, text, segments[]}`，由独立的纯 ESM 解析器产生。(2)(a) 题号取模型标记里的 N；(b) 服务端分配：`max(库内最后题号 + 1, 标记里的 N)`。(3)(a) 所有用户消息都记为 `answer`；(b) 首题之前的不记，回答末尾的岗位引用行先剥离。(4)(a) 落库写在路由器里；(b) 路由器保持纯函数，只在 `apply_effects` 里落库（与 `session_store::sync` 同一处）。(5)(a) 创建 / 完成同时提供 REST 端点与 MCP 工具；(b) 只走 MCP 两段确认，REST 只有列表、详情、快捷动作、放弃与转入简历建议。(6)(a) `outline` 也回给界面；(b) 只回给 Agent。(7)(a) 报告只在 consume 时校验、总分取 Agent 传入的值；(b) 预览与 consume 用同一套库内事实核对，总分由 Rust 按方案权重计算。(8)(a) 四个快捷动作都写一行；(b)「提示」「跳过」写 `role = system` 行，「下一题」「结束面试」只发提示词。(9)(a) 捕获写入也拿 `interview_lock`；(b) 捕获不拿锁，只有创建 / 完成 / 中止 / 快捷动作串行。(10)(a) 重启 Pi 时顺带中止 active 面试；(b) 重启、关闭应用、崩溃、启动对账都不中止。(11)(a) `to-suggestions` 由服务端直接写入建议草案；(b) 只校验前提并向 Agent 发一条固定岗位的提示词，草案仍由 Agent 经 `save_resume_suggestions` 生成。(12)(a) 报告路径每次按规则推导、不入库，并一并实现 `agent::extension_ui`；(b) V3 迁移加 `report_path` 列存相对 `<HOME>` 的路径，`extension_ui` 顺延。
+- **决定**：(1)(b)、(2)(b)、(3)(b)、(4)(b)、(5)(b)、(6)(b)、(7)(b)、(8)(b)、(9)(b)、(10)(b)、(11)(b)、(12)(b)。
+  1. **多段回合条目，解析器独立成文件**：`resources/pi-extensions/interview-turn.mjs`（纯 ESM、零依赖）导出 `parseInterviewTurn`，把一条助手消息按 `【第N题】`（N 为 1–3 位数字）/ `【追问】`/ `【提示】`/ `【点评】` 拆成段落——每个标记开启一段、到下一个标记为止，首个标记之前的非空文本是 `summary`，正文为空的段丢弃；没有任何标记 → `null`，这条消息按普通助手文本处理。条目 `{version: 1, text, segments: [{kind, text, question_no?}]}`，`text` 是规范化（换行统一、去首尾空白）后的全文。随包扩展与测试里的 mock Pi 导入同一个文件：`bossagent.ts` 用相对导入 `./interview-turn.mjs`，Pi 1.6.1 的加载器可以解析（`pi_smoke` 实机验证）；Node 单测与 Rust 的 `capture::parse_turn` 契约测试共用 `backend/tests/fixtures/interview-turn.json`。Rust 侧校验条目形状（版本、段落类型、正文非空且必须是 `text` 的子串——解析器只能切分原文、不能无中生有；题目段必带正整数题号，非题目段不得带题号），不合法即忽略。
+  2. **顺序前提**：Pi 先通知扩展、再通知 RPC 订阅者，所以 `bossagent.interview_turn` 条目先于同一条 assistant 消息的 `message_end` 到达 Rust（已对照 Pi 1.6.1 的 `agent-session.js` 核实）。`PiEventRouter` 收到合法条目时「上膛」，下一条 assistant `message_end` 把它取走并产出 `Effects::interview = Some(Captured::Turn)`；`agent_settled` 与 `reset_session` 清空上膛回合，陈旧条目不能跨回合泄漏。扩展钩子只拆完整的面试官消息（`stopReason` 为 `aborted` / `error` 的半截回合不算题目）。若将来顺序翻转，带标记的消息会被记成 `summary`（内容不丢、只是不计数）——`npm run check:pi` 钉住 1.6.x，升级 Pi 时复核；**不做顺序翻转的兜底**。
+  3. **一次事件最多一条待落库文本**：`Effects::interview` 是 `Option<Captured>`（`Turn` / `Summary` / `Answer` 三选一），不是三个独立的 effect 字段。未上膛且文本非空的助手消息 → `Summary`；非系统类的用户消息 → `Answer`（系统类沿用 `is_system_prompt`：`/` 开头的斜杠命令与 `[BossAgent` 开头的界面提示）。岗位引用行由落库一侧剥离，路由器不动文本。
+  4. **落库在 `apply_effects`**：与 `session_store::sync` 同一处，是「路由器不做 I/O」的既有豁免。路由循环在处理下一条事件前 `await` `apply_effects`，所以同一回合里用户消息先于面试官回复到达时，落库顺序不会颠倒。每次落库先查 `active_for_session(project_id, 当前 Pi 会话 id)`——没有匹配的 active 面试直接返回；当前会话 id 未知（Pi 不在这个方向上或还没有会话）也跳过。落库出错只记日志，绝不让 Pi 事件循环失败。
+  5. **题号由服务端分配，只前进不后退**：`question` 段取 `max(库内最后题号 + 1, 标记里的 N)`，同一条目里其后的段落挂在这个题号上；没有 `question` 段的条目与普通发言挂在库内最后题号上（首题之前为 0）。模型重复标「第1题」时库内得到下一题，模型跳号标「第5题」时库内跟到第 5 题。存入库的 `content` 不含 `【…】` 标记。`asked` 是有 `question` 行的题号数、`answered` 是有 `answer` 行的题号数，所以「跳过」不减少 `asked`（AC-08-1 的口径）。
+  6. **首题之前不记回答、引用行剥离**：用户消息只在库内已有题目（最后题号 ≥ 1）时才写 `candidate / answer`——「开始吧」「帮我准备面试」这类开场对话不会污染第 0 题；末尾的岗位引用行（最后一行匹配 `^\[岗位 #(\d+)\] (\S.*)$`，与 `web/src/chat/pinned.ts` 的 `splitTrailingPinned` 同一规则）先去掉，剩下的正文为空则不写。
+  7. **创建与完成只走 MCP**：REST 没有创建 / 完成端点，两个写都是通用的 Agent 两段确认（票据规则见 §8.5），没有 `ui` 来源的票。`create_interview` 的规范化参数由 `plan::parse_create_input` 把关并经 `plan::create_params` 生成，**票据指纹取这份完整参数（含 `outline`）**；预览里的 `params` 另给一份不含 `outline` 的精简展示，重放必须用原参数——只改 `outline` 的主题也会 409 `CONFIRMATION_MISMATCH{params_changed}`。`finish_interview` 的票据参数是 `{interview_id, report_json}`（`Report::to_value` 的规范化形态），Agent 传入的 `total_score` 不是票据参数、被忽略。
+  8. **绑定 consume 时的 Pi 会话**：`interviews::current_session_id` 只看 Pi 快照的方向与会话 id、不看 Pi 状态（Agent 正是在流式输出里调用工具的）；创建与预览都要求它已知，否则 503 `PI_UNAVAILABLE`——对别的方向的 token，这个 503 先于岗位查找的 404。同一会话重复创建在预览与 consume 各查一次（`interviews::create` 的「先查后插」由部分唯一索引兜底：SQLite 的报错文本只带列名，由仓库层辨认索引名后映射为 `INTERVIEW_ACTIVE`）。`finish_interview` 的 consume 先用 `interviews::job_id_of` 取票据的岗位作用域（面试不属 token 方向 → 404，先于票据检查），再消费票据、`announce_resolved`，最后才进领域函数——所以领域校验失败（如 `asked_changed`）时票据已被一次性消费。
+  9. **`outline` 只回给 Agent**：REST 详情、`create_interview` 的返回值与预览、确认卡片都只给 `dimensions` 与 `based_on_resume`；完整 `plan_json`（含 `outline`）只经 MCP `get_interview` 返回——Agent 的上下文被压缩后要靠它继续出题。
+  10. **报告在预览与 consume 各校验一次，总分由 Rust 计算**：`validate_report` 是唯一的实现点，预览（出票前）与 consume 各调用一次，对照库内事实：维度与方案一一对应、逐题点评与已问集合一一对应、`answer` 证据逐字出现在本场任一回答里（空白差异不计）、`profile` 证据是同方向已确认的档案项、`jd_quote` 逐字来自岗位 JD、`not_applicable` 必须给原因（规则与上限见 §6.7）。全部校验在预览阶段完成，非法报告不出票；预览到重放之间又问了题 → consume 时 409 `REV_CONFLICT{asked_changed}`。总分 `round(Σ 权重 × 评分 × 20 / 100)` 由 Rust 按方案计算，**不入库**、读取时重算；预览标题、返回值与 Markdown 里的是同一个值。
+  11. **先写文件、再置 `completed`**：Markdown 先写 `<工作区>/interviews/<id>-<公司>-<职位>-report.md.tmp` 再改名（与定制简历同一写法），成功后才在一个 `UPDATE … WHERE status = 'active'` 里写入 `report_json`、`report_path` 与 `ended_at`；写盘失败时面试仍是 `active`、不残留临时文件，Agent 可以重试。`report_path` 相对 `<HOME>` 存储，由迁移 V3 加列（与 `tailored_resumes.file_path` 同一做法；M2–M4 都没有迁移）。
+  12. **快捷动作的留痕**：`hint` / `skip` 各写一行 `role = system` 的消息（正文是提示词常量，如 `[BossAgent 面试：提示]`；题号取动作时的最后题号），`hint_count` 只数 `kind = 'hint' AND role = 'system'` 的行——面试官随后的【提示】是 `interviewer / hint` 行，不重复计数；`next` / `finish` 不写行。`interview_lock` 持有到 `pi.prompt` 被接受为止，提示没发出去就删掉刚写的系统行（没有发出去的指令不是用户做过的动作）；Agent 正在输出 → 409 `WRITE_IN_PROGRESS`。`kind` 去首尾空白后**区分大小写**。四个动作都不改变 `active`——「结束面试」只是请 Agent 生成报告，完成仍要 `finish_interview` 的票据被 consume。
+  13. **捕获不拿 `interview_lock`**：锁只串行化创建 / 完成 / 中止 / 快捷动作；捕获写入在一个连接闭包里先查 `active_for_session` 再落行，`set_finished` 与中止都带 `WHERE status = 'active'`，已结束的面试不会被迟到的回合写脏。
+  14. **重启不中止面试**：自动中止只有四个触发点（新建会话、切换到别的会话、删除残留 active 面试的非当前会话、切换方向），Pi 重启 / 关闭应用 / 进程崩溃 / 启动对账都**不**动 `interview_sessions`；Pi 重启后以 `--session` 回到同一会话，捕获按 `(project_id, pi_session_id)` 自动接上，题号接着往下编。这是 P1 中断恢复（F-08-07 / AC-08-6）的基础，恢复界面不在 M5。
+  15. **「转入简历建议」只发提示词**：`POST /api/interviews/:id/to-suggestions` 校验面试 `completed` 且报告含简历建议（否则 400）、Agent 正运行在这个方向的会话上（否则 503），然后发一条以 `tailor-resume` 技能为准、末尾带岗位引用行的提示词（`interviews::pinned_line`，与前端 `pinnedLine` 同格式）。服务端不写草案，草案仍只能由 Agent 经 `save_resume_suggestions`（两段确认）生成，M3 的审阅流程不变。接口固定返回 `{disposition: "dispatched"}`，审计里的 `disposition` 是 Pi 的受理结果。
+  16. **`agent::extension_ui` 顺延**：随包扩展没有任何发起 `extension_ui_request` 的场景，F-08 的验收项也不依赖它；§5.1 / §6.3 / §9.8 保留它为「规划，未实现」，不排在具体里程碑。
+  - **顺带落定的细节**：`InterviewSummary` 带 `pi_session_id`（界面据此只把绑定到当前 Pi 会话的那场当作进行中）；未完成的面试详情 `report = null`；`create` / `finish` 的返回值与 REST 详情同形（只是 `create` 不出 `outline`）；并发中止之后提交报告 → `ACTION_DISABLED`；`list_interviews` 的 `status` 空白视为不过滤；校验错误的 `details.field` 是完整路径（如 `report_json.questions[1].weaknesses[0].evidence[0].quote`），`reason` 给机器可读的原因；`profile` 证据的 `ref` 接受 `12` / `"P-12"` / `"[P-12]"`，入库规范化为 `"[P-n]"`；预览在还有题没回答、报告含简历建议、岗位已有已完成的面试、不基于简历追问时各给一条警告；`pi_smoke` 断言扩展加载后没有 `extension_error`；mock Pi 每次 prompt 从 `mock-replies.json` 顺序取一条脚本回复，带标记的回复先发回合条目再发 assistant `message_end`，一回合里用户消息先于面试官回复到达（回答记在上一回合的题上）；`desktop/package.json` 的 `../resources` 规则加 `!**/*.test.mjs`，解析器的测试文件不随安装包发布。
+- **未选原因**：(1)(a)「先点评再追问」是一条消息里的常态，单类型只能二选一，要么丢段落要么逼模型拆成多条；(2)(a) 模型的题号不可靠（重复、跳号、回退），题量与进度不能依赖它；(3)(a) 开场对话会被记成第 0 题的回答，`answered` 与 Markdown 都会被污染；(4)(a) 路由器一旦做 I/O 就不再能纯函数单测，也会与既有的 `session_store::sync` 豁免形成两处落库；(5)(a) 两条入口意味着两套校验，且界面创建的面试没有 Agent 会话可绑定；(6)(a) 逐题主题一旦出现在确认卡片或详情里，用户答题前就能看到题库；(7)(a) 只在 consume 校验会让用户批准一个注定失败的报告，信任 Agent 的总分则等于方案权重不起作用；(8)(a)「下一题」「结束面试」没有对应的用户可见记录，写行只会让问答记录出现莫名的系统行并稀释 `hint_count` / `skip_count` 的口径；(9)(a) 捕获每一行都抢锁，会与一次等待 Pi 接受的 `pi.prompt` 互相拖慢；(10)(a) 重启 Pi 是常态（崩溃恢复、换方向），顺带中止会让一次崩溃吃掉整场面试；(11)(a) 服务端写草案会绕开 M3「草案只由 MCP 生成、审阅层只由界面写」的分工，且服务端没有 LLM，写不出有依据的草案；(12)(a) 岗位卡片在再次采集后可能更新，每次推导路径会与当初写下的文件名不一致；没有调用方的桥只是死代码，还要补 UI 一侧的协议与测试。
+- **后果**：PRD §3.8 / §4.2 / §4.3 / §4.6 / §5.2 按 v0.14 同步；新增 4 个 MCP 工具与 `mock-interview` 技能，工具目录 32 = 16 读 + 16 写（规划全量，ADR-002），`tests/mcp_tools.rs` 与 `pi_smoke` 断言 32；新增 Agent 流事件 `interview.update` 与迁移 V3（`report_path`）；sidecar 未改，desktop 只多一条打包过滤规则。未做的 P1：中断恢复界面；`agent::extension_ui` 顺延。遗留：回合条目的顺序前提依赖 Pi 1.6.x；真实模型是否守标记协议、是否在出报告前重读、证据引用是否逐字，未经自动化验证（§14.2 M5 表 #12–#14）。
+- **PRD**：F-08-01 ~ F-08-07、AC-08-1 ~ AC-08-8、§3.8、§4.2、§4.3、§4.6、§5.2、§8。
+
 ---
 
 ## 16. 风险与技术债
@@ -3249,7 +3419,7 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | Pi RPC 协议随版本变化 | 桥接失效 | 锁定 1.6.x；字段适配层；契约测试 | §14.1 |
 | `--tools` 与 `tool_search` 行为在未来版本变化 | 工具面假设失效 | 升级 Pi 时复核 §6.2 并跑冒烟 | ADR-002 |
 | `--approve` 信任工作区 `.pi/mcp.json` | 本机其他进程可改写指向 | 启动前重渲染 + 审计；本机用户权限等价，接受 | §11.1 |
-| 面试标记与 Skill 文案耦合 | 解析失败 | 契约测试；回退整条记录 | ADR-006 |
+| 面试标记与 Skill 文案耦合；回合条目依赖「先于 assistant `message_end` 到达」这一 Pi 内部通知顺序 | 模型不守标记协议，或 Pi 升级后顺序翻转：带标记的消息被记成总评，题目不计数、横幅 n/N 不走 | 解析器容忍标记出现在任意位置；Node 单测与 Rust 契约测试共用一份用例；`check:pi` 钉住 1.6.x，升级时复核（ADR-030）；真实模型下的表现待人工（§14.2 M5 表 #12），不理想则收紧技能文案 | ADR-006、ADR-030 |
 | 单连接 SQLite 在大数据量下成为瓶颈 | 筛选变慢 | 1000 条内覆盖索引足够；> 10k 再评估 FTS5 / 连接池 | §10.3 |
 | 三语言栈契约漂移 | 集成失败 | JSONL golden 文件 + 双向契约测试 | §14.1 |
 | 缺 `ToUnicode` 的 PDF 简历提取出乱码，且无法从提取结果可靠检测 | Agent 抽取出的档案项质量差，或 `source_quote` 批量定位失败被拒 | 两份真实中文样本提取可读（ADR-026）；「查看原文」对用户可见，扫描件与解析失败都有明确提示，可改传 Markdown / 文本版；OCR 为 P1。DOCX 只用合成夹具验证过遍历顺序，页眉页脚与文本框不取 | ADR-026、§7.8 |
@@ -3259,6 +3429,8 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | `/skill:tailor-resume` 两段流程（保存草案 → 用户审阅 → 重新读取 → 生成正文）在真实模型下尚未实测 | 模型可能不按规则标注风险（`safe` 却不绑定档案项 → 整份草案被拒、不出票）、生成前不重读建议（`EVIDENCE_STALE` / `not_approved`，正文落不了盘）、或把「去审阅」说成已生成 | 服务端对非法输入一律拒绝，且在预览阶段就校验（ADR-028）；技能正文同样内联进系统提示；人工验收（§14.2 M3 表 #8–#9）若规则不被遵守，收紧技能文案并在审阅页保留手动入口 | §5.7、§10.6、ADR-028 |
 | 已接受的建议所绑定的档案项事后被改回待确认 / 拒绝，或草案被重新生成 | 该条不再可接受、依据它的建议来源块失效；Agent 此时经 MCP 重新生成整份正文会被拒（MCP 不享有未变块豁免） | 审阅页即时显示不可接受的原因；重新绑定或重新审阅后再生成；界面只改标题等未涉及这些块的保存不受影响（未变块豁免，AC-07-6） | §10.6、§10.7、ADR-028 |
 | `tailored_resumes` 的写文件与数据库写入不在同一事务里 | 已有记录写文件失败时库里是新版本、磁盘上是旧文件 | 记录已是新版本，下一次成功保存会重写文件；首次保存失败删除刚插入的行；界面以报错提示，不显示成功 | §10.2、ADR-028 |
+| `/skill:mock-interview` 的标记协议、「出报告前先 `get_interview` 重读」与证据的逐字引用在真实模型下尚未实测 | 模型可能一条消息问多题、提示直接给答案、不重读就出报告（逐题点评对不上已问集合 → 预览被拒、不出票）、证据引用不逐字（422 `EVIDENCE_MISSING`） | 服务端对非法方案 / 报告一律拒绝，且在预览阶段就校验（ADR-030）；题号由服务端分配，模型标错题号不影响进度；没有标记的消息降级为总评、不丢内容；技能正文内联进系统提示；人工验收（§14.2 M5 表 #12）若规则不被遵守，收紧技能文案 | §5.7、§6.7、ADR-030 |
+| 「转入简历建议」下发的提示词不带 `[BossAgent 面试：` 前缀（ADR-030 #15），而捕获只按 `(project_id, pi_session_id)` 找 `active` 面试 | 同一 Pi 会话里已有另一场进行中的面试时（先完成 A、在同一会话开始 B、再回到面试页对 A 点「转入简历建议」），这条提示会被记成 B 当前题的回答 | **已知缺口，待修**：当前会话已有 `active` 面试时拒绝（409），或给提示词加面试前缀并补回归用例；会话里没有进行中的面试时不受影响 | §6.6、§7.10、ADR-030 |
 
 技术债（有意接受）：
 
@@ -3269,13 +3441,15 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | 自定义招呼话术 P1 | 招呼文本是服务端常量 `DEFAULT_GREETING_TEXT`（MQTT 通道的 PUBLISH 正文；页面通道点的是平台原生按钮），界面与 Agent 都不能改（F-07-06、ADR-029） | 按 PRD §8 排期 |
 | Selenium Manager P1 | 不自动下载 ChromeDriver；需要手动放置与本机 Chrome 大版本一致的 `chromedriver.exe`（`<HOME>/driver` 或 PATH）或设置 `chromedriver.path` | 按 PRD §8 排期；用户机器上首次实机验证前先装好 |
 | 完整设置 UI（M6） | M4 只交付熔断面板、待核对列表、ChromeDriver 环境行与开发期探针面板；节流与 ChromeDriver 的设置键（附录 F）目前只能经 REST `PUT /api/settings` 写入 | M6 |
-| 会话未读数 | `conversations.unread_count` 在 M4 没有计算，恒为 0（§10.2） | 用户提出或随 M5 |
-| 面试中断恢复 P1 | 状态持久化已具备，恢复 UI 未做 | M5 后 |
+| 会话未读数 | `conversations.unread_count` 在 M4 / M5 都没有计算，恒为 0（§10.2） | 用户提出或随 M6 |
+| 面试中断恢复 P1 | 重启不中止、回到同一会话即继续捕获已具备（ADR-030）；把用户带回原会话并提示「面试进行中」的恢复界面未做（F-08-07 / AC-08-6） | 按 PRD §8 排期 |
+| 面试报告的写文件与置库不在同一事务里 | 先写文件、再在一个 `UPDATE … WHERE status = 'active'` 里置 `completed`：置库失败时面试仍是进行中、文件已是新版（下一次成功提交会重写）；不会出现「已完成却没有报告文件」（§10.5、ADR-030） | 与定制简历同一取舍 |
+| `agent::extension_ui` 桥 | RPC 命令与事件已在桥接层预留（§6.3、§9.8），但随包扩展没有发起 `extension_ui_request` 的场景，模块未实现 | 出现需要扩展向界面提问的场景时（ADR-030） |
 | 外部 MCP 客户端 P1 | 只读 token 设计已预留 | 需求确认 |
 | 多实例 | 不支持同时运行两个 BossAgent（端口 / DB / 浏览器 profile 冲突） | 不计划 |
-| 父进程死亡后的孤儿 Pi / sidecar | 依赖 `kill_on_drop`（Rust 正常退出时生效）；Rust 被 `taskkill /f`（不经过 `/api/system/shutdown`，ADR-023）时 Pi 与 sidecar 可能残留，§12.5 的"残留进程按 PID 文件清理"对 Pi / sidecar 仍未实现（仅 `bossagent.pid` 单实例检查）——两者在 stdin 关闭后通常自行退出，风险低。遗留 **Chrome** 已在 M1 处理：启动对账按命令行归属关闭并审计（§4.4 规则 5、`tests/cdp_preflight.rs`） | 人工验收或打包版实测发现残留进程时补 | §12.5 |
-| 可选"从我的 Pi 配置导入"（M6） | ADR-021 的只读导入入口未做 | M6 打磨；默认不读用户全局配置 | ADR-021 |
-| 应用图标 / 签名 | electron-builder 使用默认 Electron 图标，未配置代码签名 | M6 | §17 |
+| 父进程死亡后的孤儿 Pi / sidecar | 依赖 `kill_on_drop`（Rust 正常退出时生效）；Rust 被 `taskkill /f`（不经过 `/api/system/shutdown`，ADR-023）时 Pi 与 sidecar 可能残留，§12.5 的"残留进程按 PID 文件清理"对 Pi / sidecar 仍未实现（仅 `bossagent.pid` 单实例检查）——两者在 stdin 关闭后通常自行退出，风险低。遗留 **Chrome** 已在 M1 处理：启动对账按命令行归属关闭并审计（§4.4 规则 5、`tests/cdp_preflight.rs`） | 人工验收或打包版实测发现残留进程时补（§12.5） |
+| 可选"从我的 Pi 配置导入"（M6） | ADR-021 的只读导入入口未做 | M6 打磨；默认不读用户全局配置（ADR-021） |
+| 应用图标 / 签名 | electron-builder 使用默认 Electron 图标，未配置代码签名 | M6（§17） |
 
 ---
 
@@ -3288,8 +3462,8 @@ M4 未做、按计划顺延：自定义招呼话术（F-07-06，P1）；Selenium
 | **M2 简历与匹配**（已实现，v0.10；真实模型端到端待人工验收，§14.2 M2 表 #8–#10） | `resumes::{parser,service}` `profile::{items,summary,rescore}` `jobs::{candidates,assessment}` `storage/repos/{resumes,profile,candidates}` `api/rest/{resumes,profile,candidates}` `mcp/tools/{resumes,profile,candidates}`；`tasks::collection::ingest` 接入已确认画像；`examples/resume_probe.rs`（解析探针，不进产品）；Web：简历页（上传 / 版本历史 / 查看原文 / 档案审阅 / 摘要卡）、岗位抽屉的候选与评估区、「分析新增」与 `[P-n]` 引用定位 | resumes（上传 / 列表 / 详情 / 文本）· profile items（列表 / 新增 / 详情 / 编辑 / confirm / reject / merge / split）· profile summary · candidates（`GET /api/candidates` · `PUT` / `DELETE /api/jobs/:id/candidate`）· `/ws/agent` `profile.updated` · MCP `get_resume` `get_profile` `upsert_profile_items` `confirm_profile_items` `list_candidates` `set_candidate_status` `save_job_assessments`（目录共 18 个） | `resume-match` | 自动化：`tests/{resumes,profile,candidates,profile_rescore,mcp_profile,mcp_candidates,mcp_tools,skills,jobs_perf}.rs` + Vitest（§14.1 v0.10 记录）。人工（§14.2 M2 表 #8–#10，待执行）：上传 → 自动解析 → 批准 → 确认 → 重评；生成求职画像 → 写入配置；「分析新增」→ 保存评估 → 加入候选 |
 | **M3 定制简历**（已实现，v0.11；真实模型与界面走查待人工验收，§14.2 M3 表 #8–#11） | `evidence`（证据校验与快照，自 M2 顺延，ADR-027 / ADR-028） `resumes::{suggestions,tailored}` `storage/repos/{suggestions,tailored}` `api/rest/{suggestions,tailored}` `mcp/tools/resumes`（扩充 5 个工具） `api/rest/agent`（固定岗位方向校验，F-04-08）；Web：简历页三标签（档案 / 建议审阅 / 定制简历）、`components/resumes/{ReviewPanel,SuggestionCard,TailoredPanel,TailoredEditor,EvidenceBadge}`、对话来源档案项与「查看来源消息」跳转、岗位抽屉的 Agent 入口与「定制简历」小节、聊天固定岗位面板与岗位行 | suggestions（列表 · `GET /api/jobs/:id/suggestions` · 详情 · `PUT …/decisions` · `POST …/items/:item_id/rebind`）· tailored（列表 · 详情 · `PUT /api/tailored/:id`）· `POST /api/agent/prompt` 的 `pinned_job_id` 校验 · 岗位详情 `related.resumes` · MCP `get_resume_suggestions` `save_resume_suggestions` `save_tailored_resume` `list_tailored_resumes` `get_tailored_resume`（目录共 23 个 = 12 读 + 11 写） | `tailor-resume` | 自动化：`tests/{suggestions,tailored,mcp_resumes,mcp_tools,agent_rest,skills}.rs` + `evidence` 15 项单测 + `resumes::{suggestions,tailored}` / `storage/repos` 单测 + Vitest（§14.1 v0.11 记录）。闭环断言：UI 审阅后重读；approved + safe / 同版本 / 文本哈希；可追溯定制简历。人工（§14.2 M3 表 #8–#11，待执行）：固定岗位 → 生成草案 → 审阅 → 生成定制简历 → 编辑器保存 / 版本冲突 / 来源消息跳转 |
 | **M4 单目标沟通与换微信**（已实现，v0.12；ChromeDriver 实机、只读探针、真实链路与故障演练待人工验收，§14.2 M4 表 #10–#13。实现顺序为先 M4a（招呼 / 消息 / 执行器 / 预占 / 熔断 / 待核对）后 M4b（换微信与「在浏览器中查看」）） | `messaging::{args,preview,execute,reconcile,resolve}`（`PlatformWriteExecutor` 是平台写的唯一实现）`conversations` `zhipin::{ws,protocol,mqtt,history,mask,throttle,breaker}` `browser::{webdriver,driver,page,scripts,greet,message,wechat,probe,focus}`（`driver` = Rust 启停 ChromeDriver；`probe` 仅开发期）`storage/repos/{conversations,attempts}` `api/rest/{conversations,messaging,attempts}`；`settings`（节流 / ChromeDriver 键与 `breaker/reset`）· `health`（chromedriver / breaker）· `env_detect`（ChromeDriver）；Web：岗位抽屉的「与 HR 沟通」小节、`components/{PlatformWriteCard,PlatformWriteBanners}`、设置页的 `components/settings/{BreakerPanel,AttemptReviewList,PageProbePanel}` | conversations（列表 · 详情 · 岗位会话 · 同步）· `POST /api/jobs/:id/{greeting,message,wechat}/{preview,execute}` · attempts（列表 · resolve）· `POST /api/settings/breaker/reset` · `POST /api/browser/focus` · `POST /api/dev/page-probe`（仅 dev 构建）· `/ws/tasks` 的 `attempt.update` / `breaker.tripped` / `breaker.reset` 与快照 `breaker` / `active_attempt` · `/ws/agent` 的 `conversation.update` · MCP `get_conversation` `list_conversations` `send_greeting` `send_message` `exchange_wechat`（目录共 28 个 = 14 读 + 14 写） | `hr-communication` | 自动化：§14.1 的 M4 各行与 20 个新集成测试文件（568 项全绿），含锁冲突、closed 禁写、五个尝试点前后的故障注入、崩溃对账、待核对 resolve、执行器争用与分 scope 熔断恢复；人工：ChromeDriver 实机 → 只读探针 → 逐条 approve 下完成「默认招呼 → 起草 → 一条消息 → 核验 → 换微信」→ 故障演练 |
-| **M5 模拟面试** | `interviews::{capture,report}` `agent::extension_ui` `api/rest/interviews`；active 部分唯一索引与 Pi 会话匹配捕获 | interviews · MCP `create_interview` `finish_interview` `list_interviews` `get_interview` | `mock-interview` | 创建即 active；重复创建失败；8 题技术面 + 报告；跨会话不串写 |
-| **M6 打磨与发布** | `audit` 查看 UI · `api/rest/{settings,audit}` 完整 · 可选 Pi 配置只读导入 · 打包 | settings 全量 · audit · diagnostics | — | 干净机器安装包跑通 M0–M5；全量冒烟 32 = 16 读 + 16 写 |
+| **M5 模拟面试**（已实现，v0.13；真实模型 8 题端到端、界面走查与面试中切换待人工验收，§14.2 M5 表 #12–#14） | `interviews::{mod,plan,report,capture}` `storage/repos/interviews` `api/rest/interviews` `mcp/tools/interviews` `agent::events`（回合条目上膛与 `Effects::interview`，落库在 `agent::manager`）· `api/rest/{sessions,projects}`（自动中止）· `jobs::query`（`related.interviews`）；迁移 V3（`report_path`）；随包扩展 `interview-turn.mjs` + `bossagent.ts` 的 `message_end` 钩子；Web：面试页（历史 / 报告 / 雷达图 / 重新面试 / 转入简历建议）、`interviews/{InterviewBanner,InterviewConfigModal,InterviewReport,RadarChart}`、`hooks/useInterview`、岗位抽屉的「模拟面试」入口 | interviews（列表 · 详情 · 放弃 · 快捷动作 · to-suggestions）· 岗位详情 `related.interviews` · `/ws/agent` 的 `interview.update` · MCP `list_interviews` `get_interview` `create_interview` `finish_interview`（目录共 32 个 = 16 读 + 16 写，规划全量） | `mock-interview` | 自动化：`tests/interviews.rs`（17 项，全部只连 mock Pi / rmcp 客户端）+ `interviews::*` / `storage/repos::interviews` / `agent::events` 单测 + 扩展解析器的 Node 测试（§14.1 v0.13 记录）。闭环断言：创建即 active；重复创建失败；8 题技术面 + 报告；跨方向 / 跨会话不串写。人工（§14.2 M5 表 #12–#14，待执行）：真实模型 8 题端到端 → 面试页报告与 `interviews/*.md`；面试中切方向不串写 |
+| **M6 打磨与发布** | `audit` 查看 UI · `api/rest/{settings,audit}` 完整 · 可选 Pi 配置只读导入 · 打包 | settings 全量 · audit · diagnostics | — | 干净机器安装包跑通 M0–M5；全量冒烟 32 = 16 读 + 16 写（已在 M5 到位，M6 保持） |
 
 ---
 
@@ -3394,39 +3568,39 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 
 | `code` | HTTP | 含义 | 触发 | UI 处理 |
 |---|---|---|---|---|
-| `VALIDATION` | 400 | 参数校验失败（含路径越界、消息含 URL / 手机号 / 超长；M2 起还包括：简历扩展名不支持 / 超过 10 MiB（`details.field = "file"`，`reason = unsupported_format \| too_large`）、档案项类型 / 标题 / 熟练度 / 详情不合法或含联系方式、批量 id 越界或跨方向、候选状态非法迁移（`details.field = "status"`，带 `from / to / reachable`）、评估条目不合法且整批被拒；M3 起还包括：建议的 `action` / `risk` 取值未知、`action = needs_confirmation` 却标 `safe`（`safe_without_evidence`）、JD 引用不在岗位 JD 里、建议条目与内容块超条数 / 字数上限、`block_id` 不合规则或重复、接受 `avoid` 的条目（`reason = avoid_not_approvable`）、审阅决定引用重复的条目 / 未知决定值 / 空入参、重新绑定没有带任何档案项、所依据的建议不属于该岗位（`job_mismatch`）、`expected_revision` 在没有简历时传入或在已有简历时缺失（`not_found` / `required`）） | 所有入口 | 字段提示；审阅页 / 编辑器定位到条目或内容块 |
+| `VALIDATION` | 400 | 参数校验失败（含路径越界、消息含 URL / 手机号 / 超长；M2 起还包括：简历扩展名不支持 / 超过 10 MiB（`details.field = "file"`，`reason = unsupported_format \| too_large`）、档案项类型 / 标题 / 熟练度 / 详情不合法或含联系方式、批量 id 越界或跨方向、候选状态非法迁移（`details.field = "status"`，带 `from / to / reachable`）、评估条目不合法且整批被拒；M3 起还包括：建议的 `action` / `risk` 取值未知、`action = needs_confirmation` 却标 `safe`（`safe_without_evidence`）、JD 引用不在岗位 JD 里、建议条目与内容块超条数 / 字数上限、`block_id` 不合规则或重复、接受 `avoid` 的条目（`reason = avoid_not_approvable`）、审阅决定引用重复的条目 / 未知决定值 / 空入参、重新绑定没有带任何档案项、所依据的建议不属于该岗位（`job_mismatch`）、`expected_revision` 在没有简历时传入或在已有简历时缺失（`not_found` / `required`）；M5 起还包括：面试的 `mode` / `difficulty` 取值未知、`question_target` 不是 6 / 8 / 10、`plan_json` 的维度数不在 5–12（`details.field = "plan_json.dimensions"`，`reason = "count"`，带 `min` / `max` / `actual`）、维度 `key` 不合规则 / 重复、`weight` 不在 1–100、权重合计不是 100（`reason = "sum"`）、提纲条数与题量不一致（`field = "plan_json.outline"`，`reason = "count"`，带 `expected` / `actual`）或引用了未知维度（`reason = "unknown"`，带 `allowed`）、`based_on_resume` 不是布尔值；`report_json` 的维度集合与方案不一致（`field = "report_json.dimensions"`，`reason = "mismatch"`，带 `missing` / `unexpected`）、逐题点评与库内已问题目集合不一致（`field = "report_json.questions"`，`missing` 为缺的题号、`unexpected` 为多的题号）、`not_applicable` 的 JD 缺口没有给 `reason`（`field = "report_json.jd_gaps[1].reason"`）、JD 引用不在岗位 JD 里（`field = "report_json.jd_gaps[0].jd_quote"`，`reason = "not_in_jd"`）；面试列表 / 读工具的 `status` 不是 `active` / `completed` / `aborted`，id 不是正整数（MCP 侧带 `details = {field, reason: "invalid"}`）） | 所有入口 | 字段提示；审阅页 / 编辑器定位到条目或内容块；确认卡片与 Agent 按 `details.field` 的完整路径定位方案 / 报告里的那一项 |
 | `UNAUTHORIZED` | 401 | 缺少或错误的令牌 | REST / WS / MCP | 重新初始化会话 |
 | `FORBIDDEN` | 403 | 令牌无效于该作用域（外部 token 写、方向不匹配） | REST / MCP | 提示无权限 |
 | `NOT_FOUND` | 404 | 资源不存在（含他方向资源） | REST / MCP | 通用 |
-| `REV_CONFLICT` | 409 | `revision` / `expected_revision` 不匹配 | 定制简历保存（MCP 生成 / 覆盖、REST `PUT /api/tailored/:id`，`details` 带 `expected_revision` / `current_revision`）；建议审阅决定与重新绑定（M3，草案已被重新生成） | "文件已被修改，请刷新"（AC-07-4）；审阅页重新载入最新草案，未保存的改动作废 |
+| `REV_CONFLICT` | 409 | `revision` / `expected_revision` 不匹配 | 定制简历保存（MCP 生成 / 覆盖、REST `PUT /api/tailored/:id`，`details` 带 `expected_revision` / `current_revision`）；建议审阅决定与重新绑定（M3，草案已被重新生成）；`finish_interview` consume 时库内已问题目集合与预览时不一致（M5，`details.reason = "asked_changed"`，F-08-5） | "文件已被修改，请刷新"（AC-07-4）；审阅页重新载入最新草案，未保存的改动作废；面试报告重新 `get_interview` 重读后再预览 |
 | `TASK_RUNNING` | 409 | 单槽队列占用 | 启动任务 | 指向运行中任务（AC-02-5） |
 | `BROWSER_BUSY` | 409 | 浏览器锁被占 | 页面写 / 登录 / 采集 | "浏览器被采集占用"（AC-10-11） |
 | `WRITE_IN_PROGRESS` | 409 | 全局执行器正忙（如 MQTT 消息撞上持锁的页面写），等待超过 110 s（小于 Pi 调用 MCP 工具的 120 s 超时；M4 已实现） | MCP replay / REST execute | "上一条发送仍在执行，请稍后重试"（票据保持 approved） |
 | `CDP_PORT_IN_USE` | 409 | CDP 端口（默认 9333，`cdp.port`）被**未登记**的程序占用：不是 DevTools 端点，或监听者不是登记的 pid；已登记实例关闭失败 / 关闭后端口仍被占也归此码并保留登记 | 启动登录 / 采集 / 断点续采前的 CDP 预检（M1）。页面动作（M4）不单独预检：只附加本应用登记的实例，登记实例的端口已连不上按 `CHROMEDRIVER_UNAVAILABLE{reason: attach_failed}` 处理 | 提示关闭该实例或在设置中更换端口；**不附加到未知实例**（AC-02-12、ADR-024） |
 | `LOGIN_REQUIRED` | 409 | 登录态缺失或已失效，`can_collect=false`（M1）；没有已登记的已登录 Chrome 实例可供 `debuggerAddress` 附加（M4 起：页面通道在尝试点之前判定，尝试行 `released`、`details = {reason: no_browser_instance, login_state: missing}`；「在浏览器中查看」连不上 CDP → `{reason: browser_unreachable}`） | 启动采集 / 断点续采（M1）；页面动作（招呼 / 换微信 / 页面消息）、只读探针、`POST /api/browser/focus`（M4） | 引导重新登录（登录对话框 / `request_login`）；不新启 Chrome 去做页面动作、不熔断（AC-09-3） |
-| `ACTION_DISABLED` | 409 | 页面按钮 disabled / 不满足点击条件（尝试点前；`details.reason = chat_button_disabled` / `exchange_button_disabled`；M4 已实现） | 招呼 / 换微信 | 说明原因；不重试、不熔断；尝试行 `released`（不扣额度），换微信的会话行记 `wechat_exchange_state = failed` |
+| `ACTION_DISABLED` | 409 | 页面按钮 disabled / 不满足点击条件（尝试点前；`details.reason = chat_button_disabled` / `exchange_button_disabled`；M4 已实现）；面试不在可操作的状态（M5 已实现）：放弃 / 提交报告 / 执行快捷动作时面试已不是 `active`（「面试已结束，无法放弃」/「面试已不在进行中，无法提交报告」/「面试已结束，无法执行该动作」）、快捷动作绑定的 Pi 会话不是当前会话（「面试所在的 Agent 会话不是当前会话，无法执行该动作」）、面试官还没出题就用提示 / 下一题 / 跳过（「面试官还没有提出题目」） | 招呼 / 换微信；面试的放弃 · 快捷动作 · `finish_interview` consume | 说明原因；不重试、不熔断；尝试行 `released`（不扣额度），换微信的会话行记 `wechat_exchange_state = failed`；面试侧不发提示词、不写行、不出报告（已消费的票据不退还） |
 | `CONFIRMATION_MISMATCH` | 409 | 重放参数指纹不一致，或票据跨来源 / 跨方向 / 跨岗位 / 跨通道重放；来源不符时 `details.reason = origin_mismatch`，票据不消费 | 写工具 / execute | 要求重新预览 |
 | `CONFIRMATION_NOT_APPROVED` | 409 | 票据仍为 pending，未经独立 UI REST approve | MCP replay / REST execute | 等待 UI 批准；不得写入 |
 | `CONFIRMATION_REQUIRED` | 428 | 首次调用写工具 | 写工具 / execute | 渲染确认卡片 |
 | `CONFIRMATION_GONE` | 410 | 票据过期 / 已拒绝（含 `superseded`）/ 已用 / 未知（含重启后的内存票据） | 写工具 / execute | "已失效，请重新发起" |
 | `CONVERSATION_NOT_FOUND` | 409 | 没有会话的岗位调用 `send_message` / `exchange_wechat`（预览与执行的前置同步：会话以本地 DB 为准，平台 `getGeekFriendList` 里有而本地没有则补建，两边都没有才报错；MQTT 消息通道在尝试点之前发现平台好友列表里没有该会话 → 尝试行 `released`、`details.reason = no_platform_conversation`；好友列表超过 5 页且未找到时是未知，改报 `PLATFORM_UNAVAILABLE{reason:"friend_list_truncated"}`，不得报无会话或产生平台写入） | `send_message` / `exchange_wechat` 预览与执行、`GET /api/conversations/:id` | 提示先发默认招呼或同步会话（AC-10-3） |
 | `JOB_CLOSED` | 409 | 岗位 `live_status=closed` 的平台写预览或执行 | 所有平台写 | 停止写入；历史读取不受影响 |
-| `INTERVIEW_ACTIVE` | 409 | 当前 Pi 会话已有 active 面试 | create_interview | 继续或结束当前面试后再创建 |
+| `INTERVIEW_ACTIVE` | 409 | 当前 Pi 会话已有 `active` 面试（M5 已实现）：`create_interview` 的预览与 consume 各查一次，consume 另有部分唯一索引 `interview_sessions_active_pi` 兜底（撞索引由仓库层按错误信息里的索引名映射为本码） | `create_interview` 预览 / consume | 继续或结束当前面试后再创建（对话页横幅指向进行中的那一场）；报错的 consume 已消费票据，须重新预览 |
 | `BOSS_ACCOUNT_MISMATCH` | 409 | 账号不一致：方向登录账号 ≠ 全局统一账号（登录绑定、采集开始与收尾时的 `getUserInfo` 校验；M1）；或平台写执行前在**页面上下文**探针 `getUserInfo` 得到的账号 ≠ `boss.account_id`（M4，`details = {bound_account_id, login_account_id}`）。平台写的身份核对只发生在尝试点之前，尝试点之后不再判定身份 | 登录 / 采集 / 平台写预检（预览与执行）/ 页面动作身份探针 | 切回原账号；禁止自动换绑。平台写明确不一致 → 熔断该动作主 scope（§11.6）：预览 / 执行前核对 → 不发票据、不执行、无尝试行；页面身份探针（已有尝试行）→ 零点击、attempt `released`（不扣额度）。仅登录 / 采集阶段（非平台写）不熔断：任务 `failed`、作废该方向登录态并审计 `account.mismatch`，采集已入库的岗位保留（AC-02-8） |
 | `COOKIE_NOT_READY` | 409 | 当前方向内存 Cookie 未导出或已本地判定过期；登录任务结束时 sidecar 没有回 `cookies` 事件（M1） | 登录任务（M1）/ 平台写预览 / `conversation/sync` | 引导刷新登录；不记 rejected、不熔断 |
 | `COOKIE_EXPIRED` | 409 | 登录态失效：sidecar 登录探针失败，或 `getUserInfo` 读不到账号（M1）；平台读取（`/web/user` 等）确认失效（M4） | 登录 / 采集 / 断点续采（M1）、历史读取、平台写预检 | 任务 `failed` 并作废该方向登录态（丢弃桶 + 删除持久化到期时间），引导重新登录（AC-09-3）；不记平台发送 rejected、不熔断 |
 | `VERIFY_PAGE` | 409 | 落在验证页（`/passport/zp/verify` 等；M1 sidecar `error.detail` 带 `{url}`） | 采集 / 登录 / 断点续采 / 平台写页面动作 | 任务 `failed` 并提示人工处理，浏览器保持打开、**不绕过**；已入库岗位与登录态保留。页面写按 §11.6 矩阵熔断（`page_write`，招呼 / 消息同时 `send`）+ 横幅（AC-10-7） |
 | `THROTTLED` | 429 | 小于最小发送间隔（`throttle.min_interval_s`，按账号跨方向共享；`details.retry_in_s`） | 招呼 / 消息的预览预检（不发票据）与执行终检（票据已消费、无尝试行） | 显示剩余等待秒数（AC-10-4） |
 | `DAILY_LIMIT` | 429 | 当日新招呼达上限（`throttle.daily_greetings`；`details = {count, limit}`；只拦招呼） | 招呼的预览预检与执行终检 | 显示次日恢复 |
-| `EVIDENCE_MISSING` | 422 | 缺少证据：`safe` 的建议或事实型内容块没有任何绑定（`reason = no_binding`）；引用的建议条目在当前版本里不存在（`unknown_item`，编号每个版本重新分配）。`details` 定位到 `item_id` / `suggestion_item_id` / `block_id` | Agent 保存建议草案 · 审阅决定 / 重新绑定 · 定制简历保存（M3 已实现） | 标记 `needs_confirmation`（AC-07-1）；审阅页定位到条目 |
-| `EVIDENCE_NOT_CONFIRMED` | 422 | 证据未确认：绑定的档案项为 pending / rejected（`not_confirmed`，`details.profile_item_ids`）；要接受的条目风险不是 `safe`（`not_safe`，带 `risk`）；正文引用的建议条目未被接受（`not_approved`，带 `decision`）；所依据的草案尚未审阅（`not_reviewed`） | 同上；定制简历生成前的检查 | 跳转档案确认（AC-03-2）；「我确认这段经历属实」后重新绑定 |
-| `EVIDENCE_CROSS_PROJECT` | 422 | 绑定的档案项或所依据的建议属于其他方向——方向内查询里缺席的 id（已删除的档案项同样如此，两者不区分） | 同上 | 拒绝 |
+| `EVIDENCE_MISSING` | 422 | 缺少证据：`safe` 的建议或事实型内容块没有任何绑定（`reason = no_binding`）；引用的建议条目在当前版本里不存在（`unknown_item`，编号每个版本重新分配）。`details` 定位到 `item_id` / `suggestion_item_id` / `block_id`；面试报告的证据标为回答原文却没有给 `quote`，或 `quote` 不是本场任何一条回答的子串（M5，`reason = "quote_not_in_answer"`，`details.field` 定位到 `report_json.questions[0].weaknesses[0].evidence[0].quote`，`details.question_no` 为题号） | Agent 保存建议草案 · 审阅决定 / 重新绑定 · 定制简历保存（M3 已实现）；`finish_interview` 预览 / consume（M5） | 标记 `needs_confirmation`（AC-07-1）；审阅页定位到条目；面试报告改为逐字引用回答，或把证据来源改成 `to_confirm` |
+| `EVIDENCE_NOT_CONFIRMED` | 422 | 证据未确认：绑定的档案项为 pending / rejected（`not_confirmed`，`details.profile_item_ids`）；要接受的条目风险不是 `safe`（`not_safe`，带 `risk`）；正文引用的建议条目未被接受（`not_approved`，带 `decision`）；所依据的草案尚未审阅（`not_reviewed`）；面试报告的证据标为档案事实，却指向未确认的档案项（M5，`reason = "not_confirmed"`，`details.question_no` + `profile_item_ids`） | 同上；定制简历生成前的检查；`finish_interview` 预览 / consume（M5） | 跳转档案确认（AC-03-2）；「我确认这段经历属实」后重新绑定 |
+| `EVIDENCE_CROSS_PROJECT` | 422 | 绑定的档案项或所依据的建议属于其他方向——方向内查询里缺席的 id（已删除的档案项同样如此，两者不区分）；面试报告的证据 `ref` 指向别的方向的档案项（M5，`reason = "other_project"`，`details.question_no` + `profile_item_ids`） | 同上；`finish_interview` 预览 / consume（M5） | 拒绝 |
 | `EVIDENCE_STALE` | 422 | 评估已过期：评估之后改过文本、未重新绑定就接受（`text_changed`）；正文里建议来源块的文本 ≠ 已接受的文本（`text_hash`，带 `expected_sha256` / `actual_sha256`）；`suggestion_revision` 不是当前版本（`revision`，带 `expected_revision` / `current_revision`） | 审阅决定 · 定制简历保存 | 要求重新绑定（AC-07-5）；重新读取最新草案 |
 | `PARSE_FAILED` | 422 | 简历解析失败：`details.reason = encrypted`（需要口令的 PDF）/ `corrupt`（文件损坏或取不出文本层）；两者都**不入库、不落盘**（M2 已实现，ADR-026） | 上传 | 加密：提示解除保护后重新上传；损坏：提示换文件或改传 Markdown / 文本版 |
 | `PLATFORM_UNAVAILABLE` | 502 | 平台 / 浏览器不可用（非风控）：HTTP 非 2xx / 非 JSON / 超时、MQTT CONNECT / CONNACK 失败、岗位缺少 MQTT 收件人标识（`mqtt_target_missing`）、页面步骤失败（卡片 / 会话项 / 按钮定位不到或没有坐标、脚本超时、会话失效；`details.reason` 为步骤名）、「在浏览器中查看」失败 | 平台读接口、发送、页面动作、只读探针、`POST /api/browser/focus` | 不熔断；尝试点之前（含预览）可重新预览，页面通道落 `released` 尝试行；点后 `unverified` 进待核对 |
 | `PLATFORM_REJECTED` | 502 | 平台明确业务拒绝，三种来源：(a) MQTT PUBLISH 之后下行报文带非零业务码且不含消息负载（`detail.code`，熔断原因 `publish_rejected:<码>`）；(b) 页面点击之后落在安全验证页（`detail.reason = verify_page`）；(c) 平台**读**接口返回风控码 9 / 36 / 37 或其它非 0 码（`details.code`，ADR-023）。前两种是 `completed + rejected` 的尝试结果而不是报错；第三种是报错 | (a) MQTT 招呼 / 消息；(b) 页面招呼 / 消息 / 换微信；(c) 任意 wapi 读取 | (a)(b) 熔断（F-10-10 / §11.6 矩阵）并返回 `rejected`；(c) **不熔断**——预览阶段直接报错、不发票据，尝试点之前 `released`，尝试点之后的核验阶段落 `unverified`。身份不一致不计入此项（见 `BOSS_ACCOUNT_MISMATCH`） |
 | `BREAKER_OPEN` | 503 | 对应 scope 已熔断（`details = {scope, reason, tripped_at}`；预览预检与执行终检对所有方向生效，重启不自动解除） | 平台写预览与执行 | 指向最小熔断面板 / 设置页解除（AC-10-12） |
-| `PI_UNAVAILABLE` | 503 | Pi 未运行且重启失败 | 对话、切换方向 | "Agent 未就绪"（含安装指引） |
+| `PI_UNAVAILABLE` | 503 | Pi 未运行且重启失败；读不到当前 Pi 会话 id（M5：`create_interview` 预览 / consume 先于岗位查找报此码）；Agent 不在当前方向的会话里运行（M5：`POST /api/interviews/:id/to-suggestions`） | 对话、切换方向；面试的创建与转入简历建议 | "Agent 未就绪"（含安装指引）；面试侧提示 Agent 不在当前方向的会话里 |
 | `SIDECAR_UNAVAILABLE` | 503 | Python / sidecar 不可用（拉不起，或 `STOP_TIMEOUT` / 协议错误后重启失败） | 启动登录 / 采集 / 断点续采 | 环境检测指引（AC-09-1）；此时不占任务槽位与浏览器锁 |
 | `CHROMEDRIVER_UNAVAILABLE` | 503 | `chromedriver.exe` 未找到（设置 `chromedriver.path` → `<HOME>/driver/` → PATH）、启动后即退出或 10 s 内未就绪、端口被其他程序占用且不是 ChromeDriver；与 Chrome 大版本不匹配由环境检测（`GET /api/env`）单独标红，执行时表现为新建会话失败（`details.reason = attach_failed`） | 页面动作 / 只读探针（尝试点之前 → 尝试行 `released`、不熔断）、`GET /api/health` | 环境检测指引（AC-10-7） |
 | `INTERNAL` | 500 | 未分类错误 | — | 通用 + 日志 ID |
@@ -3496,11 +3670,11 @@ REST 为 HTTP 状态 + `code`；MCP 无状态码，以 `structuredContent.code` 
 | `resume-match`（M2 已随包，`tests/skills.rs` 校验工具名） | `get_resume` `get_profile` `get_project` `search_jobs` `get_job` `list_candidates` | `upsert_profile_items` `confirm_profile_items` `update_project_config` `save_job_assessments` `set_candidate_status` | — | §3.3、§3.5 |
 | `tailor-resume`（M3 已随包，`tests/skills.rs` 校验工具名） | `get_job` `search_jobs` `get_profile` `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume` | `save_resume_suggestions` `save_tailored_resume` | — | §3.7 |
 | `hr-communication`（M4 已随包，`tests/skills.rs` 校验工具名） | `get_job` `search_jobs` `get_conversation` `list_conversations` | `send_greeting` `send_message` `exchange_wechat` | 统一账号 · 全局执行器 · 保守预占 · 节流 · 熔断 · 锁 · 全文进入票据指纹（消息）/ 平台默认招呼语（招呼） · 核验 · 审计（§11.6） | §3.9 |
-| `mock-interview`（M5，未随包） | `get_job` `get_profile` `list_interviews` `get_interview` | `create_interview` `finish_interview` | — | §3.8 |
+| `mock-interview`（M5 已随包，`tests/skills.rs` 校验工具名） | `get_job` `get_profile` `list_interviews` `get_interview` | `create_interview` `finish_interview` | —（不触达平台：面试只在 Agent 与用户之间进行，报告与建议都落在本地方向内；`finish_interview` consume 以预览时的已问题目集合为准） | §3.8 |
 
 矩阵解读：读工具 `readOnlyHint=true`，直接执行；写工具首次调用返回 `CONFIRMATION_REQUIRED` 的 pending 预览，只有 UI REST approve 后才允许 Agent 重放——唯一例外是 `stop_collection`（免确认）；平台写工具（`send_greeting` `send_message` `exchange_wechat`）额外标 `destructiveHint=true`、`readOnlyHint=false` 并经 §11.6 全部层（M4 已实现；它们不经通用的 `preview_action`，而经 `messaging::preview` / `messaging::execute`，票据带文本哈希）。`tailor-resume` 必须在审阅后重新读取建议，多岗位沟通不得内部排队，每个岗位重新预览确认。
 
-截至 v0.12 的目录共 28 个工具 = 14 读 + 14 写（`tests/mcp_tools.rs`、`tests/pi_smoke.rs` 校验数量）：读 `list_projects` `get_project` `get_task_status` `get_login_state` `search_jobs` `get_job` `get_conversation` `list_conversations` `get_profile` `get_resume` `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume` `list_candidates`；写 `create_project` `update_project_config` `request_login` `start_collection` `stop_collection`（免确认）`upsert_profile_items` `confirm_profile_items` `set_candidate_status` `save_job_assessments` `save_resume_suggestions` `save_tailored_resume` `send_greeting` `send_message` `exchange_wechat`。规划中的其余 4 个（`list_interviews` `get_interview` `create_interview` `finish_interview`）随 M5。
+截至 v0.13 的目录共 32 个工具 = 16 读 + 16 写，即 PRD 规划的全量（`tests/mcp_tools.rs`、`tests/pi_smoke.rs` 校验数量；M1 11 个、M2 18 个、M3 23 个、M4 28 个、M5 起 32 个）：读 `list_projects` `get_project` `get_task_status` `get_login_state` `search_jobs` `get_job` `get_conversation` `list_conversations` `get_profile` `get_resume` `get_resume_suggestions` `list_tailored_resumes` `get_tailored_resume` `list_candidates` `list_interviews` `get_interview`；写 `create_project` `update_project_config` `request_login` `start_collection` `stop_collection`（免确认）`upsert_profile_items` `confirm_profile_items` `set_candidate_status` `save_job_assessments` `save_resume_suggestions` `save_tailored_resume` `send_greeting` `send_message` `exchange_wechat` `create_interview` `finish_interview`。面试的两个写工具（M5 已实现）与 `save_resume_suggestions` 同一骨架：预览把完整规范参数（方案含题纲 / 报告全文）写进票据指纹，`create_interview` 的预览与 consume 都只认 Agent 当前 Pi 会话，题纲只经 `get_interview` 回到 Agent、不出 REST / UI（ADR-030）。
 
 ---
 
