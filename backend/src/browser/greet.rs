@@ -2,7 +2,7 @@
 //! 读「立即沟通」按钮 → 尝试点之后的真实点击（弹出招呼语弹窗时按平台默认文本发送）。
 //!
 //! [`open`]（导航 + 页面守卫）→ 调用方身份探针 → [`before`] / [`button`] 全在尝试点之前：任一步失败由调用方 `released`
-//! （验证页与身份不一致除外，不熔断）。
+//! （验证页与身份不一致除外，不熔断）。点后的点击与弹层处理见 [`page::click_then_confirm`]。
 //! 卡片只在按 `encrypt_job_id` 精确命中时才点，按「标题 + 公司」文本兜底命中的不算（AC-10-10）；「立即沟通」只按
 //! `read_chat_button` 打在命中的那个元素上的标记定位，不在整页里按文本模糊找。选择器均未在真实页面验证（✱）。
 
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::page::{self, Clicked, Dialog};
+use super::page::{self, Clicked};
 use super::scripts::{self, target};
 use super::webdriver::Session;
 use crate::error::{AppError, ErrorCode};
@@ -110,15 +110,11 @@ pub async fn before(session: &Session, job: &JobRow) -> Result<(), AppError> {
 pub async fn button(session: &Session) -> Result<ChatButton, AppError> {
     let value = session.execute_sync(scripts::READ_CHAT_BUTTON, &[]).await.map_err(|e| e.to_app_error())?;
     let button = chat_button(&value)?;
-    if let ChatButton::Ready { target } = &button {
+    if let ChatButton::Ready { target } = &button
         // 没有可点击的坐标（被隐藏 / 尺寸为 0）：在尝试点之前就失败，而不是越过尝试点后判未核验
-        let center = session
-            .execute_sync(scripts::CLICK_CENTER, std::slice::from_ref(target))
-            .await
-            .map_err(|e| e.to_app_error())?;
-        if center.get("x").and_then(Value::as_i64).is_none() {
-            return Err(unavailable("「立即沟通」按钮当前不可点击", "chat_button_not_clickable"));
-        }
+        && !page::has_click_point(session, target).await?
+    {
+        return Err(unavailable("「立即沟通」按钮当前不可点击", "chat_button_not_clickable"));
     }
     Ok(button)
 }
@@ -148,29 +144,7 @@ pub fn chat_button(value: &Value) -> Result<ChatButton, AppError> {
 /// 尝试点之后：Actions 点击「立即沟通」→ 若弹出招呼语弹窗则点弹窗里的「发送」（平台默认文本）→ 再看页面状态。
 /// 这里返回的任何错误都发生在尝试点之后：调用方只能判 `unverified`，不得重试。
 pub async fn send(session: &Session, button: &Value) -> Result<Clicked, AppError> {
-    let outcome = session.click(button).await.map_err(|e| e.to_app_error())?;
-    if !outcome.clicked {
-        return Ok(Clicked::NotPerformed { reason: "button_not_clickable".to_owned() });
-    }
-    let popup = session
-        .execute_async(scripts::DETECT_GREETING_DIALOG, &[json!(DIALOG_LIMIT.as_millis() as u64)], DIALOG_LIMIT)
-        .await
-        .map_err(|e| e.to_app_error())?;
-    let mut dialog = Dialog::None;
-    let mut fallback = outcome.fallback;
-    if popup.get("present").and_then(Value::as_bool).unwrap_or(false) {
-        dialog = Dialog::Present;
-        if let Some(selector) = popup.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            let confirm = session.click(&target(None, Some(selector), None)).await.map_err(|e| e.to_app_error())?;
-            dialog = Dialog::Clicked(confirm.clicked);
-            fallback |= confirm.fallback;
-        }
-    }
-    let snapshot = page::page_state(session).await?;
-    if snapshot.state == page::PageState::Verify {
-        return Ok(Clicked::VerifyPage { url: page::short_url(&snapshot.url) });
-    }
-    Ok(Clicked::Done { fallback, dialog })
+    page::click_then_confirm(session, button, scripts::DETECT_GREETING_DIALOG, DIALOG_LIMIT, "button_not_clickable").await
 }
 
 #[cfg(test)]

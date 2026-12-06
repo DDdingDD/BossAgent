@@ -353,6 +353,10 @@
       "VERIFY_PAGE": "BOSS 要求安全验证：请在浏览器里完成验证后到设置页解除熔断",
       "COOKIE_EXPIRED": "登录态已过期：请重新登录"
     },
+    "focus": {
+      "label": "在浏览器中查看",
+      "title": "把该方向的 Chrome 聊天页切到前台（只切换窗口，不点击任何按钮）"
+    },
     "banner": {
       "inFlight": "正在执行：{{target}} · {{action}}（{{channel}}）",
       "supervise": "请留意浏览器窗口；尝试点之后系统不会自动重试或换通道。",

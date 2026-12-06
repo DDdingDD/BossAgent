@@ -1,5 +1,8 @@
 // bossagent:read_exchange_state ✱ —— 只读：当前打开的会话里「换微信」按钮与交换微信卡片的数量（只读，不点）。
-// cards 取选择器命中与「交换微信」文案消息条目数的较大值；button_* 是换微信按钮（textCandidates 为按文本兜底）。
+// cards 取选择器命中与「交换微信」文案消息条目数的较大值；button_* 是换微信按钮（button_by_text 为按文本兜底）。
+// clickSelector = 供 click_center 精确定位同一个按钮的选择器：给命中的元素打 data-bossagent-exchange 标记（不改页面可见内容），
+// 选择器命中与文本兜底命中的都给；调用方只按这个标记定位，不按文本在整页里模糊找。
+// 按钮与卡片只在聊天区域内找（CHAT_SCOPES 的首个命中；都找不到时退回整页）。
 (function () {
   const txt = (el) => (el && el.innerText ? el.innerText : '').replace(/\s+/g, ' ').trim();
   const visible = (el) => {
@@ -7,6 +10,23 @@
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
+  // 上一次（探针 / 之前的尝试）留在旧节点上的标记先清掉，避免点到已被替换的按钮
+  Array.prototype.forEach.call(document.querySelectorAll('[data-bossagent-exchange]'), (el) => { el.removeAttribute('data-bossagent-exchange'); });
+  const CHAT_SCOPES = ['.chat-conversation', '.chat-content', '.chat-main', '.chat-box', '.geek-chat', '#chat', '[class*="chat-container"]', '[class*="chat-wrap"]'];
+  let scope = null;
+  let scopeSelector = null;
+  for (const sel of CHAT_SCOPES) {
+    const el = document.querySelector(sel);
+    if (el) {
+      scope = el;
+      scopeSelector = sel;
+      break;
+    }
+  }
+  if (!scope) {
+    scope = document;
+    scopeSelector = 'document';
+  }
   const CARD_SELECTORS = ['.exchange-card', '[class*="exchange-card"]', '[class*="exchange-wechat"]', '.exchange-wechat-card', '[class*="card"][class*="wechat"]'];
   const BUTTON_SELECTORS = ['.btn-exchange', "[ka*='exchange']", '.exchange-btn', 'button[class*="exchange"]', 'a[class*="exchange"]', '.chat-op .exchange'];
   const TOOLTIP_SELECTORS = ['.exchange-tooltip', '[class*="exchange-tooltip"]', '[class*="exchange"] [class*="tooltip"]'];
@@ -14,11 +34,11 @@
   const cardCandidates = {};
   let selectorCards = 0;
   CARD_SELECTORS.forEach((s) => {
-    const n = document.querySelectorAll(s).length;
+    const n = scope.querySelectorAll(s).length;
     cardCandidates[s] = n;
     if (n > selectorCards) selectorCards = n;
   });
-  const items = document.querySelectorAll(ITEM_SELECTORS.join(','));
+  const items = scope.querySelectorAll(ITEM_SELECTORS.join(','));
   let textCards = 0;
   for (const item of items) {
     const s = txt(item);
@@ -28,7 +48,7 @@
   let btn = null;
   let buttonSelector = null;
   for (const sel of BUTTON_SELECTORS) {
-    const list = document.querySelectorAll(sel);
+    const list = scope.querySelectorAll(sel);
     buttonCandidates[sel] = list.length;
     if (!btn) {
       for (const el of list) {
@@ -42,7 +62,8 @@
   }
   let byText = false;
   if (!btn) {
-    const nodes = document.querySelectorAll('button, a, span, div');
+    // 文本兜底只在聊天区域内按整段文案精确匹配，不在整页里找
+    const nodes = scope.querySelectorAll('button, a, span, div');
     for (const node of nodes) {
       if (txt(node) === '换微信' && visible(node)) {
         btn = node;
@@ -52,7 +73,9 @@
       }
     }
   }
-  const buttonEnabled = !!btn && btn.getAttribute('aria-disabled') !== 'true' && !/\b(disabled|is-disabled)\b/.test(btn.className || '');
+  const buttonEnabled =
+    !!btn && btn.disabled !== true && btn.getAttribute('aria-disabled') !== 'true' && !/\b(disabled|is-disabled)\b/.test(btn.className || '');
+  if (btn) btn.setAttribute('data-bossagent-exchange', '1');
   return {
     cards: Math.max(selectorCards, textCards),
     selectorCards: selectorCards,
@@ -64,7 +87,9 @@
     button_selector: buttonSelector,
     button_by_text: byText,
     buttonCandidates: buttonCandidates,
-    tooltip: !!document.querySelector(TOOLTIP_SELECTORS.join(',')),
+    clickSelector: btn ? '[data-bossagent-exchange="1"]' : null,
+    tooltip: !!scope.querySelector(TOOLTIP_SELECTORS.join(',')),
     messageItems: items.length,
+    scopeSelector: scopeSelector,
   };
 })();

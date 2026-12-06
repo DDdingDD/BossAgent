@@ -353,6 +353,10 @@
       "VERIFY_PAGE": "BOSS requires a security check: complete it in the browser, then reset the breaker on the Settings page",
       "COOKIE_EXPIRED": "Login state expired: log in again"
     },
+    "focus": {
+      "label": "Show in browser",
+      "title": "Bring this project's Chrome chat tab to the front (switches the window only, clicks nothing)"
+    },
     "banner": {
       "inFlight": "In progress: {{target}} · {{action}} ({{channel}})",
       "supervise": "Watch the browser window; after the attempt point the system never retries automatically or switches channels.",

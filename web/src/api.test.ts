@@ -94,3 +94,32 @@ describe('api.dev.pageProbe', () => {
     expect(calls[0].url).toBe('/api/dev/page-probe');
   });
 });
+
+describe('api.browser.focus', () => {
+  it('posts with the project scope in the query and no body', async () => {
+    const calls = stubFetch(200, { ok: true, data: { created: false, url: 'https://www.zhipin.com/web/geek/chat' } });
+
+    const focused = await api.browser.focus(3);
+
+    expect(focused).toEqual({ created: false, url: 'https://www.zhipin.com/web/geek/chat' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('/api/browser/focus?project_id=3');
+    expect(calls[0].init.method).toBe('POST');
+    expect(calls[0].init.body).toBeUndefined();
+  });
+
+  it('maps a busy browser to an ApiError with the holder details', async () => {
+    stubFetch(409, {
+      ok: false,
+      code: 'BROWSER_BUSY',
+      message: '浏览器正被「采集岗位」（任务 #9）占用，请等待其结束后重试',
+      details: { holder: { kind: 'collection', task_id: 9 } },
+    });
+
+    const error = await api.browser.focus(undefined).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('BROWSER_BUSY');
+    expect((error as ApiError).details).toEqual({ holder: { kind: 'collection', task_id: 9 } });
+  });
+});

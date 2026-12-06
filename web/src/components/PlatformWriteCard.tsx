@@ -2,10 +2,11 @@
 // 与普通确认卡片的差别：目标必须是单个岗位（公司 · 职位 + 平台岗位标识是否对齐）、通道可见、明示「这将真实发送到 BOSS」；
 // send_message 的全文可编辑——「编辑并重新预览」用新文本重新预览，服务端把本票据置 rejected(superseded) 并出新票；
 // 界面发起的票据批准后由界面直接执行（ADR-015），Agent 发起的批准后仍是通知 Agent 重放。执行结论在顶部横幅显示。
+// 页面通道的票据另带「在浏览器中查看」（M4b）：批准前把方向专属 Chrome 的聊天页切到前台；切换期间其余按钮暂不可点。
 
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, LoaderCircle, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { Check, ExternalLink, LoaderCircle, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import {
   MAX_MESSAGE_CHARS,
   TONE_BADGE,
@@ -14,6 +15,7 @@ import {
   channelLabelKey,
   charCount,
   parseWriteTarget,
+  runsInBrowser,
   ticketChannel,
   ticketText,
   validateOutgoing,
@@ -37,9 +39,11 @@ export interface PlatformWriteCardProps {
   onRetry: (ticket: Ticket) => void;
   /** 「编辑并重新预览」（仅 send_message）：服务端作废本票据并出新票，新票据仍需批准。 */
   onRepreview?: (ticket: Ticket, text: string) => Promise<void>;
+  /** 「在浏览器中查看」（仅页面通道）：把方向专属 Chrome 的聊天页标签带到前台；失败只提示。 */
+  onFocusBrowser?: () => Promise<void>;
 }
 
-export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, onReject, onRetry, onRepreview }: PlatformWriteCardProps) {
+export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, onReject, onRetry, onRepreview, onFocusBrowser }: PlatformWriteCardProps) {
   const { t } = useTranslation();
   const remaining = useRemainingSeconds(ticket.expires_at);
   const expired = ticket.status === 'expired' || remaining === 0;
@@ -52,11 +56,14 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
   // null = 未编辑；换了票据（重新预览出新票）时丢弃草稿与错误
   const [draft, setDraft] = useState<string | null>(null);
   const [repreviewing, setRepreviewing] = useState(false);
+  const [focusing, setFocusing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     setDraft(null);
     setError(null);
   }, [ticket.id]);
+  // 切换窗口期间其余按钮暂不可点：平台写与「切到浏览器窗口」抢的是同一把浏览器锁
+  const actionsDisabled = disabled || focusing;
 
   const text = draft ?? original;
   const validation = editable ? validateOutgoing(text) : null;
@@ -71,6 +78,18 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
       setError(writeErrorText(e, (key, options) => t(key, options)));
     } finally {
       setRepreviewing(false);
+    }
+  };
+  const focusBrowser = async () => {
+    if (!onFocusBrowser || focusing) return;
+    setFocusing(true);
+    setError(null);
+    try {
+      await onFocusBrowser();
+    } catch (e) {
+      setError(writeErrorText(e, (key, options) => t(key, options)));
+    } finally {
+      setFocusing(false);
     }
   };
 
@@ -107,7 +126,7 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
                   {validation?.ok ? t('write.card.chars', { n: charCount(text), max: MAX_MESSAGE_CHARS }) : t(`write.validate.${validation?.issue ?? 'empty'}`, { max: MAX_MESSAGE_CHARS })}
                 </span>
                 {onRepreview ? (
-                  <button type="button" disabled={disabled || repreviewing || !dirty} onClick={() => void repreview()} className={BUTTON}>
+                  <button type="button" disabled={actionsDisabled || repreviewing || !dirty} onClick={() => void repreview()} className={BUTTON}>
                     {repreviewing ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Pencil className="h-3.5 w-3.5" />}
                     {t('write.card.repreview')}
                   </button>
@@ -140,20 +159,26 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
       <div className="mt-3 flex gap-2">
         {pending ? (
           <>
-            <button type="button" disabled={disabled} onClick={() => onApprove(ticket)} className={PRIMARY}>
+            <button type="button" disabled={actionsDisabled} onClick={() => onApprove(ticket)} className={PRIMARY}>
               {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
               {t(origin === 'ui' ? 'write.card.approveSend' : 'write.card.approve')}
             </button>
-            <button type="button" disabled={disabled} onClick={() => onReject(ticket)} className={BUTTON}>
+            <button type="button" disabled={actionsDisabled} onClick={() => onReject(ticket)} className={BUTTON}>
               <X className="h-3.5 w-3.5" />
               {t('chat.confirmReject')}
             </button>
           </>
         ) : null}
         {retryable ? (
-          <button type="button" disabled={disabled} onClick={() => onRetry(ticket)} className={BUTTON}>
+          <button type="button" disabled={actionsDisabled} onClick={() => onRetry(ticket)} className={BUTTON}>
             {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             {t(origin === 'ui' ? 'write.card.retryExecute' : 'chat.confirmRetry')}
+          </button>
+        ) : null}
+        {onFocusBrowser && runsInBrowser(channel) && (pending || retryable) ? (
+          <button type="button" disabled={actionsDisabled} onClick={() => void focusBrowser()} className={BUTTON} title={t('write.focus.title')}>
+            {focusing ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
+            {t('write.focus.label')}
           </button>
         ) : null}
       </div>

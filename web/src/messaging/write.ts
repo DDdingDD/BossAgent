@@ -78,6 +78,11 @@ export function isAttemptInFlight(status: AttemptStatus | null | undefined): boo
   return status === 'reserved' || status === 'attempted';
 }
 
+/** 这条平台写是否在可见浏览器里执行（页面通道）：卡片与「正在执行」横幅据此显示「在浏览器中查看」。 */
+export function runsInBrowser(channel: string | null | undefined): boolean {
+  return channel === 'page';
+}
+
 /** 「公司 · 职位」（岗位已删除时标题是占位文案，此时不拼公司）。 */
 export function attemptTarget(attempt: Pick<WriteAttemptView, 'company' | 'job_title'>): string {
   return attempt.company ? `${attempt.company} · ${attempt.job_title}` : attempt.job_title;

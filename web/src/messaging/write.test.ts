@@ -24,6 +24,7 @@ import {
   outcomeLabelKey,
   outcomeTone,
   parseWriteTarget,
+  runsInBrowser,
   ticketChannel,
   ticketText,
   uiWriteArgsFromTicket,
@@ -120,6 +121,14 @@ describe('attempt presentation helpers', () => {
     expect(openBreakerScopes({ send: closed, page_write: closed })).toEqual([]);
     expect(openBreakerScopes({ send: { open: true, reason: 'x', tripped_at: null }, page_write: closed })).toEqual(['send']);
     expect(openBreakerScopes({ send: closed, page_write: { open: true, reason: 'y', tripped_at: null } })).toEqual(['page_write']);
+  });
+
+  it('offers the browser view only for writes that run in the visible browser', () => {
+    expect(runsInBrowser('page')).toBe(true);
+    // MQTT 通道不经过浏览器，没有窗口可看
+    expect(runsInBrowser('mqtt')).toBe(false);
+    expect(runsInBrowser(null)).toBe(false);
+    expect(runsInBrowser(undefined)).toBe(false);
   });
 });
 

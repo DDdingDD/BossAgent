@@ -1,4 +1,4 @@
-//! 全局浏览器互斥锁（ARCH §4.4 规则 4、§8.3；ADR-007 / ADR-023）：登录、采集、页面写预览与执行
+//! 全局浏览器互斥锁（ARCH §4.4 规则 4、§8.3；ADR-007 / ADR-023）：登录、采集、页面写预览与执行、「在浏览器中查看」
 //! **全部**使用非阻塞 `try_acquire`，忙即 409 `BROWSER_BUSY`，不存在等待式获取路径。
 //!
 //! 锁在任务启动请求路径上同步获取，得到的 [`LockGuard`] 随后移入任务体（队列结构不存锁）；守卫 drop 时释放、
@@ -24,6 +24,8 @@ pub enum LockKind {
     Collection,
     PageWrite,
     PageWritePreview,
+    /// 「在浏览器中查看」：把方向专属 Chrome 的标签带到前台（只切换窗口，不触碰页面）。
+    Focus,
     /// 删除方向期间持有，防止任务/页面写在检查后又进入工作区。
     ProjectDelete,
 }
@@ -35,6 +37,7 @@ impl LockKind {
             Self::Collection => "collection",
             Self::PageWrite => "page_write",
             Self::PageWritePreview => "page_write_preview",
+            Self::Focus => "focus",
             Self::ProjectDelete => "project_delete",
         }
     }
@@ -46,6 +49,7 @@ impl LockKind {
             Self::Collection => "采集岗位",
             Self::PageWrite => "页面操作",
             Self::PageWritePreview => "页面操作预览",
+            Self::Focus => "切到浏览器窗口",
             Self::ProjectDelete => "删除求职方向",
         }
     }
@@ -55,7 +59,7 @@ impl LockKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Owner {
     pub kind: LockKind,
-    /// 登录 / 采集任务带任务 id；页面写为 `None`。
+    /// 登录 / 采集任务带任务 id；页面写与「在浏览器中查看」为 `None`。
     pub task_id: Option<i64>,
     pub project_id: i64,
     /// 获取时刻（ISO 8601）。
@@ -65,7 +69,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    /// `lease_secs = None` 表示不带租约（采集 / 页面写）。
+    /// `lease_secs = None` 表示不带租约（采集 / 页面写 / 切到浏览器窗口）。
     pub fn new(kind: LockKind, project_id: i64, task_id: Option<i64>, lease_secs: Option<i64>) -> Self {
         Self {
             kind,
@@ -198,7 +202,14 @@ mod tests {
         assert_eq!(lock.holder().as_ref().map(|h| h.task_id), Some(Some(7)));
 
         // 采集 / 另一个登录 / 页面写预览一律 409，details.holder 为持有者
-        for kind in [LockKind::Collection, LockKind::Login, LockKind::PageWrite, LockKind::PageWritePreview, LockKind::ProjectDelete] {
+        for kind in [
+            LockKind::Collection,
+            LockKind::Login,
+            LockKind::PageWrite,
+            LockKind::PageWritePreview,
+            LockKind::Focus,
+            LockKind::ProjectDelete,
+        ] {
             let err = lock.try_acquire(Owner::new(kind, 4, Some(9), None), &bus).unwrap_err();
             assert_eq!(err.code, ErrorCode::BrowserBusy);
             assert_eq!(err.details["holder"]["kind"], json!("login"));
@@ -261,7 +272,7 @@ mod tests {
 
     #[test]
     fn kinds_serialize_snake_case_and_have_labels() {
-        for kind in [LockKind::Login, LockKind::Collection, LockKind::PageWrite, LockKind::PageWritePreview] {
+        for kind in [LockKind::Login, LockKind::Collection, LockKind::PageWrite, LockKind::PageWritePreview, LockKind::Focus] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
             assert!(!kind.label().is_empty());
         }

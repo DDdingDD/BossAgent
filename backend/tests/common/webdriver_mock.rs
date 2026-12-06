@@ -258,6 +258,9 @@ fn default_value(shared: &Shared, name: &str, args: &[Value]) -> Value {
             "present": false, "selector": null, "candidates": { ".dialog-wrap": 0, ".dialog-container": 0, "[role=\"dialog\"]": 0 },
         }),
         "type_and_send_chat" => json!({ "sent": true }),
+        "detect_exchange_confirm" => json!({
+            "present": false, "selector": null, "candidates": { ".exchange-tooltip": 0, ".dialog-wrap": 0, "[role=\"dialog\"]": 0 },
+        }),
         "open_chat_page" => {
             // 会话列表项按 boss_job_id 命中；mark = true 时脚本给命中项打标记并返回定位选择器
             let mark = args.get(5).and_then(Value::as_bool).unwrap_or(false);
@@ -276,7 +279,8 @@ fn default_value(shared: &Shared, name: &str, args: &[Value]) -> Value {
         "read_exchange_state" => json!({
             "cards": 0, "selectorCards": 0, "textCards": 0, "cardCandidates": { ".exchange-card": 0 },
             "button_present": true, "button_enabled": true, "button_text": "换微信", "button_selector": ".btn-wechat",
-            "button_by_text": true, "buttonCandidates": { ".btn-wechat": 1 }, "tooltip": "", "messageItems": 20,
+            "button_by_text": false, "buttonCandidates": { ".btn-wechat": 1 },
+            "clickSelector": "[data-bossagent-exchange=\"1\"]", "tooltip": false, "messageItems": 20, "scopeSelector": ".chat-conversation",
         }),
         "read_last_outgoing" => json!({
             "found": true, "text": "您好，我对这个职位很感兴趣，方便聊聊吗", "marker": "", "count": 1,

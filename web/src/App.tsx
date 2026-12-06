@@ -160,6 +160,10 @@ export function App() {
   const registerUiWrite = useCallback((ticketId: string, args: UiWriteArgs) => setUiWriteTickets((prev) => ({ ...prev, [ticketId]: args })), []);
   const [writeOutcome, setWriteOutcome] = useState<WriteOutcome | null>(null);
   const showTickets = useCallback(() => setPage('chat'), []);
+  // 「在浏览器中查看」（M4b）：把当前方向专属 Chrome 的聊天页标签带到前台；失败在触发它的卡片 / 横幅上提示
+  const focusBrowser = useCallback(async () => {
+    await api.browser.focus(projects.projectId ?? undefined);
+  }, [projects.projectId]);
   // 票据终结（consumed / rejected / expired）后不再需要执行参数
   const confirmations = stream.confirmations;
   useEffect(() => {
@@ -317,7 +321,13 @@ export function App() {
             </button>
           </div>
         ) : null}
-        <PlatformWriteBanners tasks={tasks} outcome={writeOutcome} onDismissOutcome={() => setWriteOutcome(null)} onOpenSettings={() => setPage('settings')} />
+        <PlatformWriteBanners
+          tasks={tasks}
+          outcome={writeOutcome}
+          onDismissOutcome={() => setWriteOutcome(null)}
+          onOpenSettings={() => setPage('settings')}
+          onFocusBrowser={focusBrowser}
+        />
         <div className="min-h-0 flex-1">
           {page === 'chat' ? (
             <Chat
@@ -337,6 +347,7 @@ export function App() {
               uiWriteTickets={uiWriteTickets}
               onRegisterUiWrite={registerUiWrite}
               onWriteOutcome={setWriteOutcome}
+              onFocusBrowser={focusBrowser}
             />
           ) : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}

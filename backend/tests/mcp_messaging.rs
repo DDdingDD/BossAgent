@@ -288,7 +288,7 @@ async fn a_message_binds_its_text_into_the_ticket_and_replays_exactly() {
     assert!(open_tickets(&st, pid).await.is_empty());
     assert_eq!(attempts(&st, pid).await.len(), 1);
 
-    // 换微信只有页面通道：预览参数含 channel = page；按预览参数原样重放（多出的 channel 被 schema 忽略）→ 页面通道尚未接入 → 503，尝试点前 released
+    // 换微信只有页面通道：预览参数含 channel = page；按预览参数原样重放（多出的 channel 被 schema 忽略）→ 本装配没有已登记的 Chrome 实例 → 409，尝试点前 released
     let (is_error, env, _) = call(&client, "exchange_wechat", json!({ "job_id": job_id })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CONFIRMATION_REQUIRED")));
     let view = &env["preview"];
@@ -297,10 +297,10 @@ async fn a_message_binds_its_text_into_the_ticket_and_replays_exactly() {
     let id = env["confirmationId"].as_str().expect("confirmationId").to_owned();
     assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
     let (is_error, env, _) = call(&client, "exchange_wechat", replay_args(&view["params"], &id)).await;
-    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("CHROMEDRIVER_UNAVAILABLE")));
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("LOGIN_REQUIRED")));
     let rows = attempts(&st, pid).await;
     let exchange = rows.iter().find(|r| r.action == "exchange_wechat").expect("exchange attempt");
-    assert_eq!((exchange.status.as_str(), exchange.channel.as_str(), exchange.error_code.as_deref(), exchange.attempt_point.as_deref()), (RELEASED, "page", Some("CHROMEDRIVER_UNAVAILABLE"), None));
+    assert_eq!((exchange.status.as_str(), exchange.channel.as_str(), exchange.error_code.as_deref(), exchange.attempt_point.as_deref()), (RELEASED, "page", Some("LOGIN_REQUIRED"), None));
     assert!(open_tickets(&st, pid).await.is_empty());
     assert_eq!(f.mqtt.records().publishes.len(), 1, "换微信不碰 MQTT");
 

@@ -11,6 +11,7 @@ import type {
   AuditItem,
   BreakerResetResult,
   BreakerScope,
+  BrowserFocusResult,
   CandidateCard,
   CandidatePage,
   ContentBlockInput,
@@ -386,6 +387,12 @@ export const api = {
     /** 票据须已批准：未批准 / 参数不符 409，已消费或过期 410；`attempt.status` 说明点前 released 还是已执行。 */
     execute: (action: WritePathAction, jobId: number, body: WriteExecuteBody, projectId?: number) =>
       request<WriteOutcome>(`/api/jobs/${jobId}/${action}/execute${buildQuery({ project_id: projectId })}`, json(body)),
+  },
+
+  // 「在浏览器中查看」（M4，PRD §3.9 交互细节；ARCH §9.2）：把方向专属 Chrome 的聊天页标签带到前台，不点击、不导航已有标签
+  browser: {
+    /** 登录 / 采集 / 另一次切换占着浏览器 → 409 `BROWSER_BUSY`；没有已登记实例或实例没有响应 → 409 `LOGIN_REQUIRED`；CDP 调用失败 → 502。 */
+    focus: (projectId?: number) => request<BrowserFocusResult>(`/api/browser/focus${buildQuery({ project_id: projectId })}`, { method: 'POST' }),
   },
 
   /** 平台写尝试（M4）：`status` 缺省为全部；最近的在前，最多 50 条。 */

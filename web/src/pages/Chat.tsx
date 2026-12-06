@@ -2,7 +2,8 @@
 // 固定岗位（F-04-08）：输入框上方的固定条；发送时在消息末尾追加岗位引用行并传 pinned_job_id（chat/pinned.ts），
 // 服务端校验岗位属于 Agent 当前方向，404 时提示并取消固定。
 // 平台写票据（M4，ADR-015）：界面发起的（岗位抽屉 / 卡片「编辑并重新预览」）批准后由界面直接 execute 并重传同一参数，
-// 结论交给顶部横幅；Agent 发起的批准后仍是通知 Agent 重放。卡片上的「编辑并重新预览」= 用新文本再走 REST 预览。
+// 结论交给顶部横幅；Agent 发起的批准后仍是通知 Agent 重放。卡片上的「编辑并重新预览」= 用新文本再走 REST 预览；
+// 「在浏览器中查看」（M4b）= `POST /api/browser/focus`，处理函数由 App 提供（顶部横幅共用）。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -46,6 +47,8 @@ interface ChatProps {
   onRegisterUiWrite: (ticketId: string, args: UiWriteArgs) => void;
   /** 界面执行的平台写结论 → 顶部横幅。 */
   onWriteOutcome: (outcome: WriteOutcome) => void;
+  /** 「在浏览器中查看」：把当前方向专属 Chrome 的聊天页标签带到前台（服务端判浏览器忙 / 登录态）。 */
+  onFocusBrowser: () => Promise<void>;
 }
 
 export function Chat({
@@ -65,6 +68,7 @@ export function Chat({
   uiWriteTickets,
   onRegisterUiWrite,
   onWriteOutcome,
+  onFocusBrowser,
 }: ChatProps) {
   const { t } = useTranslation();
   const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
@@ -330,6 +334,7 @@ export function Chat({
               onRetry={retryApproved}
               writeOrigin={isUiWrite(ticket) ? 'ui' : 'agent'}
               onRepreview={repreview}
+              onFocusBrowser={onFocusBrowser}
             />
           ))}
         </div>

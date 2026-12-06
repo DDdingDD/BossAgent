@@ -1,4 +1,4 @@
-//! 平台写执行（ARCH §10.2 步骤 L6–L8、§10.7、§11.6）：REST 与 MCP 共用的唯一实现 [`execute`]，在 [`PlatformWriteExecutor`]
+//! 平台写执行（ARCH §10.2 步骤 L6–L8、§7.14、§10.7、§11.6）：REST 与 MCP 共用的唯一实现 [`execute`]，在 [`PlatformWriteExecutor`]
 //! 的串行锁内完成「消费票据 → 终检 → 点前同步 → T1 预占 → 通道准备 → T2 尝试点 → 平台 I/O → 权威核验 → T3 终态」。
 //!
 //! 尝试点之后永不重试、不换通道、不释放预占；`rejected` 只来自 PUBLISH / 点击本身的明确平台响应（→ 熔断主 scope）；
@@ -19,6 +19,7 @@ use super::preview::already_outcome;
 use super::{check_account, check_breaker, ensure_open, throttle_refusal, trip_breaker};
 use crate::browser::page::{Clicked, Dialog};
 use crate::browser::webdriver::Session;
+use crate::browser::wechat::{self, CardWait};
 use crate::browser::{greet, message, page};
 use crate::browser_lock::{LockKind, Owner};
 use crate::conversations::{self, cookie_header, require_job, ConversationDetail, HISTORY_LIMIT};
@@ -31,7 +32,8 @@ use crate::storage::repos::attempts::{
     RESULT_ALREADY_SENT, RESULT_REJECTED, RESULT_UNVERIFIED, RESULT_VERIFIED,
 };
 use crate::storage::repos::conversations::{
-    ChatMessageRepo, ConversationRepo, ConversationRow, MESSAGE_VERIFIED, OUTGOING, REJECTED, UNVERIFIED,
+    ChatMessageRepo, ConversationRepo, ConversationRow, MESSAGE_VERIFIED, OUTGOING, REJECTED, UNVERIFIED, WECHAT_ALREADY_EXCHANGED,
+    WECHAT_EXCHANGE_VERIFIED, WECHAT_FAILED,
 };
 use crate::storage::repos::jobs::JobRow;
 use crate::util::{iso_at, now_iso, sha256_hex};
@@ -96,11 +98,13 @@ pub struct WriteLimits {
     pub executor_wait: Duration,
     /// 发送后核验节奏。
     pub verify: VerifyPlan,
+    /// 点「换微信」后等交换卡片出现的上限（生产 [`wechat::CARD_LIMIT`]，测试可缩短）。
+    pub exchange_wait: Duration,
 }
 
 impl Default for WriteLimits {
     fn default() -> Self {
-        Self { executor_wait: EXECUTOR_WAIT, verify: VerifyPlan::default() }
+        Self { executor_wait: EXECUTOR_WAIT, verify: VerifyPlan::default(), exchange_wait: wechat::CARD_LIMIT }
     }
 }
 
@@ -199,10 +203,12 @@ async fn run_locked(
     let (bucket, cookie) = cookie_header(state, project_id)?;
     let user = check_account(state, &cookie, args.action.main_scope()).await?;
     state.executor.set_active(Some(WriteAttemptView::placeholder(&job, args, &now_iso())));
-    // 点前同步与目标达成检查（不开尝试行）
+    // 点前同步与目标达成检查（不开尝试行）：消息与换微信都要求平台上已有会话（换微信只能在已有会话里点）
     let conversation_id = match args.action {
-        WriteAction::SendMessage => Some(ensure_conversation(state, project_id, job.id).await?.id),
-        _ => state.db.with_conn(move |c| ConversationRepo::by_job(c, project_id, job.id)).await?.map(|row| row.id),
+        WriteAction::SendMessage | WriteAction::ExchangeWechat => Some(ensure_conversation(state, project_id, job.id).await?.id),
+        WriteAction::SendGreeting => {
+            state.db.with_conn(move |c| ConversationRepo::by_job(c, project_id, job.id)).await?.map(|row| row.id)
+        }
     };
     let ctx = Context { project_id, job, caller, user, bucket, cookie, conversation_id };
     if let Some(outcome) = already_outcome(state, project_id, &ctx.job, args, conversation_id).await? {
@@ -274,7 +280,7 @@ async fn reserve<'a>(state: &AppState, ctx: Context<'a>, args: &'a WriteArgs, ti
     Ok(Run { ctx, args, row, reservation, text_hash })
 }
 
-/// 页面通道（ARCH §7.11 / §7.12、§9.7、§11.6）：浏览器锁（忙 → `released + BROWSER_BUSY`）→ 附加已登记的 Chrome →
+/// 页面通道（ARCH §7.11 / §7.12 / §7.14、§9.7、§11.6）：浏览器锁（忙 → `released + BROWSER_BUSY`）→ 附加已登记的 Chrome →
 /// 页面步骤与身份探针 → T2 → 真实点击 → 权威核验。会话失效（`invalid session id`）只在尝试点之前重建一次。
 async fn page_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, AppError> {
     let guard = match state.browser_lock.try_acquire(Owner::new(LockKind::PageWrite, run.ctx.project_id, None, None), &state.task_events) {
@@ -288,11 +294,6 @@ async fn page_channel(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, A
 
 /// 持浏览器锁期间的页面流程。
 async fn page_locked(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, AppError> {
-    // 换微信的页面流程在 M4b 接入；在此之前仍在尝试点之前 released
-    if run.args.action == WriteAction::ExchangeWechat {
-        let err = AppError::new(ErrorCode::ChromedriverUnavailable, "换微信的页面流程尚未接入");
-        return release(state, run, err, json!({ "reason": "exchange_not_available" })).await;
-    }
     let mut session = match page::attach(state, run.ctx.project_id).await {
         Ok(session) => session,
         Err(e) => {
@@ -323,8 +324,13 @@ async fn page_locked(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, Ap
             return page_failure(state, run, e).await;
         }
     };
-    if let Prepared::AlreadyGreeted = prepared {
-        let result = already_greeted_on_page(state, run).await;
+    // 页面已判定目标达成：没有平台写入，不越过尝试点
+    let settled_early = match &prepared {
+        Prepared::AlreadyGreeted => Some(already_greeted_on_page(state, run).await),
+        Prepared::AlreadyExchanged { cards } => Some(already_exchanged_on_page(state, run, *cards).await),
+        Prepared::Greeting { .. } | Prepared::Message { .. } | Prepared::Exchange { .. } => None,
+    };
+    if let Some(result) = settled_early {
         session.close().await;
         return result;
     }
@@ -344,22 +350,82 @@ async fn page_locked(state: &AppState, run: &Run<'_>) -> Result<WriteOutcome, Ap
     let view = WriteAttemptView::of(&row, Some(&run.ctx.job));
     publish_attempt(state, &view);
     state.executor.set_active(Some(view.to_value()));
-    let clicked = match &prepared {
-        Prepared::Greeting { target } => greet::send(&session, target).await,
+    // 尝试点之后的动作。换微信要在这个会话里等交换卡片出现，所以会话保持到动作结束才关（§7.14）
+    let sent = match &prepared {
+        Prepared::Greeting { target } => Sent::Clicked(greet::send(&session, target).await),
         Prepared::Message { send_selector } => {
-            message::send(&session, run.args.effective_text().unwrap_or_default(), send_selector.as_deref()).await
+            Sent::Clicked(message::send(&session, run.args.effective_text().unwrap_or_default(), send_selector.as_deref()).await)
         }
-        Prepared::AlreadyGreeted => return Err(AppError::internal("页面已判定招呼过，不应越过尝试点")),
+        Prepared::Exchange { target, cards } => {
+            Sent::Exchanged(exchange_after_click(&session, target, *cards, state.executor.limits().exchange_wait).await)
+        }
+        Prepared::AlreadyGreeted | Prepared::AlreadyExchanged { .. } => {
+            return Err(AppError::internal("页面已判定目标已达成，不应越过尝试点"))
+        }
     };
     session.close().await;
-    match clicked {
-        Ok(Clicked::VerifyPage { url }) => {
-            rejected(state, run, json!({ "reason": "verify_page", "url": url }), "verify_page", "点击后进入安全验证页", &[Scope::PageWrite]).await
+    match sent {
+        Sent::Clicked(Ok(Clicked::VerifyPage { url })) | Sent::Exchanged(Ok(Exchanged::VerifyPage { url })) => {
+            verify_page_rejected(state, run, url).await
         }
-        Ok(Clicked::Done { fallback, dialog }) => verify_page_write(state, run, fallback, dialog).await,
-        Ok(Clicked::NotPerformed { reason }) => unverified(state, run, json!({ "click": "not_performed", "reason": reason })).await,
-        Err(e) => unverified(state, run, json!({ "click": "failed", "error": e.code.as_str() })).await,
+        Sent::Clicked(Ok(Clicked::Done { fallback, dialog })) => verify_page_write(state, run, fallback, dialog).await,
+        Sent::Clicked(Ok(Clicked::NotPerformed { reason })) | Sent::Exchanged(Ok(Exchanged::NotPerformed { reason })) => {
+            unverified(state, run, json!({ "click": "not_performed", "reason": reason })).await
+        }
+        Sent::Clicked(Err(e)) | Sent::Exchanged(Err(e)) => {
+            unverified(state, run, json!({ "click": "failed", "error": e.code.as_str() })).await
+        }
+        Sent::Exchanged(Ok(Exchanged::Waited { before, extra, wait })) => match wait {
+            Ok(CardWait::VerifyPage { url }) => verify_page_rejected(state, run, url).await,
+            Ok(CardWait::Increased(after)) => exchange_verified(state, run, before, after, &extra).await,
+            Ok(CardWait::NotIncreased(after)) => {
+                unverified(
+                    state,
+                    run,
+                    with_extra(json!({ "verify": "exchange_cards_not_increased", "before": before, "after": after }), &extra),
+                )
+                .await
+            }
+            // 点击已经发出，等卡片期间页面 / WebDriver 读不到状态：只能判未核验
+            Err(code) => unverified(state, run, with_extra(json!({ "verify": "exchange_state_failed", "error": code.as_str() }), &extra)).await,
+        },
     }
+}
+
+/// 尝试点之后的动作结果（会话关闭之前）。
+enum Sent {
+    /// 招呼点击 / 消息发送：随后经平台接口权威核验。
+    Clicked(Result<Clicked, AppError>),
+    /// 换微信：点击并等完交换卡片。
+    Exchanged(Result<Exchanged, AppError>),
+}
+
+/// 换微信点击之后的结论（会话关闭之前）。
+enum Exchanged {
+    VerifyPage { url: String },
+    NotPerformed { reason: String },
+    /// 点击已发出并等完了卡片：`wait` 是等待结果（`Err` = 等待期间读不到页面状态），`extra` 是点击诊断（回退 / 弹层）。
+    Waited { before: u64, extra: Value, wait: Result<CardWait, ErrorCode> },
+}
+
+/// 尝试点之后（会话保持打开）：Actions 点「换微信」（弹出确认弹层时只点其中标出的「确定」）→ 等交换卡片数超过点击前
+/// （≤ `wait`）。点击发出之后的任何失败（含等待期间读不到状态）都折进 [`Exchanged::Waited`]，由调用方判 `unverified`；
+/// 这里只可能因 [`wechat::send`] 自身的错误返回 `Err`。
+async fn exchange_after_click(session: &Session, target: &Value, before: u64, wait: Duration) -> Result<Exchanged, AppError> {
+    match wechat::send(session, target).await? {
+        Clicked::VerifyPage { url } => Ok(Exchanged::VerifyPage { url }),
+        Clicked::NotPerformed { reason } => Ok(Exchanged::NotPerformed { reason }),
+        Clicked::Done { fallback, dialog } => {
+            let extra = Clicked::Done { fallback, dialog }.detail();
+            let wait = wechat::wait_cards(session, before, wait).await.map_err(|e| e.code);
+            Ok(Exchanged::Waited { before, extra, wait })
+        }
+    }
+}
+
+/// 点击之后落在安全验证页（招呼 / 消息 / 换微信）：按平台拒绝处理，熔断 `page_write`（另加主 scope）。
+async fn verify_page_rejected(state: &AppState, run: &Run<'_>, url: String) -> Result<WriteOutcome, AppError> {
+    rejected(state, run, json!({ "reason": "verify_page", "url": url }), "verify_page", "点击后进入安全验证页", &[Scope::PageWrite]).await
 }
 
 /// 尝试点之前页面准备完毕的形态。
@@ -370,10 +436,14 @@ enum Prepared {
     Greeting { target: Value },
     /// 输入框与发送按钮就绪：`send_selector` 传给写脚本。
     Message { send_selector: Option<String> },
+    /// 会话里已有交换卡片：已换过。
+    AlreadyExchanged { cards: u64 },
+    /// 「换微信」可以点击：`target` 是打在命中元素上的定位参数，`cards` 是点击前的交换卡片数。
+    Exchange { target: Value, cards: u64 },
 }
 
 /// 尝试点之前的页面步骤（ARCH §10.2 步骤 6 的顺序）：导航 → 页面守卫 → 身份探针（不一致时零点击）→ 定位与点击 →
-/// 按钮 / 输入框状态。错误里 `details.reason = invalid_session_id` 的由调用方重建会话后再来一次。
+/// 按钮 / 输入框状态 / 交换卡片数。错误里 `details.reason = invalid_session_id` 的由调用方重建会话后再来一次。
 async fn prepare_page(state: &AppState, session: &Session, run: &Run<'_>) -> Result<Prepared, AppError> {
     match run.args.action {
         WriteAction::SendGreeting => {
@@ -391,7 +461,14 @@ async fn prepare_page(state: &AppState, session: &Session, run: &Run<'_>) -> Res
             let input = message::before(session, &run.ctx.job).await?;
             Ok(Prepared::Message { send_selector: input.send_selector })
         }
-        WriteAction::ExchangeWechat => Err(AppError::internal("换微信不走这条页面流程")),
+        WriteAction::ExchangeWechat => {
+            wechat::open(session).await?;
+            check_page_identity(state, session).await?;
+            Ok(match wechat::before(session, &run.ctx.job).await? {
+                wechat::Exchange::AlreadyExchanged { cards } => Prepared::AlreadyExchanged { cards },
+                wechat::Exchange::Ready { target, cards } => Prepared::Exchange { target, cards },
+            })
+        }
     }
 }
 
@@ -421,6 +498,42 @@ async fn already_greeted_on_page(state: &AppState, run: &Run<'_>) -> Result<Writ
     complete(state, run, settled, OutcomeStatus::AlreadyGreeted, vec!["该岗位已建立会话（页面上已是「继续沟通 / 已沟通」），未重复发送".to_owned()]).await
 }
 
+/// 会话里已有交换卡片（AC-10-24）：没有点击，尝试行 `released + already_exchanged`，会话行记 `already_exchanged`。
+async fn already_exchanged_on_page(state: &AppState, run: &Run<'_>, cards: u64) -> Result<WriteOutcome, AppError> {
+    let settled = settle(
+        state,
+        run,
+        Settle {
+            status: RELEASED,
+            result: Some(RESULT_ALREADY_EXCHANGED),
+            error_code: None,
+            detail: json!({ "reason": "exchange_cards_present", "cards": cards }),
+            message: None,
+            mark: Mark::Exchange { state: WECHAT_ALREADY_EXCHANGED },
+        },
+    )
+    .await?;
+    complete(state, run, settled, OutcomeStatus::AlreadyExchanged, vec!["该会话里已经有交换微信卡片，未重复点击「换微信」".to_owned()]).await
+}
+
+/// 换微信核验通过：交换卡片数超过点击前（页面上的权威结果），会话行记 `exchange_verified`。
+async fn exchange_verified(state: &AppState, run: &Run<'_>, before: u64, after: u64, extra: &Value) -> Result<WriteOutcome, AppError> {
+    let settled = settle(
+        state,
+        run,
+        Settle {
+            status: COMPLETED,
+            result: Some(RESULT_VERIFIED),
+            error_code: None,
+            detail: with_extra(json!({ "verify": "exchange_cards", "before": before, "after": after }), extra),
+            message: None,
+            mark: Mark::Exchange { state: WECHAT_EXCHANGE_VERIFIED },
+        },
+    )
+    .await?;
+    complete(state, run, settled, OutcomeStatus::ExchangeVerified, vec![]).await
+}
+
 /// 点击已发出之后：招呼以好友列表核验；消息先在好友列表里定位收件人，再以平台历史精确核验。点击诊断并入尝试行详情。
 async fn verify_page_write(state: &AppState, run: &Run<'_>, fallback: bool, dialog: Dialog) -> Result<WriteOutcome, AppError> {
     let extra = Clicked::Done { fallback, dialog }.detail();
@@ -437,7 +550,7 @@ async fn verify_page_write(state: &AppState, run: &Run<'_>, fallback: bool, dial
             let text = run.args.effective_text().unwrap_or_default();
             verify_message(state, run, &run.ctx.cookie, friend.uid, &friend.encrypt_boss_id, text, &extra).await
         }
-        WriteAction::ExchangeWechat => Err(AppError::internal("换微信不走这条页面流程")),
+        WriteAction::ExchangeWechat => Err(AppError::internal("换微信以页面卡片数核验，不走平台接口核验")),
     }
 }
 
@@ -460,7 +573,8 @@ fn with_extra(mut detail: Value, extra: &Value) -> Value {
 }
 
 /// 尝试点之前的页面失败：验证页 → 熔断 `page_write`（招呼 / 消息另加 `send`）；明确身份不一致 → 熔断主 scope；
-/// 其余（登录页 / 没有已登记实例 / ChromeDriver 不可用 / 节点未找到 / 按钮不可用）不熔断。一律 `released`。
+/// 其余（登录页 / 没有已登记实例 / ChromeDriver 不可用 / 节点未找到 / 按钮不可用）不熔断。一律 `released`；
+/// 「换微信」按钮不可用时会话行另记 `failed`（ARCH §14.2：换微信的终态都落 `wechat_exchange_state`）。
 async fn page_failure(state: &AppState, run: &Run<'_>, err: AppError) -> Result<WriteOutcome, AppError> {
     let (scopes, reason) = match err.code {
         ErrorCode::VerifyPage => (page_verify_scopes(run.args.action), "verify_page"),
@@ -473,7 +587,11 @@ async fn page_failure(state: &AppState, run: &Run<'_>, err: AppError) -> Result<
         }
     }
     let detail = error_detail(&err, "page_step_failed");
-    release(state, run, err, detail).await
+    let mark = match (run.args.action, err.code) {
+        (WriteAction::ExchangeWechat, ErrorCode::ActionDisabled) => Mark::Exchange { state: WECHAT_FAILED },
+        _ => Mark::None,
+    };
+    release_with(state, run, err, detail, mark).await
 }
 
 /// 页面落在验证页时要熔断的 scope（§11.6：招呼 / 消息 `page_write + send`，换微信只有 `page_write`）。
@@ -630,7 +748,11 @@ async fn rejected(
             error_code: Some(ErrorCode::PlatformRejected.as_str()),
             detail: detail.clone(),
             message: Some((REJECTED, None)),
-            mark: Mark::None,
+            // 换微信没有平台接口可查：会话行记 failed（平台拒绝归 failed）
+            mark: match run.args.action {
+                WriteAction::ExchangeWechat => Mark::Exchange { state: WECHAT_FAILED },
+                _ => Mark::None,
+            },
         },
     )
     .await?;
@@ -657,12 +779,11 @@ async fn rejected(
 /// 点后无法判定：`needs_manual_review + unverified`，不熔断、不重发。
 async fn unverified(state: &AppState, run: &Run<'_>, detail: Value) -> Result<WriteOutcome, AppError> {
     let message = (run.args.action == WriteAction::SendMessage).then_some((UNVERIFIED, None));
-    let settled = settle(
-        state,
-        run,
-        Settle { status: NEEDS_REVIEW, result: Some(RESULT_UNVERIFIED), error_code: None, detail, message, mark: Mark::None },
-    )
-    .await?;
+    let mark = match run.args.action {
+        WriteAction::ExchangeWechat => Mark::Exchange { state: UNVERIFIED },
+        _ => Mark::None,
+    };
+    let settled = settle(state, run, Settle { status: NEEDS_REVIEW, result: Some(RESULT_UNVERIFIED), error_code: None, detail, message, mark }).await?;
     complete(state, run, settled, OutcomeStatus::Unverified, vec![WARNING_UNVERIFIED.to_owned(), WARNING_REVIEW.to_owned()]).await
 }
 
@@ -777,6 +898,8 @@ enum Mark<'a> {
     Greeting { friend: Option<&'a Friend> },
     /// 最近一条消息为本人外发。
     Message,
+    /// 会话行的 `wechat_exchange_state` 置为 `state`（须有会话行：换微信只在已有会话里发生）。
+    Exchange { state: &'static str },
 }
 
 struct Settled {
@@ -797,6 +920,10 @@ async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<S
         None => (None, None),
     };
     let (is_greeting, is_message) = (matches!(mark, Mark::Greeting { .. }), matches!(mark, Mark::Message));
+    let wechat_state = match mark {
+        Mark::Exchange { state } => Some(state),
+        _ => None,
+    };
     let friend = match &mark {
         Mark::Greeting { friend } => friend.cloned(),
         _ => None,
@@ -831,6 +958,10 @@ async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<S
             } else if is_message {
                 let Some(id) = conversation_id else { return Err(rusqlite::Error::InvalidQuery) };
                 ConversationRepo::set_last_message(&tx, id, OUTGOING, &at)?;
+                ConversationRepo::get(&tx, project_id, id)?
+            } else if let Some(wechat_state) = wechat_state {
+                let Some(id) = conversation_id else { return Err(rusqlite::Error::InvalidQuery) };
+                ConversationRepo::set_wechat_state(&tx, id, wechat_state, &at)?;
                 ConversationRepo::get(&tx, project_id, id)?
             } else {
                 match conversation_id {
@@ -872,9 +1003,14 @@ async fn announce(state: &AppState, run: &Run<'_>, settled: &Settled) {
 
 /// 尝试点之前失败：`released` + 错误码，把原错误返回给调用方（不重试、不换通道）。
 async fn release(state: &AppState, run: &Run<'_>, err: AppError, detail: Value) -> Result<WriteOutcome, AppError> {
+    release_with(state, run, err, detail, Mark::None).await
+}
+
+/// [`release`]：另按 `mark` 推进会话行（换微信按钮不可用 → `wechat_exchange_state = failed`）。
+async fn release_with(state: &AppState, run: &Run<'_>, err: AppError, detail: Value, mark: Mark<'_>) -> Result<WriteOutcome, AppError> {
     tracing::warn!(attempt_id = run.row.id, code = err.code.as_str(), "platform write released before attempt point");
     let code = err.code.as_str();
-    match settle(state, run, Settle { status: RELEASED, result: None, error_code: Some(code), detail, message: None, mark: Mark::None }).await {
+    match settle(state, run, Settle { status: RELEASED, result: None, error_code: Some(code), detail, message: None, mark }).await {
         Ok(settled) => announce(state, run, &settled).await,
         Err(e) => tracing::error!(attempt_id = run.row.id, error = %e, "releasing attempt failed"),
     }

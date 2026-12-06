@@ -41,6 +41,8 @@ pub const T0: i64 = 1_700_049_600;
 pub const MQTT_WAIT: Duration = Duration::from_millis(500);
 /// 已登记 Chrome 实例的假 pid（mock chromedriver 不会去连它的 CDP 端口）。
 pub const CDP_PID: u32 = 4242;
+/// 测试装配里点「换微信」后等交换卡片出现的期限（生产 15 s）。
+pub const EXCHANGE_WAIT: Duration = Duration::from_millis(1200);
 
 pub struct Fixture {
     pub server: Server,
@@ -124,7 +126,11 @@ async fn setup_inner(scripts: Vec<(&str, Vec<Value>)>, mqtt_script: MqttScript, 
 pub fn executor_for(mqtt: &MqttMock, executor_wait: Duration, mqtt_wait: Duration) -> Arc<PlatformWriteExecutor> {
     Arc::new(
         PlatformWriteExecutor::new(Arc::new(mqtt.client(mqtt_wait)))
-            .with_limits(WriteLimits { executor_wait, verify: VerifyPlan { attempts: 3, interval: Duration::ZERO } }),
+            .with_limits(WriteLimits {
+                executor_wait,
+                verify: VerifyPlan { attempts: 3, interval: Duration::ZERO },
+                exchange_wait: EXCHANGE_WAIT,
+            }),
     )
 }
 

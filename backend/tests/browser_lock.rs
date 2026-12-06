@@ -21,9 +21,9 @@ async fn login_lock_blocks_collection_until_released_and_notifies_task_stream() 
     let mut ws = connect(server.port, "/ws/tasks", TOKEN).await.expect("ws connect");
     assert_eq!(recv_json(&mut ws).await["kind"], "task.snapshot");
 
-    // 登录持锁（10 min 租约）：采集 / 页面写 / 页面写预览一律 409 BROWSER_BUSY，持有者信息完整
+    // 登录持锁（10 min 租约）：采集 / 页面写 / 页面写预览 / 切到浏览器窗口一律 409 BROWSER_BUSY，持有者信息完整
     let mut guard = st.browser_lock.try_acquire(Owner::new(LockKind::Login, pid, Some(41), Some(600)), &st.task_events).unwrap();
-    for kind in [LockKind::Collection, LockKind::PageWrite, LockKind::PageWritePreview] {
+    for kind in [LockKind::Collection, LockKind::PageWrite, LockKind::PageWritePreview, LockKind::Focus] {
         let err = st.browser_lock.try_acquire(Owner::new(kind, pid, None, None), &st.task_events).unwrap_err();
         assert_eq!(err.code, ErrorCode::BrowserBusy);
         assert_eq!(err.details["holder"]["kind"], json!("login"));

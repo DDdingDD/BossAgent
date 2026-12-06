@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod attempts;
 pub mod audit;
+pub mod browser;
 pub mod candidates;
 pub mod confirmations;
 pub mod conversations;
@@ -53,6 +54,7 @@ pub fn router() -> Router<AppState> {
         .merge(sessions::router())
         .merge(system::router())
         .merge(tasks::router())
+        .merge(browser::router())
         .fallback(|| async { AppError::not_found("接口不存在") })
 }
 

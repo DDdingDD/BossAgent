@@ -45,6 +45,8 @@ script!(READ_LAST_OUTGOING, "read_last_outgoing", "scripts/read_last_outgoing.js
 script!(DETECT_GREETING_DIALOG, "detect_greeting_dialog", "scripts/detect_greeting_dialog.js");
 // ✱ 写：页面消息通道——把文本逐字写入输入框并点击「发送」（只在尝试点 message_send_click 之后执行）。
 script!(TYPE_AND_SEND_CHAT, "type_and_send_chat", "scripts/type_and_send_chat.js");
+// ✱ 只读：点「换微信」后是否出现确认弹层，并给出弹层内「确定」按钮的定位选择器。
+script!(DETECT_EXCHANGE_CONFIRM, "detect_exchange_confirm", "scripts/detect_exchange_confirm.js");
 // 只读：薪资私有区数字解码。
 script!(DECODE_SALARY, "decode_salary", "scripts/decode_salary.js");
 
@@ -65,10 +67,13 @@ pub const ALL: &[(&str, &str)] = &[
     ("read_last_outgoing", READ_LAST_OUTGOING),
     ("detect_greeting_dialog", DETECT_GREETING_DIALOG),
     ("type_and_send_chat", TYPE_AND_SEND_CHAT),
+    ("detect_exchange_confirm", DETECT_EXCHANGE_CONFIRM),
     ("decode_salary", DECODE_SALARY),
 ];
 
 /// 会真实写入平台的脚本（输入并发送消息）；只读探针断言从不执行它们，页面流程只在越过尝试点之后执行它们。
+/// 「换微信」与它弹层里的「确定」不是脚本，而是 WebDriver Actions 对 `click_center` / `read_exchange_state` /
+/// `detect_exchange_confirm` 所给标记的点击，同样只在尝试点之后由 `messaging::execute` 发出。
 pub const WRITE_SCRIPTS: &[&str] = &["type_and_send_chat"];
 
 /// 脚本首行标记里的名字；没有标记为 `None`。

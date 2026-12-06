@@ -11,7 +11,9 @@ use crate::conversations;
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::storage::repos::attempts::{AttemptRepo, COMPLETED, NEEDS_REVIEW, RESULT_NOT_SENT, RESULT_VERIFIED};
-use crate::storage::repos::conversations::{ChatMessageRepo, ConversationRepo, MESSAGE_VERIFIED, NOT_SENT, OUTGOING};
+use crate::storage::repos::conversations::{
+    ChatMessageRepo, ConversationRepo, MESSAGE_VERIFIED, NOT_SENT, OUTGOING, WECHAT_EXCHANGE_VERIFIED, WECHAT_NONE,
+};
 use crate::storage::repos::jobs::JobRepo;
 use crate::util::now_iso;
 use crate::zhipin::throttle::{self, Reservation};
@@ -81,24 +83,31 @@ pub async fn resolve(state: &AppState, project_id: i64, attempt_id: i64, result:
                 }
                 None => None,
             };
+            // 消息行以外的动作：会话行按岗位找
+            let conversation_id =
+                match conversation_id { Some(id) => Some(id), None => ConversationRepo::by_job(&tx, project_id, job_id)?.map(|row| row.id) };
             match result {
                 ResolveResult::Verified => {
                     let at = attempted_at.as_deref().unwrap_or(ts.as_str());
-                    let conversation_id =
-                        match conversation_id { Some(id) => Some(id), None => ConversationRepo::by_job(&tx, project_id, job_id)?.map(|row| row.id) };
                     if let Some(id) = conversation_id {
                         if is_greeting {
                             ConversationRepo::set_greeting_sent(&tx, id, at)?;
                         } else if is_message {
                             ConversationRepo::set_last_message(&tx, id, OUTGOING, at)?;
                         } else {
-                            ConversationRepo::set_wechat_state(&tx, id, "exchange_verified", at)?;
+                            ConversationRepo::set_wechat_state(&tx, id, WECHAT_EXCHANGE_VERIFIED, at)?;
                         }
                     }
                 }
                 ResolveResult::NotSent => {
                     if let (Some(reservation), Some(attempted_ts)) = (&reservation, attempted_ts) {
                         throttle::release_reserved(&tx, reservation, attempted_ts, &ts)?;
+                    }
+                    // 换微信：用户确认没有交换 → 会话行回到 none（待核验期间记的是 unverified）
+                    if !is_greeting && !is_message
+                        && let Some(id) = conversation_id
+                    {
+                        ConversationRepo::set_wechat_state(&tx, id, WECHAT_NONE, &ts)?;
                     }
                 }
             }

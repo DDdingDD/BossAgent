@@ -25,8 +25,16 @@ pub const NOT_SENT: &str = "not_sent";
 pub const DELIVERY_STATES: [&str; 6] = [PENDING, MESSAGE_VERIFIED, ALREADY_SENT, REJECTED, UNVERIFIED, NOT_SENT];
 
 pub const WECHAT_NONE: &str = "none";
+/// 点击后页面上的交换卡片数增加。
+pub const WECHAT_EXCHANGE_VERIFIED: &str = "exchange_verified";
+/// 页面上已有交换卡片（点击之前读到，或人工核对确认）。
+pub const WECHAT_ALREADY_EXCHANGED: &str = "already_exchanged";
+/// 平台拒绝（验证页 / 点击被拒）或「换微信」按钮不可用。
+pub const WECHAT_FAILED: &str = "failed";
 /// none / exchange_verified / already_exchanged / unverified / failed（rejected 归 failed）。
-pub const WECHAT_STATES: [&str; 5] = [WECHAT_NONE, "exchange_verified", "already_exchanged", UNVERIFIED, "failed"];
+pub const WECHAT_STATES: [&str; 5] = [WECHAT_NONE, WECHAT_EXCHANGE_VERIFIED, WECHAT_ALREADY_EXCHANGED, UNVERIFIED, WECHAT_FAILED];
+/// 已确认交换成功的状态：只有它们记交换时间。
+pub const WECHAT_EXCHANGED_STATES: [&str; 2] = [WECHAT_EXCHANGE_VERIFIED, WECHAT_ALREADY_EXCHANGED];
 
 /// `conversations` 一行。`boss_remote_id` 不展示、不入日志（`Debug` 打掩码）。
 #[derive(Clone, PartialEq, Eq)]
@@ -146,10 +154,12 @@ impl ConversationRepo {
         )
     }
 
-    /// 换微信状态（须为 [`WECHAT_STATES`] 之一）；`at` 为交换时间，仅在状态不再是 `none` 时写入。
+    /// 换微信状态（须为 [`WECHAT_STATES`] 之一）；`at` 为交换时间，只有 [`WECHAT_EXCHANGED_STATES`] 才写入——
+    /// `unverified` / `failed` 只表示这一次没确认成功，不代表交换发生过。
     pub fn set_wechat_state(conn: &Connection, id: i64, state: &str, at: &str) -> rusqlite::Result<usize> {
         conn.execute(
-            "UPDATE conversations SET wechat_exchange_state = ?2, wechat_exchanged_at = CASE WHEN ?2 = 'none' THEN NULL ELSE ?3 END
+            "UPDATE conversations SET wechat_exchange_state = ?2,
+             wechat_exchanged_at = CASE WHEN ?2 IN ('exchange_verified', 'already_exchanged') THEN ?3 ELSE NULL END
              WHERE id = ?1",
             params![id, state, at],
         )
@@ -342,9 +352,20 @@ mod tests {
             let row = ConversationRepo::get(c, 1, id)?.unwrap();
             assert_eq!((row.wechat_exchange_state.as_str(), row.wechat_exchanged_at.as_deref()), ("exchange_verified", Some("2026-12-06T12:00:00+08:00")));
             assert_eq!(row.last_direction.as_deref(), Some(INCOMING));
-            ConversationRepo::set_wechat_state(c, id, WECHAT_NONE, "2026-12-06T12:30:00+08:00")?;
+            ConversationRepo::set_wechat_state(c, id, WECHAT_ALREADY_EXCHANGED, "2026-12-06T12:30:00+08:00")?;
             let row = ConversationRepo::get(c, 1, id)?.unwrap();
-            assert_eq!((row.wechat_exchange_state.as_str(), row.wechat_exchanged_at.as_deref()), (WECHAT_NONE, None));
+            assert_eq!((row.wechat_exchange_state.as_str(), row.wechat_exchanged_at.as_deref()), (WECHAT_ALREADY_EXCHANGED, Some("2026-12-06T12:30:00+08:00")));
+            // 未核验 / 失败 / 回到 none：都不算交换发生，时间清空
+            for state in [UNVERIFIED, WECHAT_FAILED, WECHAT_NONE] {
+                ConversationRepo::set_wechat_state(c, id, state, "2026-12-06T13:00:00+08:00")?;
+                let row = ConversationRepo::get(c, 1, id)?.unwrap();
+                assert_eq!((row.wechat_exchange_state.as_str(), row.wechat_exchanged_at.as_deref()), (state, None));
+            }
+            for state in [WECHAT_EXCHANGE_VERIFIED, WECHAT_ALREADY_EXCHANGED] {
+                ConversationRepo::set_wechat_state(c, id, state, "2026-12-06T13:30:00+08:00")?;
+                let row = ConversationRepo::get(c, 1, id)?.unwrap();
+                assert_eq!((row.wechat_exchange_state.as_str(), row.wechat_exchanged_at.as_deref()), (state, Some("2026-12-06T13:30:00+08:00")));
+            }
             // 列表：有消息的在前；他方向的 id 读不到
             let listed = ConversationRepo::list(c, 1, 50, 0)?;
             assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), [id, other]);

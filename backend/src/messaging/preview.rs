@@ -14,7 +14,9 @@ use crate::mcp::announce_created;
 use crate::mcp::confirm::Issued;
 use crate::state::AppState;
 use crate::storage::repos::attempts::AttemptRepo;
-use crate::storage::repos::conversations::{ChatMessageRepo, ConversationRepo, ALREADY_SENT, NOT_SENT, REJECTED, WECHAT_NONE};
+use crate::storage::repos::conversations::{
+    ChatMessageRepo, ConversationRepo, ALREADY_SENT, NOT_SENT, REJECTED, WECHAT_EXCHANGED_STATES,
+};
 use crate::storage::repos::jobs::JobRow;
 use crate::util::sha256_hex;
 
@@ -34,9 +36,9 @@ pub async fn preview(state: &AppState, project_id: i64, args: &WriteArgs) -> Res
     ensure_open(&job)?;
     throttle_precheck(state, args.action).await?;
     check_breaker(state, args.action, args.channel)?;
-    // L5：消息先做平台前置同步（两边都没有会话 → CONVERSATION_NOT_FOUND，提示先发招呼）；目标已达成则直接返回
+    // L5：消息与换微信先做平台前置同步（两边都没有会话 → CONVERSATION_NOT_FOUND，提示先发招呼）；目标已达成则直接返回
     let conversation_id = match args.action {
-        WriteAction::SendMessage => Some(ensure_conversation(state, project_id, job.id).await?.id),
+        WriteAction::SendMessage | WriteAction::ExchangeWechat => Some(ensure_conversation(state, project_id, job.id).await?.id),
         _ => state.db.with_conn(move |c| Ok(ConversationRepo::by_job(c, project_id, job.id)?.map(|row| row.id))).await?,
     };
     if let Some(outcome) = already_outcome(state, project_id, &job, args, conversation_id).await? {
@@ -84,7 +86,10 @@ pub(super) async fn already_outcome(
         WriteAction::ExchangeWechat => {
             state
                 .db
-                .with_conn(move |c| Ok(ConversationRepo::get(c, project_id, conversation_id)?.is_some_and(|row| row.wechat_exchange_state != WECHAT_NONE)))
+                .with_conn(move |c| {
+                    Ok(ConversationRepo::get(c, project_id, conversation_id)?
+                        .is_some_and(|row| WECHAT_EXCHANGED_STATES.contains(&row.wechat_exchange_state.as_str())))
+                })
                 .await?
         }
         WriteAction::SendMessage => return match mark_already_sent(state, conversation_id, args).await? {
@@ -160,14 +165,23 @@ fn preview_view(job: &JobRow, args: &WriteArgs) -> Value {
         "target": { "job_id": job.id, "company": job.company, "title": job.title, "boss_job_id": job.boss_job_id, "aligned": aligned },
         "params": args.canonical(),
         "channel": args.channel.as_str(),
-        "impact": format!(
-            "这将真实发送到 BOSS 直聘：经{}通道向「{} · {}」{}（{}）。发送后以平台历史核验为准，系统不会自动重发。",
-            args.channel.label(),
-            job.company,
-            job.title,
-            args.action.label(),
-            text
-        ),
+        "impact": match args.action {
+            // 换微信没有平台接口核验：以页面上的交换卡片为准
+            WriteAction::ExchangeWechat => format!(
+                "这将真实操作 BOSS 直聘：经{}通道向「{} · {}」交换微信（点击「换微信」，弹出确认时点「确定」）。以页面上出现的交换卡片核验，系统不会自动重试。",
+                args.channel.label(),
+                job.company,
+                job.title
+            ),
+            _ => format!(
+                "这将真实发送到 BOSS 直聘：经{}通道向「{} · {}」{}（{}）。发送后以平台历史核验为准，系统不会自动重发。",
+                args.channel.label(),
+                job.company,
+                job.title,
+                args.action.label(),
+                text
+            ),
+        },
         "warnings": warnings,
     })
 }

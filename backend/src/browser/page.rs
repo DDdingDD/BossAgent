@@ -5,8 +5,10 @@
 //!   （调用方按 §11.6 熔断）；
 //! - [`read_identity`]：页面内请求 `getUserInfo`，与全局 `boss.account_id` 比对——明确不一致 → `BOSS_ACCOUNT_MISMATCH`
 //!   （调用方熔断主 scope）；探针失败 → 本地错误 `PLATFORM_UNAVAILABLE`（不熔断）；
-//! - [`Clicked`]：尝试点之后一次页面动作的结论（已发出 / 未发出 / 落在安全验证页），[`greet`](crate::browser::greet) 与
-//!   [`message`](crate::browser::message) 共用。
+//! - [`Clicked`]：尝试点之后一次页面动作的结论（已发出 / 未发出 / 落在安全验证页），[`greet`](crate::browser::greet)、
+//!   [`message`](crate::browser::message) 与 [`wechat`](crate::browser::wechat) 共用；
+//! - [`has_click_point`] / [`click_then_confirm`]：尝试点之前确认目标有可点击的坐标；尝试点之后 Actions 点击并按需点掉紧随其后的
+//!   弹层（只认弹层脚本给出的标记选择器，不在整页里按文本找按钮）。
 //!
 //! 详情里只放页面 URL（截断）与原因键，不放 Cookie、页面正文或消息内容。
 
@@ -88,25 +90,25 @@ pub fn short_url(url: &str) -> String {
     url.chars().take(URL_MAX_CHARS).collect()
 }
 
-/// 尝试点之后一次页面写入动作的结论（招呼点击与消息发送共用）。
+/// 尝试点之后一次页面写入动作的结论（招呼点击、消息发送与换微信点击共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Clicked {
-    /// 动作已发出：`fallback` = Actions 被 chromedriver 拒绝后回退了 DOM `click()`；`dialog` = 招呼语弹窗的处理情况。
+    /// 动作已发出：`fallback` = Actions 被 chromedriver 拒绝后回退了 DOM `click()`；`dialog` = 紧随其后的弹层的处理情况。
     Done { fallback: bool, dialog: Dialog },
-    /// 动作没有发出（目标没有可点击的坐标 / 写脚本没找到输入框或发送按钮）；`reason` 是脚本给出的固定词汇。
+    /// 动作没有发出（目标没有可点击的坐标 / 写脚本没找到输入框或发送按钮）；`reason` 是固定词汇。
     NotPerformed { reason: String },
     /// 动作之后页面落在安全验证页：按平台拒绝处理（调用方熔断）。
     VerifyPage { url: String },
 }
 
-/// 点「立即沟通」之后招呼语弹窗的处理情况。
+/// 点「立即沟通」后的招呼语弹层 / 点「换微信」后的确认弹层的处理情况。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialog {
     /// 没有弹窗（消息发送恒为此值）。
     None,
-    /// 有弹窗但没找到「发送」按钮：没有点击。
+    /// 有弹层但没找到可以点的确认按钮：没有点击。
     Present,
-    /// 点了弹窗里的「发送」（按平台默认招呼语发送）；`false` = 点击没有发出。
+    /// 点了弹层里的确认按钮（招呼语弹窗的「发送」/ 换微信确认弹层的「确定」）；`false` = 点击没有发出。
     Clicked(bool),
 }
 
@@ -130,6 +132,60 @@ impl Clicked {
             Clicked::VerifyPage { .. } => json!({ "click": "verify_page" }),
         }
     }
+}
+
+/// 弹层脚本的往返余量：脚本内等待很短（或为 0）时，WebDriver 请求仍要有合理的超时。
+const POPUP_ROUNDTRIP: Duration = Duration::from_secs(3);
+
+/// 目标当前是否有可点击的坐标（`click_center` 给出 x / y）；没有则在尝试点之前失败，而不是越过尝试点后判未核验。
+pub async fn has_click_point(session: &Session, target: &Value) -> Result<bool, AppError> {
+    let center = session.execute_sync(scripts::CLICK_CENTER, std::slice::from_ref(target)).await.map_err(|e| e.to_app_error())?;
+    Ok(center.get("x").and_then(Value::as_i64).is_some())
+}
+
+/// 运行弹层脚本（参数 `[timeoutMs]`，脚本内最多等 `limit`）：返回 `{present, selector, candidates}`。
+pub async fn read_popup(session: &Session, popup_script: &str, limit: Duration) -> Result<Value, AppError> {
+    session
+        .execute_async(popup_script, &[json!(limit.as_millis() as u64)], limit.max(POPUP_ROUNDTRIP))
+        .await
+        .map_err(|e| e.to_app_error())
+}
+
+/// 弹层脚本的结果里是否出现了弹层。
+pub fn popup_present(popup: &Value) -> bool {
+    popup.get("present").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// 尝试点之后的真实点击：Actions 点 `target`（没有发出 → [`Clicked::NotPerformed`]，`not_clickable` 是原因）→ 按需等
+/// `limit` 内出现的弹层（`popup_script`），出现则只按它给出的标记选择器再点一次弹层里的确认按钮 → 再看页面状态。
+/// 这里返回的任何错误都发生在尝试点之后：调用方只能判 `unverified`，不得重试。
+pub async fn click_then_confirm(
+    session: &Session,
+    target: &Value,
+    popup_script: &str,
+    limit: Duration,
+    not_clickable: &str,
+) -> Result<Clicked, AppError> {
+    let outcome = session.click(target).await.map_err(|e| e.to_app_error())?;
+    if !outcome.clicked {
+        return Ok(Clicked::NotPerformed { reason: not_clickable.to_owned() });
+    }
+    let popup = read_popup(session, popup_script, limit).await?;
+    let mut dialog = Dialog::None;
+    let mut fallback = outcome.fallback;
+    if popup_present(&popup) {
+        dialog = Dialog::Present;
+        if let Some(selector) = popup.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            let confirm = session.click(&scripts::target(None, Some(selector), None)).await.map_err(|e| e.to_app_error())?;
+            dialog = Dialog::Clicked(confirm.clicked);
+            fallback |= confirm.fallback;
+        }
+    }
+    let snapshot = page_state(session).await?;
+    if snapshot.state == PageState::Verify {
+        return Ok(Clicked::VerifyPage { url: short_url(&snapshot.url) });
+    }
+    Ok(Clicked::Done { fallback, dialog })
 }
 
 /// 当前页面状态（只读）。

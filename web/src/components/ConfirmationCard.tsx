@@ -22,12 +22,14 @@ export interface ConfirmationCardProps {
   writeOrigin?: 'ui' | 'agent';
   /** 平台写票据「编辑并重新预览」（仅 send_message，M4）。 */
   onRepreview?: (ticket: Ticket, text: string) => Promise<void>;
+  /** 平台写卡片「在浏览器中查看」（仅页面通道，M4b）。 */
+  onFocusBrowser?: () => Promise<void>;
 }
 
 export function ConfirmationCard(props: ConfirmationCardProps) {
-  const { writeOrigin = 'agent', onRepreview } = props;
+  const { writeOrigin = 'agent', onRepreview, onFocusBrowser } = props;
   if (isPlatformWriteAction(props.ticket.action)) {
-    return <PlatformWriteCard ticket={props.ticket} busy={props.busy} disabled={props.disabled} origin={writeOrigin} onApprove={props.onApprove} onReject={props.onReject} onRetry={props.onRetry} onRepreview={onRepreview} />;
+    return <PlatformWriteCard ticket={props.ticket} busy={props.busy} disabled={props.disabled} origin={writeOrigin} onApprove={props.onApprove} onReject={props.onReject} onRetry={props.onRetry} onRepreview={onRepreview} onFocusBrowser={onFocusBrowser} />;
   }
   return <GenericConfirmationCard {...props} />;
 }

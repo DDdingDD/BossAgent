@@ -199,14 +199,14 @@ async fn greetings_share_the_daily_limit_while_messages_and_exchange_only_use_th
     assert_eq!((status, body["code"].as_str(), body["details"].clone()), (StatusCode::TOO_MANY_REQUESTS, Some("DAILY_LIMIT"), json!({ "count": 10, "limit": 10 })));
     let (status, body) = preview(&st, pid, job_id, WriteAction::SendMessage, Some(json!({ "text": text }))).await;
     assert_eq!(status, StatusCode::OK, "消息不受每日上限约束：{body}");
-    // 换微信不占任何额度：预览通过，执行在页面通道 released，节流键原样
+    // 换微信不占任何额度：预览通过（平台上已有会话），执行因没有已登记的 Chrome 实例在尝试点之前 released，节流键原样
     let (status, body) = preview(&st, pid, job_id, WriteAction::ExchangeWechat, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = ticket_of(&body);
     assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
     let (last_send, count) = (setting(&st, KEY_LAST_SEND_TS).await, setting(&st, &today).await);
     let (status, body) = execute(&st, pid, job_id, WriteAction::ExchangeWechat, json!({ "confirmation_id": id })).await;
-    assert_eq!((status, body["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("CHROMEDRIVER_UNAVAILABLE")));
+    assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("LOGIN_REQUIRED")));
     assert_eq!((setting(&st, KEY_LAST_SEND_TS).await, setting(&st, &today).await), (last_send, count));
     assert_eq!(open_tickets(&st, pid).await.len(), 1, "消息票据仍在等待批准");
     assert_eq!(f.mqtt.records().publishes.len(), 1, "换微信与预览都不碰 MQTT");

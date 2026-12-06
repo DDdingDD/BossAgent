@@ -115,14 +115,15 @@ async fn a_page_greeting_waits_for_approval_and_releases_before_the_attempt_poin
     assert_eq!((status, body["code"].as_str()), ok_code(StatusCode::GONE, "CONFIRMATION_GONE"));
     assert_eq!(audit(&st, "platform.write").await.len(), 1);
 
-    // 换微信（仅页面通道）：同样在尝试点之前 released，且不占任何额度
+    // 换微信（仅页面通道）：预览先做平台前置同步补建会话（好友列表在这里命中一次），随后同样在尝试点之前 released，且不占任何额度
+    f.boss.push(FRIEND_LIST_PATH, friend_page(vec![friend("e-j1", BOSS_ID)], false));
     let (status, body) = preview(&st, pid, job_id, WriteAction::ExchangeWechat, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = ticket_of(&body);
     assert_eq!(body["data"]["preview"]["warnings"], json!(["「换微信」会向对方发起微信交换请求，需在浏览器中可见操作"]));
     assert_eq!(approve(&st, &id).await.0, StatusCode::OK);
     let (status, body) = execute(&st, pid, job_id, WriteAction::ExchangeWechat, json!({ "confirmation_id": id })).await;
-    assert_eq!((status, body["code"].as_str()), ok_code(StatusCode::SERVICE_UNAVAILABLE, "CHROMEDRIVER_UNAVAILABLE"));
+    assert_eq!((status, body["code"].as_str()), ok_code(StatusCode::CONFLICT, "LOGIN_REQUIRED"));
     let rows = attempts(&st, pid).await;
     assert_eq!(rows.len(), 2);
     assert_eq!((rows[0].action.as_str(), rows[0].status.as_str(), rows[0].text_hash.as_deref()), ("exchange_wechat", RELEASED, None));

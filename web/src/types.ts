@@ -645,6 +645,13 @@ export interface WriteOutcome {
   warnings: string[];
 }
 
+/** `POST /api/browser/focus` 的结果（「在浏览器中查看」）：是否新开了标签 + 带到前台的 URL（截断）；不含页面标题。 */
+export interface BrowserFocusResult {
+  /** 原来没有可带的标签，新开了聊天页。 */
+  created: boolean;
+  url: string;
+}
+
 /** 熔断 scope：send（招呼 / 消息）/ page_write（换微信 / 页面通道）。 */
 export type BreakerScope = 'send' | 'page_write' | string;
 
