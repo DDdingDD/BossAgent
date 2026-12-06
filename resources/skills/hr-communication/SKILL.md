@@ -48,7 +48,7 @@ description: 用户要与某个岗位的 HR 沟通时使用——查看岗位对
 ## 结果与错误码
 
 - 每个写工具返回 `status`（`greeting_verified` / `message_verified` / `exchange_verified` / `already_greeted` / `already_sent` / `already_exchanged` / `unverified` / `rejected`）、`attempt`（尝试行：通道、尝试点、错误码）与 `conversation`（最新对话）。汇报以 `status` 为准，不猜测。
-- `rejected` 只出现在平台明确拒绝（验证页、限流、身份不一致）时：相关通道已被系统熔断，告诉用户到「设置」里查看并处理，不要重试。
+- `rejected` 只出现在平台明确拒绝时（发送被平台以业务码拒绝，或点击后进入安全验证页）：相关通道已被系统熔断，告诉用户到「设置」里查看并处理，不要重试。账号不一致不会返回 `rejected`，而是发送前就以 `BOSS_ACCOUNT_MISMATCH` 停止。
 - `THROTTLED`（两次发送间隔不足 60 秒）与 `DAILY_LIMIT`（每日新招呼上限）是正常保护，告诉用户等待时间，不要换岗位绕过。
 
 ## 安全规则

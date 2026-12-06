@@ -5,7 +5,7 @@
 
 ## 1. 背景与要回答的问题
 
-PRD 把 `send_message` 的默认通道定为 `channel: mqtt`，并约定「若 M1 末 spike 判定 MQTT 不可行则 `page` 升为默认」；ARCH ADR-011 决定由 Rust 移植 MQTT CONNECT / PUBLISH、历史经 HTTPS、Cookie 由 sidecar 导出、**code 37（挑战）不求解**。本 spike 用真实账号在 M1 末回答：
+PRD（v0.12 及以前）把 `send_message` 的默认通道定为 `channel: mqtt`，并约定「若 M1 末 spike 判定 MQTT 不可行则 `page` 升为默认」；v0.13 起 M4 未等实跑就把两条通道都做成并列的正式通道（ADR-029），默认通道不变，实跑结论不再自动切换默认通道（见 §6）；ARCH ADR-011 决定由 Rust 移植 MQTT CONNECT / PUBLISH、历史经 HTTPS、Cookie 由 sidecar 导出、**code 37（挑战）不求解**。本 spike 用真实账号在 M1 末回答：
 
 | 问题 | 内容 | 决定什么 |
 |---|---|---|
@@ -91,14 +91,14 @@ B 的变体顺序：① `mqtt, <wt2>` + 用户名 `<token>|0`（Python 求职者
 
 ## 6. go / no-go 判定与 M4 默认通道
 
-- **go**：B 拿到 CONNACK 0 **且** C 的消息经历史核验 → M4 `send_message` 默认通道保持 `channel: mqtt`（PRD），`channel: page` 作为并列通道；M4 按 `连通形态` 实现。
-- **no-go**：A 已读通，但所有变体都拿不到 CONNACK 0（握手被拒 / rc 4–5 / 超时）→ 按 PRD 约定 `page` 升为默认通道，MQTT 不进 M4 范围。
-- **部分**：连通但未核验（无 PUBACK、历史始终没有该文本、发送后读历史变成 code 37 / 401 / 403）→ 默认通道按 no-go 处理，细节记入 §5；ADR-011 修订时注明「连通但不可核验」。
+- **go**：B 拿到 CONNACK 0 **且** C 的消息经历史核验 → `send_message` 的默认通道保持 `channel: mqtt`（PRD v0.13），`channel: page` 是并列的正式通道；实跑命中的形态只用于校准 `zhipin::mqtt` 的形态顺序与 ADR 记录。
+- **no-go**：A 已读通，但所有变体都拿不到 CONNACK 0（握手被拒 / rc 4–5 / 超时）→ MQTT 通道在真实平台上不可用。M4 已把两条通道做成并列的正式通道（ADR-029），系统不自动降级：用户在预览时选 `channel: page`；是否把默认通道改为 `page` 另提 PRD 修订，不在本 spike 内切换。
+- **部分**：连通但未核验（无 PUBACK、历史始终没有该文本、发送后读历史变成 code 37 / 401 / 403）→ 按 no-go 处理（同上），细节记入 §5；ADR-011 修订时注明「连通但不可核验」。
 - **只连通、未发送**：不足以定论，需第二轮。
-- **A 在两种请求头下都被拦**（code 37 / 安全验证页）：三个导出的 Cookie 不足以直连读接口，MQTT 结论无从得出 → M4 默认通道先按 `page`，并在 ADR-011 修订里记录 Cookie 导出范围需要重新评估。
+- **A 在两种请求头下都被拦**（code 37 / 安全验证页）：三个导出的 Cookie 不足以直连读接口，MQTT 结论无从得出 → 同 no-go（用户改用 `channel: page`，默认通道的调整另提 PRD 修订），并在 ADR-011 修订里记录 Cookie 导出范围需要重新评估。
 - 无论哪种结果：code 37 不求解（ADR-011 / §11.6 熔断口径不变）。
 
 ## 7. 后续
 
-- 待人工运行后：填写 §5，把结论写成 ADR-011 修订并关闭 ARCH §16「MQTT 连通性」风险行；若所有形态都拿不到 CONNACK 0，按 §6 把 M4 的 `send_message` 默认通道改为 `page`（PRD 约定）。
+- 待人工运行后：填写 §5，把结论写成 ADR-011 修订并关闭 ARCH §16「MQTT 连通性」风险行；若所有形态都拿不到 CONNACK 0，按 §6 记录结论，并另行提出把 `send_message` 默认通道改为 `page` 的 PRD 修订。
 - M4 `zhipin::mqtt` 已落地（ARCH §5，ADR-029）：四种形态逐个尝试并缓存首个可用形态，所以 spike 的 `连通形态` 只用于校准认知与 ADR 记录，不需要改实现；历史核验走 `zhipin::history`。
