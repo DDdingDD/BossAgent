@@ -128,12 +128,13 @@ pub fn parse_save_input(params: &Value) -> Result<SaveInput, AppError> {
     Ok(SaveInput { job_id, jd_requirements, items })
 }
 
-/// 压缩空白后比较：JD 的换行 / 连续空格不影响「逐字引用」的判断。
-fn collapse_ws(text: &str) -> String {
+/// 压缩空白后比较：JD 的换行 / 连续空格不影响「逐字引用」的判断（面试报告的证据引用同样用它）。
+pub(crate) fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn check_quote(jd: &str, quote: &str, field: String) -> Result<(), AppError> {
+/// JD 逐字引用核对（建议条目与面试报告共用）：空串放行，否则压缩空白后必须出现在 JD 里。
+pub(crate) fn check_quote(jd: &str, quote: &str, field: String) -> Result<(), AppError> {
     if quote.is_empty() || collapse_ws(jd).contains(&collapse_ws(quote)) {
         return Ok(());
     }

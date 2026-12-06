@@ -9,6 +9,8 @@
  *      `bossagent_skills` 段。只内联 `<资源目录>/skills`，不含用户全局 `~/.agents/skills`。
  *   3. `/bossagent:health`：把 Pi 实际声明的工具清单追加为 `bossagent.health` 自定义条目，Rust 侧据此
  *      核对"只声明 `mcp__bossagent__*`、无内置工具与 `tool_search`"（§14.1 验证项 #4）。
+ *   4. `message_end`：面试官（助手）消息带 mock-interview 技能的标记时，用 `interview-turn.mjs` 拆成段落，
+ *      追加为 `bossagent.interview_turn` 自定义条目（不进模型上下文）；Rust 侧据此把问答落库（§6.6、ADR-030）。
  *
  * 不处理 `project_trust`（信任由 `--approve` 一次性决定，不写 trust.json）、不注册工具、不调用 `pi.exec`。
  * 本扩展运行在 Pi 进程内，只能看到方向作用域的 `BOSSAGENT_AGENT_TOKEN`，绝无运行时令牌（§8.6）。
@@ -17,6 +19,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { INTERVIEW_TURN_ENTRY, parseInterviewTurn } from "./interview-turn.mjs";
 
 /** 自定义条目类型；与 Rust `agent::events::HEALTH_ENTRY` 一致。 */
 export const HEALTH_ENTRY = "bossagent.health";
@@ -53,6 +56,15 @@ function bundledSkillBodies(): string {
 	return parts.join("\n\n");
 }
 
+/** 助手消息里的纯文本（各文本块按顺序以换行连接）；没有文本块 → 空串。 */
+function textOf(content: readonly { type: string; text?: string }[]): string {
+	const parts: string[] = [];
+	for (const block of content) {
+		if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
+	}
+	return parts.join("\n");
+}
+
 export default function (pi: ExtensionAPI) {
 	pi.on("resources_discover", () => {
 		// 目录不存在时不贡献路径，避免 Pi 产生 "skill path does not exist" 诊断
@@ -71,6 +83,14 @@ export default function (pi: ExtensionAPI) {
 		} else {
 			delete options.sections[SKILLS_SECTION];
 		}
+	});
+
+	pi.on("message_end", (event) => {
+		const message = event.message;
+		// 只拆完整的面试官消息：被中止 / 出错的半截回合不算题目（Pi 会丢弃它并重新生成）
+		if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") return;
+		const turn = parseInterviewTurn(textOf(message.content));
+		if (turn) pi.appendEntry(INTERVIEW_TURN_ENTRY, turn);
 	});
 
 	pi.registerCommand("bossagent:health", {

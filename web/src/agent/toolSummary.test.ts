@@ -89,6 +89,10 @@ describe('toolSummary', () => {
     expect(toolSummary({ toolName: 'mcp__bossagent__get_conversation', status: 'done', envelope: { ok: true, data: { id: 1, messages: [{}, {}, {}] } } }, t)).toBe('tool.summary.getConversationCount {"n":3}');
     expect(toolSummary({ toolName: 'mcp__bossagent__list_conversations', status: 'running' }, t)).toBe('tool.summary.listConversations');
     expect(toolSummary({ toolName: 'mcp__bossagent__list_conversations', status: 'done', envelope: { ok: true, data: { items: [{}, {}] } } }, t)).toBe('tool.summary.listConversationsCount {"n":2}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_interviews', status: 'running' }, t)).toBe('tool.summary.listInterviews');
+    expect(toolSummary({ toolName: 'mcp__bossagent__list_interviews', status: 'done', envelope: { ok: true, data: { items: [{}, {}, {}] } } }, t)).toBe('tool.summary.listInterviewsCount {"n":3}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_interview', status: 'running' }, t)).toBe('tool.summary.getInterview');
+    expect(toolSummary({ toolName: 'mcp__bossagent__get_interview', status: 'done', envelope: { ok: true, data: { id: 3, messages: [{}, {}] } } }, t)).toBe('tool.summary.getInterviewCount {"n":2}');
 
     expect(toolSummary({ toolName: 'mcp__bossagent__send_message', status: 'error', envelope: preview('发消息：字节跳动 · 后端开发') }, t)).toBe('发消息：字节跳动 · 后端开发');
     expect(toolSummary({ toolName: 'mcp__bossagent__send_message', status: 'running', args: { job_id: 10, text: '您好' } }, t)).toBe('tool.summary.writeAction {"action":"write.action.send_message"}');
@@ -96,6 +100,18 @@ describe('toolSummary', () => {
     expect(toolSummary({ toolName: 'mcp__bossagent__send_greeting', status: 'done', envelope: { ok: true, data: { status: 'already_greeted', attempt: null, conversation: null, warnings: [] } } }, t)).toBe('tool.summary.writeDone {"action":"write.action.send_greeting","status":"write.status.already_greeted"}');
     // 服务端新增的结论状态 → 本地「未知结论」文案（不会误报成已核验）
     expect(toolSummary({ toolName: 'mcp__bossagent__exchange_wechat', status: 'done', envelope: { ok: true, data: { status: 'something-new', attempt: null, conversation: null, warnings: [] } } }, t)).toBe('tool.summary.writeDone {"action":"write.action.exchange_wechat","status":"write.status.unknown"}');
+  });
+
+  it('summarizes the M5 interview tools by question target and server-computed score', () => {
+    // 预览（is_error）→ 服务端预览标题；执行中只能报方案题量；执行后 data 即 InterviewDetail
+    expect(toolSummary({ toolName: 'mcp__bossagent__create_interview', status: 'error', envelope: preview('开始技术面（8 题）') }, t)).toBe('开始技术面（8 题）');
+    expect(toolSummary({ toolName: 'mcp__bossagent__create_interview', status: 'running', args: { job_id: 10, question_target: 6 } }, t)).toBe('tool.summary.createInterview {"n":6}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__create_interview', status: 'done', envelope: { ok: true, data: { id: 3, question_target: 10 } } }, t)).toBe('tool.summary.createInterview {"n":10}');
+    expect(toolSummary({ toolName: 'mcp__bossagent__create_interview', status: 'running', args: { job_id: 10 } }, t)).toBeNull();
+
+    expect(toolSummary({ toolName: 'mcp__bossagent__finish_interview', status: 'error', envelope: preview('提交面试报告 · 总分 73 / 100') }, t)).toBe('提交面试报告 · 总分 73 / 100');
+    expect(toolSummary({ toolName: 'mcp__bossagent__finish_interview', status: 'running', args: { interview_id: 3 } }, t)).toBeNull();
+    expect(toolSummary({ toolName: 'mcp__bossagent__finish_interview', status: 'done', envelope: { ok: true, data: { id: 3, status: 'completed', total_score: 73 } } }, t)).toBe('tool.summary.finishInterview {"score":73}');
   });
 
   it('returns nothing for other tools and for failures', () => {

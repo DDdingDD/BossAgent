@@ -1,5 +1,6 @@
 //! 会话 REST（ARCH §9.2、ADR-005、ADR-020；F-04-05）：列表来自扫描派生的索引；新建 / 切换经 Pi RPC 并以
 //! `get_state` 确认；重命名先改索引、当前会话再同步到 Pi 会话文件；删除不允许作用于当前会话。
+//! 离开一个 Pi 会话（新建 / 切换 / 删除）时先中止绑定在它上面的进行中面试（AC-08-8）。
 
 use axum::extract::{Query, State};
 use axum::{Json, Router};
@@ -48,11 +49,13 @@ async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<J
 }
 
 async fn create(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let project_id = state.require_current_project().await?.id;
+    // 新会话开始后 Pi 不再回到原来那个会话：绑定在它上面的面试先中止
+    if let Some(session) = crate::interviews::current_session_id(&state.pi.snapshot(), project_id) {
+        crate::interviews::abort_for_session(&state, project_id, &session, "session_new").await?;
+    }
     let session = state.pi.new_session(&state).await?;
-    let rows = {
-        let project_id = state.require_current_project().await?.id;
-        state.db.with_conn(move |c| AgentSessionRepo::list(c, project_id)).await?
-    };
+    let rows = state.db.with_conn(move |c| AgentSessionRepo::list(c, project_id)).await?;
     let row = rows.iter().find(|r| Some(r.pi_session_id.as_str()) == session.id.as_deref());
     Ok(ok(json!({ "session": session, "item": row.map(|r| view(r, true)) })))
 }
@@ -121,6 +124,8 @@ async fn delete(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(AppError::internal(format!("删除会话文件失败：{e}"))),
     }
+    // 崩溃遗留：被删的会话上可能还挂着 active 面试，随会话一起结束
+    crate::interviews::abort_for_session(&state, project.id, &row.pi_session_id, "session_delete").await?;
     state.db.with_conn(move |c| AgentSessionRepo::delete(c, project.id, id)).await?;
     let _ = state.audit.record("session.delete", Some(&id.to_string()), Some(project.id), None, "ok", json!({ "pi_session_id": row.pi_session_id })).await;
     Ok(ok(json!({})))
@@ -133,6 +138,11 @@ async fn switch(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>
         .with_conn(move |c| AgentSessionRepo::get(c, project.id, id))
         .await?
         .ok_or_else(|| AppError::not_found("会话不存在或不属于当前方向"))?;
+    // 切到别的会话后 Pi 不再回到当前会话：绑定在当前会话上的面试先中止
+    let current = crate::interviews::current_session_id(&state.pi.snapshot(), project.id);
+    if let Some(session) = current.filter(|current| current != &row.pi_session_id) {
+        crate::interviews::abort_for_session(&state, project.id, &session, "session_switch").await?;
+    }
     let session = state.pi.switch_session(&state, &row.file_path).await?;
     Ok(ok(json!({ "session": session, "item": view(&row, true) })))
 }

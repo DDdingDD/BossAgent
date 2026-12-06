@@ -4,16 +4,19 @@
 // M3 加入 Agent 入口（与 Agent 讨论 / 生成定制简历 / 建议审阅）与「定制简历」小节（related.resumes）。
 // M4 加入「与 HR 沟通」小节（F-10-01…08）：内嵌脱敏会话 + 发送默认招呼 / 换微信 / 让 Agent 起草 / 刷新对话，
 // 平台写一律经 REST 预览出票、在对话页的确认卡片上批准后才真实发送（ADR-015）。
-// 面试等入口在 M5+ 接入——不放空按钮。
+// M5 加入「模拟面试」入口（配置弹窗 → 固定岗位并预填 mock-interview 命令，发送后由 Agent 出方案、确认卡片上批准）
+// 与「模拟面试记录」小节（related.interviews，点击到面试页看报告）。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeftRight, ExternalLink, FileText, LoaderCircle, MessageSquare, RefreshCw, Send, Sparkles, UserPlus, X } from 'lucide-react';
+import { ArrowLeftRight, CalendarDays, ExternalLink, FileText, LoaderCircle, MessageSquare, RefreshCw, Send, Sparkles, UserPlus, X } from 'lucide-react';
 import { ApiError, api, errorMessage, type WritePathAction, type WritePreviewBody } from '../api';
 import { parseProfileRef } from '../agent/profileRefs';
 import { brandText, formatCoverage, formatScore, gateKey, locationText, scoreTone } from '../jobs/display';
 import { NOTE_MAX_CHARS, isTerminal, normalizeNote, reachable, statusLabelKey } from '../jobs/candidates';
 import type { JobsUpdated } from '../hooks/useAgentStream';
+import { InterviewConfigModal } from '../interviews/InterviewConfigModal';
+import { interviewModeLabel, interviewStatusLabel } from '../interviews/config';
 import { TONE_BADGE, WRITE_ACTION_BY_PATH, deliveryLabelKey, deliveryTone, exchangeLabelKey, exchangeTone, needsSettings, outcomeLabelKey, uiWriteArgsFromPreview, writeErrorKey, type UiWriteArgs } from '../messaging/write';
 import type { AgentAssessment, ConversationDetail, CoarseReasons, JobBrief, JobDetail } from '../types';
 import { formatTime } from '../util';
@@ -28,6 +31,8 @@ interface JobDrawerProps {
   tailoredSaveKey: string;
   /** 当前岗位最近一次 `conversation.update` 的 seq（M4）：变化时重拉「与 HR 沟通」小节。 */
   conversationSeq: number;
+  /** 当前岗位最近一次 `interview.update` 的 seq（M5）：变化时重拉「模拟面试记录」小节。 */
+  interviewSeq: number;
   onClose: () => void;
   /** 详情读取成功后通知列表清零 is_new（服务端已清零）。 */
   onViewed: (id: number) => void;
@@ -35,8 +40,10 @@ interface JobDrawerProps {
   onNotice: (message: string) => void;
   /** 点击评估里的 `[P-n]` 引用：切到档案页定位。 */
   onProfileRef?: (id: number) => void;
-  /** 「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」：固定到对话（后两者带预填文本）。 */
+  /** 「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」/「模拟面试」：固定到对话（后几者带预填文本）。 */
   onDiscuss: (job: JobBrief, draft?: string) => void;
+  /** 「模拟面试记录」小节：切到面试页并定位这场。 */
+  onOpenInterview: (interviewId: number) => void;
   /** 「建议审阅」：切到「简历 → 建议审阅」并选中该岗位。 */
   onOpenReview: (jobId: number) => void;
   /** 「定制简历」小节：切到「简历 → 定制简历」并选中该份。 */
@@ -70,6 +77,12 @@ const VERDICT_TONE: Record<string, string> = {
   skip: 'bg-bad-soft text-bad',
 };
 
+const INTERVIEW_TONE: Record<string, string> = {
+  active: 'bg-accent-soft text-accent',
+  completed: 'bg-ok-soft text-ok',
+  aborted: 'bg-canvas text-ink-3 border border-border',
+};
+
 const CHIP = 'rounded-full border border-border bg-canvas px-2 py-0.5 text-xs text-ink-2';
 const SECTION = 'text-sm font-semibold text-ink';
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
@@ -77,7 +90,7 @@ const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
 const REFRESH_THROTTLE_MS = 1000;
 
-export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, conversationSeq, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored, onWriteTicket, onShowTickets, onOpenSettings }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, conversationSeq, interviewSeq, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenInterview, onOpenReview, onOpenTailored, onWriteTicket, onShowTickets, onOpenSettings }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -88,6 +101,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailore
   const seenJobsSeqRef = useRef(jobsUpdated?.seq ?? null);
   const seenDataRevisionRef = useRef(dataRevision);
   const seenTailoredSaveKeyRef = useRef(tailoredSaveKey);
+  const seenInterviewSeqRef = useRef(interviewSeq);
   const lastEventRefreshRef = useRef(0);
 
   /** 初始加载、事件刷新和候选写入共用一个请求代次，迟到响应不得覆盖新岗位。 */
@@ -128,6 +142,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailore
     seenJobsSeqRef.current = jobsUpdated?.seq ?? null;
     seenDataRevisionRef.current = dataRevision;
     seenTailoredSaveKeyRef.current = tailoredSaveKey;
+    seenInterviewSeqRef.current = interviewSeq;
   }, [jobId, projectId]);
 
   // Agent 评估 / 候选写入 / 重评后刷新已打开详情；连续事件采用尾沿节流。
@@ -156,6 +171,13 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailore
     seenTailoredSaveKeyRef.current = tailoredSaveKey;
     void refresh();
   }, [tailoredSaveKey, refresh]);
+
+  // 这场岗位的面试有变化（创建 / 完成 / 中止，M5 `interview.update`）→ 重拉「模拟面试记录」小节
+  useEffect(() => {
+    if (interviewSeq === seenInterviewSeqRef.current) return;
+    seenInterviewSeqRef.current = interviewSeq;
+    void refresh();
+  }, [interviewSeq, refresh]);
 
   // Esc 关闭（对话框打开时让给它处理，避免一次 Esc 同时关两层）
   useEffect(() => {
@@ -191,7 +213,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailore
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">{t('jobs.drawer.loadFailed', { message: error })}</div> : null}
-        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} conversationSeq={conversationSeq} onWriteTicket={onWriteTicket} onShowTickets={onShowTickets} onOpenSettings={onOpenSettings} /> : null}
+        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenInterview={onOpenInterview} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} conversationSeq={conversationSeq} onWriteTicket={onWriteTicket} onShowTickets={onShowTickets} onOpenSettings={onOpenSettings} /> : null}
       </div>
     </aside>
   );
@@ -204,8 +226,10 @@ interface DrawerBodyProps {
   onChanged: () => Promise<void>;
   onNotice: (message: string) => void;
   onProfileRef?: (id: number) => void;
-  /** 「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」→ 固定到对话。 */
+  /** 「与 Agent 讨论」/「生成定制简历」/「让 Agent 起草」/「模拟面试」→ 固定到对话。 */
   onDiscuss: (job: JobBrief, draft?: string) => void;
+  /** 「模拟面试记录」小节 → 面试页。 */
+  onOpenInterview: (interviewId: number) => void;
   /** 「建议审阅」。 */
   onOpenReview: (jobId: number) => void;
   /** 「定制简历」小节里点开一份。 */
@@ -217,7 +241,7 @@ interface DrawerBodyProps {
   onOpenSettings: () => void;
 }
 
-function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenReview, onOpenTailored, conversationSeq, onWriteTicket, onShowTickets, onOpenSettings }: DrawerBodyProps) {
+function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenInterview, onOpenReview, onOpenTailored, conversationSeq, onWriteTicket, onShowTickets, onOpenSettings }: DrawerBodyProps) {
   const { t } = useTranslation();
   const reasons = job.coarse_reasons;
   const brand = brandText(job.brand);
@@ -285,6 +309,8 @@ function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscu
       />
 
       <TailoredSection job={job} onOpenTailored={onOpenTailored} />
+
+      <InterviewSection job={job} onOpenInterview={onOpenInterview} />
 
       <section>
         <h3 className={SECTION}>{t('jobs.drawer.company')}</h3>
@@ -510,9 +536,10 @@ function CandidateSection({ job, projectId, onChanged, onNotice }: Pick<DrawerBo
   );
 }
 
-/** Agent 入口（F-04-08 / F-07-01）：固定岗位去对话、预填 tailor-resume 命令、跳到建议审阅；跳转由 App 处理。 */
+/** Agent 入口（F-04-08 / F-07-01 / F-08）：固定岗位去对话、预填 tailor-resume 命令、模拟面试配置弹窗、跳到建议审阅；跳转由 App 处理。 */
 function AgentSection({ job, onDiscuss, onOpenReview }: Pick<DrawerBodyProps, 'job' | 'onDiscuss' | 'onOpenReview'>) {
   const { t } = useTranslation();
+  const [interviewOpen, setInterviewOpen] = useState(false);
   const brief: JobBrief = { id: job.id, title: job.title, company: job.company, city: job.city, salary_text: job.salary_text };
   return (
     <section>
@@ -526,12 +553,58 @@ function AgentSection({ job, onDiscuss, onOpenReview }: Pick<DrawerBodyProps, 'j
           <Sparkles className="h-3.5 w-3.5" />
           {t('jobs.drawer.tailor')}
         </button>
+        <button type="button" onClick={() => setInterviewOpen(true)} className={BUTTON}>
+          <CalendarDays className="h-3.5 w-3.5" />
+          {t('jobs.drawer.interview')}
+        </button>
         <button type="button" onClick={() => onOpenReview(job.id)} className={BUTTON}>
           <FileText className="h-3.5 w-3.5" />
           {t('jobs.drawer.review')}
         </button>
       </div>
       <p className="mt-1.5 text-xs text-ink-3">{t('jobs.drawer.tailorHint')}</p>
+      <p className="mt-1 text-xs text-ink-3">{t('jobs.drawer.interviewHint')}</p>
+      {interviewOpen ? (
+        <InterviewConfigModal
+          job={brief}
+          onClose={() => setInterviewOpen(false)}
+          onStart={(draft) => {
+            setInterviewOpen(false);
+            onDiscuss(brief, draft);
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+/** 「模拟面试记录」小节（M5）：该岗位的面试（最近的在前），点击到面试页看报告 / 记录。 */
+function InterviewSection({ job, onOpenInterview }: Pick<DrawerBodyProps, 'job' | 'onOpenInterview'>) {
+  const { t } = useTranslation();
+  const interviews = job.related.interviews;
+  return (
+    <section>
+      <h3 className={SECTION}>{t('jobs.drawer.interviews')}</h3>
+      {interviews.length === 0 ? (
+        <p className="mt-2 text-sm text-ink-3">{t('jobs.drawer.interviewsEmpty')}</p>
+      ) : (
+        <ul className="mt-2 space-y-1">
+          {interviews.map((interview) => (
+            <li key={interview.id}>
+              <button type="button" onClick={() => onOpenInterview(interview.id)} className="w-full rounded-md border border-border bg-canvas px-2.5 py-1.5 text-left hover:bg-hover app-no-drag">
+                <span className="flex items-center gap-1.5 text-xs text-ink">
+                  <span className={`rounded-full px-1.5 font-medium ${INTERVIEW_TONE[interview.status] ?? 'bg-canvas text-ink-3 border border-border'}`}>{interviewStatusLabel(interview.status, t)}</span>
+                  <span className="truncate">{interviewModeLabel(interview.mode, t)}</span>
+                  {interview.total_score !== null ? <span className="shrink-0 text-accent">{t('jobs.drawer.interviewScore', { score: interview.total_score })}</span> : null}
+                </span>
+                <span className="text-xs text-ink-3">
+                  {t('jobs.drawer.interviewItem', { asked: interview.asked, target: interview.question_target ?? '—', time: formatTime(interview.started_at) })}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

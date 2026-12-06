@@ -23,6 +23,7 @@ use crate::agent::rpc_client::{PiRpcClient, RpcError, TIMEOUT_STARTUP};
 use crate::agent::session_store;
 use crate::bus;
 use crate::error::{AppError, ErrorCode};
+use crate::interviews;
 use crate::jobs::config;
 use crate::state::AppState;
 use crate::storage::repos::projects::Project;
@@ -773,6 +774,13 @@ impl PiManager {
         if let Some(err) = fx.extension_error {
             tracing::warn!(error = %err, "pi extension error");
             let _ = state.audit.record("pi.extension_error", None, Some(project_id), None, "error", json!({ "error": err })).await;
+        }
+        // 面试问答捕获（ARCH §6.6）：路由器只产出文本，落库在这里——与下面的会话索引同步同一处豁免。
+        // 路由任务逐条 await 本函数，所以问答按事件顺序入库。
+        if let Some(captured) = fx.interview
+            && let Some(session_id) = interviews::current_session_id(&self.snapshot(), project_id)
+        {
+            interviews::capture::record(&state, project_id, &session_id, &captured).await;
         }
         if let Some(title) = fx.auto_title {
             let unnamed = self.snapshot().session.as_ref().and_then(|s| s.name.as_ref()).is_none();

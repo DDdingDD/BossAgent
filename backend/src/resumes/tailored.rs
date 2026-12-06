@@ -483,8 +483,8 @@ fn is_plain_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != ".." && !name.ends_with(".tmp")
 }
 
-/// 先写 `<name>.tmp` 再改名：改名失败时旧文件不受影响，并清掉临时文件。
-fn write_file(dir: &Path, name: &str, content: &str) -> Result<(), AppError> {
+/// 先写 `<name>.tmp` 再改名：改名失败时旧文件不受影响，并清掉临时文件（面试报告的 Markdown 也走这里）。
+pub(crate) fn write_file(dir: &Path, name: &str, content: &str) -> Result<(), AppError> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, content)?;

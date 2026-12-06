@@ -1,12 +1,12 @@
 //! MCP 工具与两阶段确认闭环（ARCH §8.5、§9.4、PRD §4.5）：rmcp 客户端连真实 `/mcp`。
 //!
-//! 覆盖：`list_tools` = 28（读 / 写注解、`confirmation_id` 可选、岗位读工具、任务状态工具与沟通工具的参数 schema）；Pi / 外部 token 的作用域规则；
+//! 覆盖：`list_tools` = 32（读 / 写注解、`confirmation_id` 可选、岗位读工具、任务状态工具、沟通工具与面试工具的参数 schema）；Pi / 外部 token 的作用域规则；
 //! `create_project` 无 id → CONFIRMATION_REQUIRED 预览；pending 重放 → 409 NOT_APPROVED；
 //! REST approve 后重放成功且项目存在；参数不符 → 409 MISMATCH；reject / supersede 后重放 → 410；审计齐全。
 //! 装配（起服务、连客户端、解析信封）在 `common::mcp`，`update_project_config` / `request_login` / `start_collection` /
 //! `get_task_status` / `stop_collection` 的闭环见 `mcp_collection.rs`，`search_jobs` / `get_job` 与 REST 的对照见 `mcp_jobs.rs`，
 //! 简历与档案工具的闭环见 `mcp_profile.rs`，候选与评估工具的闭环见 `mcp_candidates.rs`，建议草案与定制简历工具的闭环见 `mcp_resumes.rs`，
-//! 会话读取与平台写工具的闭环见 `mcp_messaging.rs`。
+//! 会话读取与平台写工具的闭环见 `mcp_messaging.rs`，面试工具的闭环见 `interviews.rs`。
 
 mod common;
 
@@ -49,7 +49,7 @@ async fn tools_catalogue_and_scope_rules() {
     let client = connect(server.port, &pi).await.expect("pi client");
 
     let listed = client.list_tools(None).await.unwrap();
-    assert_eq!(listed.tools.len(), 28);
+    assert_eq!(listed.tools.len(), 32);
     let by_name = |n: &str| listed.tools.iter().find(|t| t.name == n).unwrap_or_else(|| panic!("tool {n}"));
     assert_eq!(by_name("list_projects").annotations.as_ref().unwrap().read_only_hint, Some(true));
     assert_eq!(by_name("get_project").annotations.as_ref().unwrap().read_only_hint, Some(true));
@@ -510,6 +510,90 @@ async fn tools_catalogue_and_scope_rules() {
     assert_eq!(schema["properties"]["job_id"]["type"], json!("integer"));
     assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
 
+    // 面试读工具 `list_interviews` / `get_interview`：只读；`list_interviews` 全部可选（status 缺省不过滤），`get_interview` 只要 interview_id
+    let list_interviews = by_name("list_interviews");
+    let annotations = list_interviews.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("面试列表"));
+    let schema = &list_interviews.input_schema;
+    assert!(schema.get("required").is_none(), "{}", schema["required"]);
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["job_id"]["type"], json!(["integer", "null"]));
+    assert_eq!(schema["properties"]["status"]["type"], json!(["string", "null"]));
+
+    let get_interview = by_name("get_interview");
+    let annotations = get_interview.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(true), None));
+    assert_eq!(annotations.title.as_deref(), Some("读取面试记录"));
+    assert!(get_interview.description.as_deref().unwrap().contains("重读本场记录"), "描述要求生成报告前重读问答");
+    let schema = &get_interview.input_schema;
+    assert_eq!(schema["required"], json!(["interview_id"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 2, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["interview_id"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["project_id"]["type"], json!(["integer", "null"]));
+
+    // 面试写工具 `create_interview` / `finish_interview`：两阶段确认、非破坏性（只写本地，面试只能经它们创建与完成）
+    let create_interview = by_name("create_interview");
+    let annotations = create_interview.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("开始模拟面试"));
+    let description = create_interview.description.as_deref().unwrap();
+    assert!(description.contains("confirmation_id") && description.contains("INTERVIEW_ACTIVE"), "{description}");
+    let schema = &create_interview.input_schema;
+    assert_eq!(schema["required"], json!(["job_id", "mode", "difficulty", "question_target", "plan_json"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 6, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["question_target"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+    let deref = |v: &Value| -> Value {
+        let name = v["$ref"].as_str().unwrap().trim_start_matches("#/$defs/").to_owned();
+        schema["$defs"][name.as_str()].clone()
+    };
+    // `plan_json`：dimensions / outline 必填、based_on_resume 缺省 true；维度与主题的字段全部必填
+    let plan = deref(&schema["properties"]["plan_json"]);
+    assert_eq!(plan["required"], json!(["dimensions", "outline"]), "{plan}");
+    assert_eq!(plan["properties"]["based_on_resume"]["type"], json!("boolean"));
+    let dimension = deref(&plan["properties"]["dimensions"]["items"]);
+    assert_eq!(dimension["required"], json!(["key", "name", "weight"]), "{dimension}");
+    assert_eq!(dimension["properties"]["weight"]["type"], json!("integer"));
+    let outline_item = deref(&plan["properties"]["outline"]["items"]);
+    assert_eq!(outline_item["required"], json!(["dimension", "topic"]), "{outline_item}");
+
+    let finish_interview = by_name("finish_interview");
+    let annotations = finish_interview.annotations.as_ref().unwrap();
+    assert_eq!((annotations.read_only_hint, annotations.destructive_hint), (Some(false), Some(false)));
+    assert_eq!(annotations.title.as_deref(), Some("提交面试报告"));
+    let description = finish_interview.description.as_deref().unwrap();
+    assert!(description.contains("confirmation_id") && description.contains("不要传 total_score"), "{description}");
+    let schema = &finish_interview.input_schema;
+    assert_eq!(schema["required"], json!(["interview_id", "report_json"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 3, "{}", schema["properties"]);
+    assert_eq!(schema["properties"]["confirmation_id"]["type"], json!("string"));
+    let deref = |v: &Value| -> Value {
+        let name = v["$ref"].as_str().unwrap().trim_start_matches("#/$defs/").to_owned();
+        schema["$defs"][name.as_str()].clone()
+    };
+    // `report_json`：dimensions / questions / jd_gaps 必填，improvements / resume_suggestions 缺省为空；没有 total_score（总分由服务端计算）
+    let report = deref(&schema["properties"]["report_json"]);
+    assert_eq!(report["required"], json!(["dimensions", "questions", "jd_gaps"]), "{report}");
+    let report_props = report["properties"].as_object().unwrap();
+    assert_eq!(report_props.len(), 5, "{}", report["properties"]);
+    assert!(report_props.get("total_score").is_none(), "总分由服务端计算，不接收");
+    let question = deref(&report["properties"]["questions"]["items"]);
+    assert_eq!(question["required"], json!(["question_no"]), "{question}");
+    let weakness = deref(&question["properties"]["weaknesses"]["items"]);
+    assert_eq!(weakness["required"], json!(["point"]), "{weakness}");
+    // 证据只要 source：answer 配 quote、profile 配 ref（接受 id 或 `[P-12]` 文本）、to_confirm 两者皆可省
+    let evidence = deref(&weakness["properties"]["evidence"]["items"]);
+    assert_eq!(evidence["required"], json!(["source"]), "{evidence}");
+    let profile_ref = deref(&evidence["properties"]["ref"]["anyOf"][0]);
+    assert_eq!((profile_ref["anyOf"][0]["type"].clone(), profile_ref["anyOf"][1]["type"].clone()), (json!("integer"), json!("string")), "{profile_ref}");
+    assert_eq!(evidence["properties"]["ref"]["anyOf"][1]["type"], json!("null"));
+
     // 成功信封：structuredContent 与 content[0].text 相同
     let (is_error, env, text) = call(&client, "list_projects", json!({})).await;
     assert_eq!(is_error, Some(false));
@@ -560,7 +644,32 @@ async fn tools_catalogue_and_scope_rules() {
     let (is_error, env, _) = call(&client, "get_login_state", json!({ "project_id": 1 })).await;
     assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")));
 
-    // 写工具 `start_collection` / `stop_collection`、建议 / 定制简历写工具与三个平台写工具同样对外部 token 关闭；
+    // 面试读工具遵守读规则：外部 token 必须显式 project_id、Pi token 不接受；status 不是三个取值之一 / id 非正数 → VALIDATION；
+    // 方向不存在 → 404；还没有面试时列表为空（空白 status 等于不过滤）
+    for (client, tool, args) in [
+        (&ext, "list_interviews", json!({})),
+        (&client, "list_interviews", json!({ "project_id": 1 })),
+        (&ext, "get_interview", json!({ "interview_id": 1 })),
+        (&client, "get_interview", json!({ "project_id": 1, "interview_id": 1 })),
+        (&ext, "list_interviews", json!({ "project_id": 1, "status": "done" })),
+        (&client, "list_interviews", json!({ "job_id": 0 })),
+        (&client, "get_interview", json!({ "interview_id": 0 })),
+    ] {
+        let (is_error, env, _) = call(client, tool, args.clone()).await;
+        assert_eq!((is_error, env["code"].clone()), (Some(true), json!("VALIDATION")), "{tool} {args}");
+    }
+    let (is_error, env, _) = call(&ext, "list_interviews", json!({ "project_id": 1 })).await;
+    assert_eq!((is_error, env["data"].clone()), (Some(false), json!({ "items": [] })));
+    let (is_error, env, _) = call(&client, "list_interviews", json!({ "status": "completed" })).await;
+    assert_eq!((is_error, env["data"].clone()), (Some(false), json!({ "items": [] })));
+    let (is_error, env, _) = call(&client, "list_interviews", json!({ "status": " " })).await;
+    assert_eq!((is_error, env["data"].clone()), (Some(false), json!({ "items": [] })), "空白 status 不过滤");
+    let (is_error, env, _) = call(&ext, "list_interviews", json!({ "project_id": 999 })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("NOT_FOUND")));
+    let (is_error, env, _) = call(&ext, "get_interview", json!({ "project_id": 1, "interview_id": 1 })).await;
+    assert_eq!((is_error, env["code"].clone()), (Some(true), json!("NOT_FOUND")));
+
+    // 写工具 `start_collection` / `stop_collection`、建议 / 定制简历写工具、三个平台写工具与两个面试写工具同样对外部 token 关闭；
     // `get_task_status` 遵守读规则：外部 token 必须显式 project_id；Pi 方向 token 缺省任务 → task null；lines 越界 → VALIDATION
     for (tool, args) in [
         ("start_collection", json!({})),
@@ -570,6 +679,28 @@ async fn tools_catalogue_and_scope_rules() {
         ("send_greeting", json!({ "job_id": 1 })),
         ("send_message", json!({ "job_id": 1, "text": "您好" })),
         ("exchange_wechat", json!({ "job_id": 1 })),
+        (
+            "create_interview",
+            json!({ "job_id": 1, "mode": "technical", "difficulty": "auto", "question_target": 6, "plan_json": {
+                "dimensions": [
+                    { "key": "rust_basics", "name": "Rust 基础", "weight": 20 },
+                    { "key": "concurrency", "name": "并发", "weight": 20 },
+                    { "key": "storage", "name": "存储", "weight": 20 },
+                    { "key": "system_design", "name": "系统设计", "weight": 20 },
+                    { "key": "soft_skills", "name": "表达", "weight": 10 },
+                    { "key": "domain", "name": "业务", "weight": 10 },
+                ],
+                "outline": [
+                    { "dimension": "rust_basics", "topic": "所有权" },
+                    { "dimension": "concurrency", "topic": "线程安全" },
+                    { "dimension": "storage", "topic": "索引" },
+                    { "dimension": "system_design", "topic": "限流" },
+                    { "dimension": "soft_skills", "topic": "项目介绍" },
+                    { "dimension": "domain", "topic": "业务理解" },
+                ],
+            } }),
+        ),
+        ("finish_interview", json!({ "interview_id": 1, "report_json": { "dimensions": [], "questions": [], "jd_gaps": [] } })),
     ] {
         let (is_error, env, _) = call(&ext, tool, args).await;
         assert_eq!((is_error, env["code"].clone()), (Some(true), json!("FORBIDDEN")), "{tool}");

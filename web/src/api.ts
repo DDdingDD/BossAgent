@@ -20,6 +20,10 @@ import type {
   DecisionInput,
   EnvReport,
   HealthResponse,
+  InterviewActionKind,
+  InterviewDetail,
+  InterviewStatus,
+  InterviewSummary,
   JobDetail,
   JobList,
   JobRelated,
@@ -409,5 +413,22 @@ export const api = {
     /** 需当前方向已登录（已登记 Chrome 实例）且 ChromeDriver 可用；浏览器忙 / 附加失败 → 409 / 503，不出半截报告。 */
     pageProbe: (body: PageProbeBody, projectId?: number) =>
       request<PageProbeReport>(`/api/dev/page-probe${buildQuery({ project_id: projectId })}`, json(body)),
+  },
+
+  // 模拟面试（M5，PRD §3.8；ARCH §9.2）：创建与完成只走 MCP 两段确认（对话页的确认卡片），REST 只读 + 放弃 + 快捷动作
+  interviews: {
+    /** 面试摘要（最新开始在前，≤ 100 条）；`job_id` / `status` 可选过滤；面试跨方向 404。 */
+    list: (query: { job_id?: number; status?: InterviewStatus } = {}, projectId?: number) =>
+      request<InterviewSummary[]>(`/api/interviews${buildQuery({ ...query, project_id: projectId })}`),
+    get: (id: number, projectId?: number) => request<InterviewDetail>(`/api/interviews/${id}${buildQuery({ project_id: projectId })}`),
+    /** 快捷动作（hint / next / skip / finish）：只向 Agent 发一条系统提示 → 最新摘要；409 `ACTION_DISABLED`（非进行中 / 绑定在别的 Pi 会话 / 还没有题目）/ `WRITE_IN_PROGRESS`。 */
+    action: (id: number, kind: InterviewActionKind, projectId?: number) =>
+      request<InterviewSummary>(`/api/interviews/${id}/action${buildQuery({ project_id: projectId })}`, json({ kind })),
+    /** 放弃进行中的面试（active → aborted，问答保留）→ 最新摘要；非 active → 409 `ACTION_DISABLED`。 */
+    abort: (id: number, projectId?: number) =>
+      request<InterviewSummary>(`/api/interviews/${id}/abort${buildQuery({ project_id: projectId })}`, { method: 'POST' }),
+    /** 把已完成面试报告里的简历建议转成一条 Agent 提示词（草案仍由 Agent 生成）→ `{ disposition }`；400 未完成 / 没有建议，503 Pi 不在当前方向。 */
+    toSuggestions: (id: number, projectId?: number) =>
+      request<{ disposition: string }>(`/api/interviews/${id}/to-suggestions${buildQuery({ project_id: projectId })}`, { method: 'POST' }),
   },
 };

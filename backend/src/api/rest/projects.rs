@@ -246,9 +246,13 @@ async fn create(State(state): State<AppState>, JsonBody(body): JsonBody) -> Resu
 }
 
 /// 切换当前方向（§7.3）：同一方向重复切换不重启 Pi；跨方向 → `Switching` 后台重启，切换本身不因 Pi 失败而失败。
+/// 离开的方向若还有进行中的面试，先中止它（AC-08-8）——Pi 重启后不再运行在那个方向的会话上。
 pub async fn switch_project(state: &AppState, id: i64) -> Result<Project, AppError> {
     let project = state.require_project(id).await?;
     let before = state.current_project_id().await?;
+    if let Some(from) = before.filter(|from| *from != id) {
+        crate::interviews::abort_active_in_project(state, from, "project_switch").await?;
+    }
     state.set_current_project(id).await?;
     state
         .audit

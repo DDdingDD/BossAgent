@@ -16,7 +16,7 @@ use common::mcp::{connect, create_project_via_rest, pi_token, spawn_server};
 use serde_json::Value;
 
 /// 随包的技能目录，按目录名升序（新增技能时同步；扩展按目录自动内联，无需改动）。
-const SKILLS: [&str; 4] = ["hr-communication", "job-search", "resume-match", "tailor-resume"];
+const SKILLS: [&str; 5] = ["hr-communication", "job-search", "mock-interview", "resume-match", "tailor-resume"];
 
 /// `resources/skills`（相对 `backend/`）。
 fn skills_dir() -> PathBuf {
@@ -96,7 +96,7 @@ async fn bundled_skills_match_mcp_catalogue() {
     let client = connect(server.port, &pi_token(st, 1)).await.expect("pi client");
     let listed = client.list_tools(None).await.unwrap();
     let catalogue: BTreeSet<String> = listed.tools.iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(catalogue.len(), 28, "{catalogue:?}");
+    assert_eq!(catalogue.len(), 32, "{catalogue:?}");
     let tool = |name: &str| listed.tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("tool {name}"));
     let read_only = |name: &str| tool(name).annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
     let needs_confirmation = |name: &str| tool(name).input_schema["properties"].get("confirmation_id").is_some_and(Value::is_object);
@@ -139,10 +139,36 @@ async fn bundled_skills_match_mcp_catalogue() {
         "set_candidate_status",
         "list_candidates",
     ] {
-        assert!(backticked(tools_section(&skills[2].body)).any(|t| t == name), "resume-match 缺少 {name}");
+        assert!(backticked(tools_section(&skills[3].body)).any(|t| t == name), "resume-match 缺少 {name}");
     }
+    // 面试技能覆盖 M5 的三段链路：读岗位 / 档案、查进行中的面试、开始面试、逐题提问、重读问答、提交报告
+    let interview = &skills[2];
+    assert_eq!(interview.name, "mock-interview");
+    for name in ["get_job", "get_profile", "list_interviews", "get_interview", "create_interview", "finish_interview"] {
+        assert!(backticked(tools_section(&interview.body)).any(|t| t == name), "mock-interview 缺少 {name}");
+    }
+    // 安全口径（PRD §3.8 / §4.3）：一条消息只问一道题、追问有上限、标记协议、系统提示不是回答、
+    // 报告前重读问答、引用逐字、每道已问题目都有点评、总分由服务端算、提交后不再出题
+    for rule in [
+        "只问一道题",
+        "每题至多追问 2 次",
+        "`【第N题】`",
+        "`【追问】`",
+        "`【提示】`",
+        "`【点评】`",
+        "不是候选人的回答",
+        "`get_interview` 重读整场问答",
+        "逐字照抄",
+        "已问的每一题都要有一份点评",
+        "不要传 `total_score`",
+        "不要再出题",
+        "`INTERVIEW_ACTIVE`",
+    ] {
+        assert!(interview.body.contains(rule), "mock-interview 缺少规则表述：{rule}");
+    }
+
     // 定制简历技能覆盖 M3 的两段链路：读岗位 / 档案、写草案、重读审阅结果、列出 / 读取 / 保存定制简历
-    let tailor = &skills[3];
+    let tailor = &skills[4];
     assert_eq!(tailor.name, "tailor-resume");
     for name in [
         "get_job",
@@ -160,7 +186,7 @@ async fn bundled_skills_match_mcp_catalogue() {
         assert!(tailor.body.contains(rule), "tailor-resume 缺少规则表述：{rule}");
     }
     // 两段链路之间的衔接：resume-match 的匹配分析收尾指向 tailor-resume
-    assert!(skills[2].body.contains("tailor-resume"), "resume-match 应指向 tailor-resume 技能");
+    assert!(skills[3].body.contains("tailor-resume"), "resume-match 应指向 tailor-resume 技能");
 
     // 沟通技能覆盖 M4 的三段链路：读岗位 / 对话（单个与批量）、发默认招呼、发消息、换微信
     let hr = &skills[0];

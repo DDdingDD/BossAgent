@@ -4,6 +4,8 @@
 // 平台写票据（M4，ADR-015）：界面发起的（岗位抽屉 / 卡片「编辑并重新预览」）批准后由界面直接 execute 并重传同一参数，
 // 结论交给顶部横幅；Agent 发起的批准后仍是通知 Agent 重放。卡片上的「编辑并重新预览」= 用新文本再走 REST 预览；
 // 「在浏览器中查看」（M4b）= `POST /api/browser/focus`，处理函数由 App 提供（顶部横幅共用）。
+// 面试横幅（M5，PRD §3.8）：当前会话有进行中的面试时显示进度与快捷动作（提示 / 下一题 / 跳过 / 结束面试 / 放弃），
+// 完成后可跳到面试页看报告；创建 / 提交报告仍只走对话里的确认卡片。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -14,6 +16,7 @@ import { readyFailureReason, waitForReady, type ReadyWaitFailure, type Translate
 import { isPinnedRejected, jobLabel, withPinnedLine, type PinnedJob } from '../chat/pinned';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
+import { InterviewBanner } from '../interviews/InterviewBanner';
 import { isPlatformWriteAction, ticketChannel, ticketOrigin, uiWriteArgsFromPreview, uiWriteArgsFromTicket, writeErrorText, writeExecuteBody, writePathAction, type UiWriteArgs } from '../messaging/write';
 import type { SavedSuggestion } from '../resumes/suggestions';
 import type { Ticket, WriteOutcome } from '../types';
@@ -49,6 +52,8 @@ interface ChatProps {
   onWriteOutcome: (outcome: WriteOutcome) => void;
   /** 「在浏览器中查看」：把当前方向专属 Chrome 的聊天页标签带到前台（服务端判浏览器忙 / 登录态）。 */
   onFocusBrowser: () => Promise<void>;
+  /** 面试横幅「查看报告」（M5）：切到面试页并定位这场。 */
+  onOpenInterview: (interviewId: number) => void;
 }
 
 export function Chat({
@@ -69,6 +74,7 @@ export function Chat({
   onRegisterUiWrite,
   onWriteOutcome,
   onFocusBrowser,
+  onOpenInterview,
 }: ChatProps) {
   const { t } = useTranslation();
   const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
@@ -307,6 +313,8 @@ export function Chat({
           </button>
         </div>
       ) : null}
+
+      <InterviewBanner stream={stream} projectId={projects.projectId} onOpenInterview={onOpenInterview} />
 
       <div className="min-h-0 flex-1">
         <MessageList

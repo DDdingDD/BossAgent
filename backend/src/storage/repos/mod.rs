@@ -4,6 +4,7 @@ pub mod attempts;
 pub mod audit;
 pub mod candidates;
 pub mod conversations;
+pub mod interviews;
 pub mod jobs;
 pub mod profile;
 pub mod projects;

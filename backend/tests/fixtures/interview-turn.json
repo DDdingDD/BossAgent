@@ -1,0 +1,146 @@
+[
+  {
+    "name": "没有标记的普通面试官发言 → null（Rust 记为 summary）",
+    "raw": "好的，我们先从项目经历聊起。",
+    "expected": null
+  },
+  {
+    "name": "只有空白 → null",
+    "raw": " \r\n\t ",
+    "expected": null
+  },
+  {
+    "name": "不是字符串 → null",
+    "raw": 12,
+    "expected": null
+  },
+  {
+    "name": "全角数字不是标记",
+    "raw": "【第１题】讲讲所有权",
+    "expected": null
+  },
+  {
+    "name": "题号里有空格不是标记",
+    "raw": "【第 1 题】请自我介绍",
+    "expected": null
+  },
+  {
+    "name": "四位数的题号不是标记",
+    "raw": "【第1234题】请自我介绍",
+    "expected": null
+  },
+  {
+    "name": "单题",
+    "raw": "【第1题】讲讲所有权",
+    "expected": {
+      "version": 1,
+      "text": "【第1题】讲讲所有权",
+      "segments": [{ "kind": "question", "text": "讲讲所有权", "question_no": 1 }]
+    }
+  },
+  {
+    "name": "开场白 + 第一题：CRLF 规范化，首个标记之前的文本是 summary",
+    "raw": "我们开始吧，我会按 8 题来问。\r\n\r\n【第1题】 先用两分钟做个自我介绍。\r\n",
+    "expected": {
+      "version": 1,
+      "text": "我们开始吧，我会按 8 题来问。\n\n【第1题】 先用两分钟做个自我介绍。",
+      "segments": [
+        { "kind": "summary", "text": "我们开始吧，我会按 8 题来问。" },
+        { "kind": "question", "text": "先用两分钟做个自我介绍。", "question_no": 1 }
+      ]
+    }
+  },
+  {
+    "name": "点评后追问同一题（没有 question 段）",
+    "raw": "【点评】讲得不错，但没提到并发安全。【追问】如果两个线程同时写会怎样？",
+    "expected": {
+      "version": 1,
+      "text": "【点评】讲得不错，但没提到并发安全。【追问】如果两个线程同时写会怎样？",
+      "segments": [
+        { "kind": "summary", "text": "讲得不错，但没提到并发安全。" },
+        { "kind": "followup", "text": "如果两个线程同时写会怎样？" }
+      ]
+    }
+  },
+  {
+    "name": "题目 + 提示",
+    "raw": "【第2题】 讲讲 Tokio 的调度。 【提示】 想想 work-stealing。",
+    "expected": {
+      "version": 1,
+      "text": "【第2题】 讲讲 Tokio 的调度。 【提示】 想想 work-stealing。",
+      "segments": [
+        { "kind": "question", "text": "讲讲 Tokio 的调度。", "question_no": 2 },
+        { "kind": "hint", "text": "想想 work-stealing。" }
+      ]
+    }
+  },
+  {
+    "name": "正文为空的段丢弃",
+    "raw": "【第1题】A【追问】【追问】那借用呢？【提示】",
+    "expected": {
+      "version": 1,
+      "text": "【第1题】A【追问】【追问】那借用呢？【提示】",
+      "segments": [
+        { "kind": "question", "text": "A", "question_no": 1 },
+        { "kind": "followup", "text": "那借用呢？" }
+      ]
+    }
+  },
+  {
+    "name": "只有空段的标记 → null",
+    "raw": "【提示】 【点评】",
+    "expected": null
+  },
+  {
+    "name": "题号 0：解析器照拆，Rust 侧整条拒收",
+    "raw": "【第0题】这不算题",
+    "expected": {
+      "version": 1,
+      "text": "【第0题】这不算题",
+      "segments": [{ "kind": "question", "text": "这不算题", "question_no": 0 }]
+    },
+    "rust_rejects": true
+  },
+  {
+    "name": "一条消息里有多道题（协议不允许，解析器与 Rust 都各自编号）",
+    "raw": "【第1题】A【第2题】B",
+    "expected": {
+      "version": 1,
+      "text": "【第1题】A【第2题】B",
+      "segments": [
+        { "kind": "question", "text": "A", "question_no": 1 },
+        { "kind": "question", "text": "B", "question_no": 2 }
+      ]
+    }
+  },
+  {
+    "name": "段内换行与缩进保留，只去首尾空白",
+    "raw": "【第1题】\n  讲讲所有权\n\n    举个例子。  ",
+    "expected": {
+      "version": 1,
+      "text": "【第1题】\n  讲讲所有权\n\n    举个例子。",
+      "segments": [{ "kind": "question", "text": "讲讲所有权\n\n    举个例子。", "question_no": 1 }]
+    }
+  },
+  {
+    "name": "标记出现在句子中间也会被识别",
+    "raw": "好，下一题。【第3题】Redis 持久化了解吗？",
+    "expected": {
+      "version": 1,
+      "text": "好，下一题。【第3题】Redis 持久化了解吗？",
+      "segments": [
+        { "kind": "summary", "text": "好，下一题。" },
+        { "kind": "question", "text": "Redis 持久化了解吗？", "question_no": 3 }
+      ]
+    }
+  },
+  {
+    "name": "三位数题号",
+    "raw": "【第100题】最后一题",
+    "expected": {
+      "version": 1,
+      "text": "【第100题】最后一题",
+      "segments": [{ "kind": "question", "text": "最后一题", "question_no": 100 }]
+    }
+  }
+]

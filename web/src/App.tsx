@@ -6,6 +6,8 @@
 // M3：Agent 保存建议草案 / 工具卡片「去审阅」→ 简历页「建议审阅」选中岗位；档案卡片「查看来源消息」→ 切会话并定位工具卡片；
 // 岗位抽屉 → 固定到对话的岗位（F-04-08，每条消息末尾追加引用行）；定制简历编辑器 ↔ 岗位抽屉 / 建议审阅双向入口。
 // M4：界面发起的平台写票据（抽屉 / 卡片「编辑并重新预览」出票时登记，对话页批准后由界面直接执行，ADR-015）与执行结论横幅。
+// M5：面试页定位目标（岗位抽屉「模拟面试记录」/ 对话页面试横幅「查看报告」→ 面试页选中那场）；
+// 面试页「重新面试」/「转入简历建议」→ 对话页（固定岗位），报告证据 `[P-n]` → 档案页定位，「回到岗位」→ 岗位抽屉。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -138,13 +140,21 @@ export function App() {
     setPage('resume');
   }, []);
 
-  // 固定到对话的岗位（F-04-08）：抽屉「与 Agent 讨论」/「生成定制简历」→ 切到对话页；切方向即取消
+  // 固定到对话的岗位（F-04-08）：抽屉「与 Agent 讨论」/「生成定制简历」/「模拟面试」、面试页「重新面试」/「转入简历建议」→ 切到对话页；切方向即取消
   const [pinnedJob, setPinnedJob] = useState<PinnedJob | null>(null);
   const onUnpin = useCallback(() => setPinnedJob(null), []);
   const pinJob = useCallback((job: JobBrief, draft?: string) => {
     setPinnedJob(job);
     setPage('chat');
     if (draft !== undefined) setDraft(draft);
+  }, []);
+
+  // 面试页定位目标（M5）：抽屉「模拟面试记录」/ 对话页横幅「查看报告」→ 切到面试页并选中那场；面试页取到后即清空
+  const [interviewsFocusId, setInterviewsFocusId] = useState<number | null>(null);
+  const onInterviewFocusHandled = useCallback(() => setInterviewsFocusId(null), []);
+  const openInterview = useCallback((interviewId: number) => {
+    setInterviewsFocusId(interviewId);
+    setPage('interviews');
   }, []);
 
   // 岗位页选中的岗位提升到 App：定制简历编辑器「回到岗位」要能从别的页面打开该岗位的抽屉
@@ -238,7 +248,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [sourceJump, onNotice, t]);
 
-  // 换方向：固定岗位 / 选中的岗位 / 审阅与编辑目标 / 来源消息定位 / 平台写票据与结论都只对旧方向有意义
+  // 换方向：固定岗位 / 选中的岗位 / 审阅与编辑目标 / 来源消息定位 / 平台写票据与结论 / 面试页定位都只对旧方向有意义
   useEffect(() => {
     setPinnedJob(null);
     setSelectedJobId(null);
@@ -247,6 +257,7 @@ export function App() {
     setSourceJump(null);
     setUiWriteTickets({});
     setWriteOutcome(null);
+    setInterviewsFocusId(null);
   }, [projects.projectId]);
 
   // 档案确认 / 拒绝后的全库重评（ADR-013）：结果与当前页面无关，全局提示一次（岗位页另有顶栏常驻提示）
@@ -348,6 +359,7 @@ export function App() {
               onRegisterUiWrite={registerUiWrite}
               onWriteOutcome={setWriteOutcome}
               onFocusBrowser={focusBrowser}
+              onOpenInterview={openInterview}
             />
           ) : null}
           {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
@@ -363,6 +375,7 @@ export function App() {
               selectedJobId={selectedJobId}
               onSelect={setSelectedJobId}
               onDiscuss={(job, draftText) => pinJob(job, draftText)}
+              onOpenInterview={openInterview}
               onOpenReview={openReviewByJob}
               onOpenTailored={openTailored}
               onWriteTicket={registerUiWrite}
@@ -392,7 +405,18 @@ export function App() {
               onProfileRef={focusProfileItemId}
             />
           ) : null}
-          {page === 'interviews' ? <Interviews /> : null}
+          {page === 'interviews' ? (
+            <Interviews
+              projects={projects}
+              stream={stream}
+              onNotice={onNotice}
+              focusId={interviewsFocusId}
+              onFocusHandled={onInterviewFocusHandled}
+              onDiscuss={pinJob}
+              onProfileRef={focusProfileItemId}
+              onBackToJob={backToJob}
+            />
+          ) : null}
         </div>
         <TaskPanel stream={tasks} projectId={projects.projectId} />
       </main>

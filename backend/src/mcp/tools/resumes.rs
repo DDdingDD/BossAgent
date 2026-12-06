@@ -229,7 +229,7 @@ fn tailored_params(p: &SaveTailoredResumeParams) -> Result<Value, AppError> {
 }
 
 /// 预览里的文本摘要：压成单行，超过 `max` 字截断加省略号。
-fn excerpt(text: &str, max: usize) -> String {
+pub(super) fn excerpt(text: &str, max: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= max {
         return line;

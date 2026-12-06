@@ -73,6 +73,9 @@ pub struct AppState {
     pub rescore: Arc<crate::profile::rescore::RescoreScheduler>,
     /// 定制简历保存互斥：数据库提交、文件写入与路径回填必须按同一 revision 顺序完成。
     pub tailored_save_lock: Arc<Mutex<()>>,
+    /// 面试写互斥：创建、完成、放弃与快捷动作的数据库写入串行执行（同一方向至多一场 active 面试）。
+    /// 持锁期间只做数据库写入，不跨 `pi.prompt` 持锁（它要等 Pi 路由循环送回响应）。
+    pub interview_lock: Arc<Mutex<()>>,
     /// 平台写执行器：所有招呼 / 消息 / 换微信的唯一执行入口（串行；ARCH §10.2、§10.7）。
     pub executor: Arc<crate::messaging::PlatformWriteExecutor>,
     /// 持久化熔断的内存镜像（`send` / `page_write`）；启动时从设置读回，重启不自动解除（ARCH §8.4）。
@@ -120,6 +123,7 @@ impl AppState {
             cdp_probe: Arc::new(crate::browser::cdp::ProbeCache::new(Duration::from_secs(2))),
             rescore: Arc::new(crate::profile::rescore::RescoreScheduler::new()),
             tailored_save_lock: Arc::new(Mutex::new(())),
+            interview_lock: Arc::new(Mutex::new(())),
             executor: Arc::new(crate::messaging::PlatformWriteExecutor::production()),
             breaker: Arc::new(crate::zhipin::breaker::CircuitBreaker::new()),
             driver,

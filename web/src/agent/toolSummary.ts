@@ -1,5 +1,5 @@
 // 工具卡片的一行摘要（纯函数，Vitest 在 node 环境直接测试）：从工具名 / 参数 / BossAgent 信封里提取「做了什么」，
-// 让对话里的 M2 / M3 / M4 工具调用一眼可读（解析简历档案 → 写入 N 项、保存岗位评估 × N、保存建议草案 × N、发消息 → 待核对 …）。
+// 让对话里的 M2 / M3 / M4 / M5 工具调用一眼可读（解析简历档案 → 写入 N 项、保存岗位评估 × N、保存建议草案 × N、发消息 → 待核对、提交面试报告 → 总分 …）。
 // 预览态直接用服务端预览标题（与确认卡片同一句）；执行后按 data 的计数本地化；读工具只报版本 / 条数。
 
 import { actionLabelKey, outcomeLabelKey } from '../messaging/write';
@@ -130,6 +130,26 @@ export function toolSummary(input: ToolSummaryInput, t: TranslateFn): string | n
     case 'list_conversations': {
       const n = lengthOf(data, 'items');
       return n === null ? t('tool.summary.listConversations') : t('tool.summary.listConversationsCount', { n });
+    }
+    case 'list_interviews': {
+      const n = lengthOf(data, 'items');
+      return n === null ? t('tool.summary.listInterviews') : t('tool.summary.listInterviewsCount', { n });
+    }
+    case 'get_interview': {
+      const n = lengthOf(data, 'messages');
+      return n === null ? t('tool.summary.getInterview') : t('tool.summary.getInterviewCount', { n });
+    }
+    case 'create_interview': {
+      if (title) return title;
+      // 执行中只能报方案的题量；执行后 data 即 InterviewDetail
+      const n = numberOf(field(data, 'question_target')) ?? numberOf(field(input.args, 'question_target'));
+      return n === null ? null : t('tool.summary.createInterview', { n });
+    }
+    case 'finish_interview': {
+      if (title) return title;
+      // 总分由服务端按方案权重计算，只在执行后的 data 里
+      const score = numberOf(field(data, 'total_score'));
+      return score === null ? null : t('tool.summary.finishInterview', { score });
     }
     case 'send_greeting':
     case 'send_message':

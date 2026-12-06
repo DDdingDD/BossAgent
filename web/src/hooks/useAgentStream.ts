@@ -12,6 +12,7 @@ import type {
   ConfirmationResolved,
   ContentBlock,
   Envelope,
+  InterviewSummary,
   PiAgentEvent,
   PiMessage,
   PiSnapshot,
@@ -62,6 +63,12 @@ export interface ProfileUpdated {
 /** `conversation.update`（M4，方向级：平台写落库 / 会话同步后发出）：岗位 id → 该岗位最近一次事件的 seq，抽屉的沟通小节据此重拉。 */
 export type ConversationUpdated = Record<number, number>;
 
+/** `interview.update`（M5，方向级：面试创建 / 问答落库 / 快捷动作 / 完成 / 中止后发出）：载荷是整份面试摘要。 */
+export interface InterviewUpdated {
+  seq: number;
+  summary: InterviewSummary;
+}
+
 export interface StreamState {
   snapshot: PiSnapshot | null;
   messages: PiMessage[];
@@ -77,6 +84,8 @@ export interface StreamState {
   profileUpdated: ProfileUpdated | null;
   /** 每个岗位最近一次会话变更的 seq（全量同步会连续发出多条，只留最新一条会让先到的岗位漏刷新）。 */
   conversationUpdated: ConversationUpdated;
+  /** 每场面试最近一次变更（面试 id → seq + 摘要）：对话页横幅跟进当前会话的那场，抽屉 / 面试页按岗位或 id 找到自己的。 */
+  interview: Record<number, InterviewUpdated>;
   /** 补偿事件不完整时递增；业务页面据此做权威重载。 */
   dataRevision: number;
   lastSeq: number;
@@ -95,6 +104,7 @@ export type Action =
   | { type: 'jobsUpdated'; payload: unknown; seq: number }
   | { type: 'profileUpdated'; payload: unknown; seq: number }
   | { type: 'conversationUpdated'; jobId: number; seq: number }
+  | { type: 'interviewUpdated'; summary: InterviewSummary; seq: number }
   | { type: 'dataReload' }
   | { type: 'seq'; seq: number };
 
@@ -108,6 +118,7 @@ export const initialState: StreamState = {
   jobsUpdated: null,
   profileUpdated: null,
   conversationUpdated: {},
+  interview: {},
   dataRevision: 0,
   lastSeq: 0,
   connection: 'connecting',
@@ -326,6 +337,41 @@ export function parseConversationUpdated(payload: unknown): { jobId: number; con
   };
 }
 
+/** `interview.update` 载荷 = `InterviewSummary`；缺少 id / 岗位 / 状态 / Pi 会话的摘要不可用 → null（事件丢弃）。计数缺省 0。 */
+export function parseInterviewSummary(payload: unknown): InterviewSummary | null {
+  if (!isRecord(payload)) return null;
+  const id = positiveInt(payload.id);
+  const jobId = positiveInt(payload.job_id);
+  const status = typeof payload.status === 'string' ? payload.status : null;
+  const sessionId = typeof payload.pi_session_id === 'string' ? payload.pi_session_id : null;
+  const job: Record<string, unknown> = isRecord(payload.job) ? payload.job : {};
+  const count = (key: string) => (typeof payload[key] === 'number' ? (payload[key] as number) : 0);
+  if (id === null || jobId === null || status === null || sessionId === null) return null;
+  const text = (value: unknown) => (typeof value === 'string' ? value : '');
+  return {
+    id,
+    project_id: count('project_id'),
+    job_id: jobId,
+    job: { id: jobId, title: text(job.title), company: text(job.company), city: text(job.city), salary_text: text(job.salary_text) },
+    mode: text(payload.mode),
+    difficulty: typeof payload.difficulty === 'string' ? payload.difficulty : null,
+    question_target: typeof payload.question_target === 'number' ? payload.question_target : null,
+    status,
+    pi_session_id: sessionId,
+    asked: count('asked'),
+    answered: count('answered'),
+    hint_count: count('hint_count'),
+    skip_count: count('skip_count'),
+    total_score: typeof payload.total_score === 'number' ? payload.total_score : null,
+    started_at: text(payload.started_at),
+    ended_at: typeof payload.ended_at === 'string' ? payload.ended_at : null,
+  };
+}
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 export function reducer(state: StreamState, action: Action): StreamState {
   switch (action.type) {
     case 'connection':
@@ -347,6 +393,12 @@ export function reducer(state: StreamState, action: Action): StreamState {
       const seen = state.conversationUpdated[action.jobId];
       if (seen !== undefined && action.seq <= seen) return state;
       return { ...state, conversationUpdated: { ...state.conversationUpdated, [action.jobId]: action.seq } };
+    }
+    case 'interviewUpdated': {
+      // 问答每落库一次就发一条：按面试 id 只留最新 seq 的摘要
+      const seen = state.interview[action.summary.id];
+      if (seen !== undefined && action.seq <= seen.seq) return state;
+      return { ...state, interview: { ...state.interview, [action.summary.id]: { seq: action.seq, summary: action.summary } } };
     }
     case 'dataReload':
       return { ...state, dataRevision: state.dataRevision + 1 };
@@ -425,6 +477,11 @@ export function dispatchDataEvent(dispatch: (action: Action) => void, env: Envel
       if (parsed.jobId > 0) dispatch({ type: 'conversationUpdated', jobId: parsed.jobId, seq: env.seq });
       break;
     }
+    case 'interview.update': {
+      const summary = parseInterviewSummary(env.payload);
+      if (summary) dispatch({ type: 'interviewUpdated', summary, seq: env.seq });
+      break;
+    }
     default:
       break;
   }
@@ -483,7 +540,7 @@ export function useAgentStream(projectId: number | null) {
   const handleEnvelope = useCallback((env: Envelope) => {
     const since = lastSeqRef.current;
     lastSeqRef.current = Math.max(since, env.seq);
-    if (env.kind === 'confirmation.created' || env.kind === 'confirmation.resolved' || env.kind === 'jobs.updated' || env.kind === 'profile.updated' || env.kind === 'conversation.update') {
+    if (env.kind === 'confirmation.created' || env.kind === 'confirmation.resolved' || env.kind === 'jobs.updated' || env.kind === 'profile.updated' || env.kind === 'conversation.update' || env.kind === 'interview.update') {
       dispatchDataEvent(dispatch, env, confirmationIdsRef.current);
       return;
     }

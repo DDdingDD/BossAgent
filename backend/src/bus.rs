@@ -26,6 +26,8 @@ pub const KIND_PROFILE_UPDATED: &str = "profile.updated";
 /// 方向级：会话有新增消息或送达 / 换微信状态变化（M4 平台写执行器写入），`payload = {conversation_id, job_id, last_message_at,
 /// last_direction, delivery_state, wechat_exchange_state}`，供前端刷新沟通面板。
 pub const KIND_CONVERSATION_UPDATE: &str = "conversation.update";
+/// 方向级：面试有新消息、快捷动作、完成或中止（M5），`payload = InterviewSummary`，供对话页横幅与面试页刷新。
+pub const KIND_INTERVIEW_UPDATE: &str = "interview.update";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Envelope {

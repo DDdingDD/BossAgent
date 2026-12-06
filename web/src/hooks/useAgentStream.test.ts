@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { dispatchDataEvent, initialState, parseConversationUpdated, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
-import type { ConfirmationResolved, Envelope, Ticket } from '../types';
+import { dispatchDataEvent, initialState, parseConversationUpdated, parseInterviewSummary, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
+import type { ConfirmationResolved, Envelope, InterviewSummary, Ticket } from '../types';
 
 function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
   return {
@@ -180,5 +180,70 @@ describe('conversation.update tracking (M4)', () => {
     const dropped: Action[] = [];
     dispatchDataEvent((action) => dropped.push(action), { kind: 'conversation.update', seq: 51, ts: 't', payload: { conversation_id: 5, job_id: null } }, new Set());
     expect(dropped).toEqual([{ type: 'seq', seq: 51 }]);
+  });
+});
+
+describe('interview.update tracking (M5)', () => {
+  const summary = (id: number, status: string, asked: number): InterviewSummary => ({
+    id,
+    project_id: 1,
+    job_id: 10,
+    job: { id: 10, title: '后端', company: '某公司', city: '上海', salary_text: '20K' },
+    mode: 'technical',
+    difficulty: 'auto',
+    question_target: 8,
+    status,
+    pi_session_id: 's1',
+    asked,
+    answered: 0,
+    hint_count: 0,
+    skip_count: 0,
+    total_score: null,
+    started_at: '2026-12-06T10:00:00Z',
+    ended_at: null,
+  });
+
+  it('keeps the newest summary per interview and clears on project switch', () => {
+    let state = reducer(initialState, { type: 'interviewUpdated', summary: summary(3, 'active', 1), seq: 10 });
+    state = reducer(state, { type: 'interviewUpdated', summary: summary(3, 'completed', 8), seq: 12 });
+    // 问答每落库一次就发一条：迟到的旧事件不能把摘要回滚
+    state = reducer(state, { type: 'interviewUpdated', summary: summary(3, 'active', 2), seq: 11 });
+    state = reducer(state, { type: 'interviewUpdated', summary: summary(4, 'active', 1), seq: 13 });
+    expect(state.interview[3]).toEqual({ seq: 12, summary: summary(3, 'completed', 8) });
+    expect(state.interview[4]?.seq).toBe(13);
+    expect(reducer(state, { type: 'reset' }).interview).toEqual({});
+  });
+
+  it('tolerates partial payloads and drops events without a usable summary', () => {
+    expect(parseInterviewSummary(undefined)).toBeNull();
+    expect(parseInterviewSummary({ id: 0, job_id: 10, status: 'active', pi_session_id: 's1' })).toBeNull();
+    expect(parseInterviewSummary({ id: 3, status: 'active', pi_session_id: 's1' })).toBeNull();
+    expect(parseInterviewSummary({ id: 3, job_id: 10, status: 'active' })).toBeNull();
+    const parsed = parseInterviewSummary({ id: 3, job_id: 10, status: 'active', pi_session_id: 's1', mode: 'technical', total_score: 71 });
+    expect(parsed).toEqual({
+      id: 3,
+      project_id: 0,
+      job_id: 10,
+      job: { id: 10, title: '', company: '', city: '', salary_text: '' },
+      mode: 'technical',
+      difficulty: null,
+      question_target: null,
+      status: 'active',
+      pi_session_id: 's1',
+      asked: 0,
+      answered: 0,
+      hint_count: 0,
+      skip_count: 0,
+      total_score: 71,
+      started_at: '',
+      ended_at: null,
+    });
+
+    const actions: Action[] = [];
+    dispatchDataEvent((action) => actions.push(action), { kind: 'interview.update', seq: 60, ts: 't', payload: { id: 3, job_id: 10, status: 'active', pi_session_id: 's1' } }, new Set());
+    expect(actions.map((action) => action.type)).toEqual(['seq', 'interviewUpdated']);
+    const dropped: Action[] = [];
+    dispatchDataEvent((action) => dropped.push(action), { kind: 'interview.update', seq: 61, ts: 't', payload: { id: 3, job_id: 10, status: 'active' } }, new Set());
+    expect(dropped).toEqual([{ type: 'seq', seq: 61 }]);
   });
 });

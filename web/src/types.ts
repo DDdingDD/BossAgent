@@ -9,7 +9,7 @@ export type Locale = 'zh-CN' | 'en';
 export interface Envelope {
   seq: number;
   project_id?: number | null;
-  kind: 'agent.event' | 'pi.state' | 'confirmation.created' | 'confirmation.resolved' | 'task.event' | 'conversation.update' | string;
+  kind: 'agent.event' | 'pi.state' | 'confirmation.created' | 'confirmation.resolved' | 'task.event' | 'conversation.update' | 'interview.update' | string;
   ts: string;
   payload: unknown;
 }
@@ -683,6 +683,115 @@ export interface BreakerResetResult {
   breaker: BreakerSnapshot;
 }
 
+/* ---------- 模拟面试（M5：PRD §3.8；ARCH §6.6、§7.10、§9.2、§9.3） ---------- */
+
+/** 面试模式：comprehensive 综合面 / technical 技术面 / behavioral 行为面 / hr HR 面 / project_deep_dive 项目深挖。 */
+export type InterviewMode = 'comprehensive' | 'technical' | 'behavioral' | 'hr' | 'project_deep_dive' | string;
+/** 难度：auto 自适应 / basic 基础 / advanced 进阶 / pressure 压力面。 */
+export type InterviewDifficulty = 'auto' | 'basic' | 'advanced' | 'pressure' | string;
+/** active 进行中 / completed 已完成（带报告）/ aborted 已中止（问答保留、无报告）。 */
+export type InterviewStatus = 'active' | 'completed' | 'aborted' | string;
+/** 消息角色：interviewer 面试官（Agent）/ candidate 候选人 / system 界面发起的提示与跳过。 */
+export type InterviewRole = 'interviewer' | 'candidate' | 'system' | string;
+/** question 题 / answer 回答 / followup 追问 / hint 提示 / skip 跳过 / summary 面试官的普通发言与点评。 */
+export type InterviewKind = 'question' | 'answer' | 'followup' | 'hint' | 'skip' | 'summary' | string;
+/** 对话页快捷动作（`POST /api/interviews/:id/action`）：只向 Agent 发系统提示，面试保持 active。 */
+export type InterviewActionKind = 'hint' | 'next' | 'skip' | 'finish';
+
+/** 面试摘要（列表项 / `interview.update` 载荷 / 岗位 `related.interviews`）。 */
+export interface InterviewSummary {
+  id: number;
+  project_id: number;
+  job_id: number;
+  job: JobBrief;
+  mode: InterviewMode;
+  difficulty: InterviewDifficulty | null;
+  /** 计划题量（6 / 8 / 10）。 */
+  question_target: number | null;
+  status: InterviewStatus;
+  /** 创建时绑定的 Pi 会话 id：问答捕获与快捷动作只认它。 */
+  pi_session_id: string;
+  /** 已问题数（`kind = question` 的去重题号数）。 */
+  asked: number;
+  /** 有回答行的题号数。 */
+  answered: number;
+  /** 用户主动请求提示的次数。 */
+  hint_count: number;
+  skip_count: number;
+  /** 完成后的总分（20–100，服务端按方案权重计算）；未完成 / 已中止为 null。 */
+  total_score: number | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+/** 方案里的评估维度；`weight` 合计 100。逐题主题 `outline` 只回给 Agent，不出 REST / 界面。 */
+export interface InterviewDimension {
+  key: string;
+  name: string;
+  weight: number;
+}
+
+export interface InterviewPlanView {
+  dimensions: InterviewDimension[];
+  based_on_resume: boolean;
+}
+
+/** 一条不足的证据：answer 回答原文（带 `quote`）/ profile 已确认档案项（带 `[P-n]` 引用）/ to_confirm 待确认。 */
+export interface InterviewEvidence {
+  source: 'answer' | 'profile' | 'to_confirm' | string;
+  quote?: string;
+  ref?: string;
+}
+
+export interface InterviewWeakness {
+  point: string;
+  evidence: InterviewEvidence[];
+}
+
+/** 一题的点评；跳过 / 未作答的题也有一份。 */
+export interface InterviewQuestionReview {
+  question_no: number;
+  highlights: string[];
+  weaknesses: InterviewWeakness[];
+  reference_points: string[];
+}
+
+/** JD 对照：covered 已覆盖 / gap 缺口 / not_applicable 岗位不要求（带 `reason`）。 */
+export interface InterviewJdGap {
+  /** JD 原文（逐字）。 */
+  jd_quote: string;
+  status: 'covered' | 'gap' | 'not_applicable' | string;
+  reason?: string;
+}
+
+/** 报告视图（已完成面试的 `report`）：规范化报告 + 服务端计算的总分 + Markdown 文件路径（相对 HOME）。 */
+export interface InterviewReport {
+  dimensions: { key: string; score: number; comment: string }[];
+  questions: InterviewQuestionReview[];
+  jd_gaps: InterviewJdGap[];
+  improvements: string[];
+  resume_suggestions: string[];
+  total_score: number;
+  file_path: string | null;
+}
+
+export interface InterviewMessage {
+  id: number;
+  role: InterviewRole;
+  kind: InterviewKind;
+  /** 首题提出之前的开场与总评为 0。 */
+  question_no: number;
+  content: string;
+  created_at: string;
+}
+
+/** 面试详情（`GET /api/interviews/:id`）：摘要 + 方案视图 + 报告 + 问答记录。 */
+export interface InterviewDetail extends InterviewSummary {
+  plan: InterviewPlanView;
+  report: InterviewReport | null;
+  messages: InterviewMessage[];
+}
+
 /* ---------- 岗位库：ARCH §9.2「岗位」、PRD F-02-08 / F-06-01 / F-06-02 ---------- */
 
 /** 公司信息（sidecar `brand`）：空串表示 BOSS 未给出。 */
@@ -746,12 +855,13 @@ export interface JobCard {
   similarity_key: string | null;
 }
 
-/** M3 / M4：候选人记录、定制简历摘要与 HR 会话摘要可读；面试在 M5 接入前恒空。 */
+/** M3–M5：候选人记录、定制简历摘要、面试摘要与 HR 会话摘要。 */
 export interface JobRelated {
   candidate: CandidateRecord | null;
   /** 该岗位的定制简历摘要（最近的在前）。 */
   resumes: TailoredSummary[];
-  interviews: unknown[];
+  /** 该岗位的面试摘要（M5，最近的在前，≤ 20 条）。 */
+  interviews: InterviewSummary[];
   /** 该岗位与 HR 的会话摘要（M4，内容已脱敏）；平台上还没有会话为 null。 */
   conversation: ConversationSummary | null;
 }

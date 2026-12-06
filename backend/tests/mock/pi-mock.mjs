@@ -11,10 +11,15 @@
 //                    用于确定性地让两个生命周期操作重叠（文件位于 PI_CODING_AGENT_DIR）。
 // - 特殊消息：含 "tool" → 发出 tool_execution_* 事件；含 "confirm" → 工具结果为确认信封（isError:true）；
 //   含 "health" → entry_appended(bossagent.health)；含 "slow" → 拉长流式时间（abort 测试）；含 "boom" → 中途 exit(7)。
+// - 脚本回复：每次 prompt 先取 `<PI_CODING_AGENT_DIR>/mock-replies.json` 的第一条（取走即从文件里删掉），没有则用固定回复。
+//   回复带面试标记（【第N题】【追问】【提示】【点评】）时，用扩展目录下的 interview-turn.mjs（与随包扩展同一个文件）
+//   拆段，并在 assistant message_end **之前**发出 entry_appended(bossagent.interview_turn)——与 Pi 1.6.x 先通知扩展、
+//   后通知 RPC 订阅者的顺序一致；解析器没加载却收到带标记的回复 → exit(9)。
 // - get_state 额外回显 env 键名 / argv / cwd，供白名单测试断言。
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 
 // ---------- 输出 ----------
@@ -43,6 +48,15 @@ const extension = arg("-e");
 const toolsPattern = arg("--tools") ?? "";
 const modelArg = arg("--model");
 const approve = argv.includes("--approve");
+
+// 面试回合解析器：mock 不执行 bossagent.ts，直接导入它旁边的 interview-turn.mjs（测试把它复制到扩展目录）
+let parseInterviewTurn = null;
+if (extension) {
+  const parserFile = join(dirname(extension), "interview-turn.mjs");
+  if (existsSync(parserFile)) {
+    ({ parseInterviewTurn } = await import(pathToFileURL(parserFile).href));
+  }
+}
 
 // ---------- 剧本与模型 ----------
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? "";
@@ -87,6 +101,22 @@ function appendEntry(entry) {
   appendFileSync(currentFile, JSON.stringify({ id: `e${++entrySeq}`, parentId: null, timestamp: now(), ...entry }) + "\n");
 }
 
+/** 取走脚本回复队列（`<agentDir>/mock-replies.json`，字符串数组）的第一条；没有可用回复 → null。 */
+function takeReply() {
+  if (!agentDir) return null;
+  const file = join(agentDir, "mock-replies.json");
+  let list;
+  try {
+    list = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const [first, ...rest] = list;
+  writeFileSync(file, JSON.stringify(rest));
+  return typeof first === "string" ? first : null;
+}
+
 function readSessionName(file) {
   try {
     const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
@@ -128,14 +158,28 @@ async function runTurn(text) {
   await sleep(slow ? 3000 : 150);
   if (abortRequested) return finish(true);
 
-  const reply = `你说的是「${text}」。这是 mock 回复，含 U+2028与 U+2029分隔符。`;
+  const reply = takeReply() ?? `你说的是「${text}」。这是 mock 回复，含 U+2028与 U+2029分隔符。`;
   const assistant = { role: "assistant", content: [{ type: "text", text: "" }], timestamp: now() };
   await emit({ type: "message_start", message: assistant });
-  for (const chunk of ["你好", "，", "mock", "！"]) {
+  // 按 80 个字符切块流式输出（u 标志：不拆开代理对）
+  for (const chunk of reply.match(/[\s\S]{1,80}/u) ?? []) {
     if (abortRequested) return finish(true);
     await sleep(slow ? 600 : 40);
     assistant.content[0].text += chunk;
     await emit({ type: "message_update", message: assistant, assistantMessageEvent: { type: "text_delta", delta: chunk } });
+  }
+  // 带标记的回合：条目先于同一条 assistant 的 message_end 到达（真实 Pi 里由扩展钩子同步追加）
+  if (!parseInterviewTurn && /【/.test(reply)) {
+    err("reply has interview markers but interview-turn.mjs was not loaded");
+    process.exit(9);
+  }
+  const turn = parseInterviewTurn ? parseInterviewTurn(reply) : null;
+  if (turn) {
+    appendEntry({ type: "custom", customType: "bossagent.interview_turn", data: turn });
+    await emit({
+      type: "entry_appended",
+      entry: { type: "custom", customType: "bossagent.interview_turn", data: turn, id: `e${entrySeq}`, parentId: null, timestamp: now() },
+    });
   }
   await emit({ type: "message_end", message: assistant });
   appendEntry({ type: "message", message: assistant });

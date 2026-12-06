@@ -1,12 +1,16 @@
 //! Pi 事件路由（ARCH §6.6、附录 A）：把 Pi 原始事件翻译成对 BossAgent 有意义的"效果"。
 //!
-//! 纯函数式（不做 I/O），由 `manager` 消费效果：状态机迁移、自动命名、会话索引同步、健康工具数。
+//! 纯函数式（不做 I/O），由 `manager` 消费效果：状态机迁移、自动命名、会话索引同步、健康工具数、面试问答文本。
 //! `agent.event` 透传与 `confirmation.created` 的发布不在此处（后者由 MCP 层在签发票据时发布，避免重复卡片）。
 
 use serde_json::Value;
 
+use crate::interviews::capture::{self, Captured};
+
 /// 扩展 `pi.appendEntry("bossagent.health", …)` 的自定义条目类型（§5.5）。
 pub const HEALTH_ENTRY: &str = "bossagent.health";
+/// 扩展 `pi.appendEntry("bossagent.interview_turn", …)`：带标记的面试官回合，先于同一条 assistant `message_end` 到达。
+pub const INTERVIEW_TURN_ENTRY: &str = "bossagent.interview_turn";
 /// UI 发出的系统类提示词前缀（确认同意等），不作为会话标题。
 pub const SYSTEM_PROMPT_PREFIX: &str = "[BossAgent";
 /// 自动标题长度（字符数）。
@@ -28,11 +32,15 @@ pub struct Effects {
     pub rescan: bool,
     /// `extension_error`：随包扩展抛错
     pub extension_error: Option<String>,
+    /// `message_end` 里可能与面试有关的文本（面试官回合 / 发言、候选人回答）；落库在 `manager`。
+    pub interview: Option<Captured>,
 }
 
 #[derive(Debug, Default)]
 pub struct PiEventRouter {
     seen_user_message: bool,
+    /// 刚收到、还没被 assistant `message_end` 消费的面试回合条目。
+    armed_turn: Option<capture::Turn>,
 }
 
 impl PiEventRouter {
@@ -43,26 +51,54 @@ impl PiEventRouter {
     /// 会话切换 / 新建后调用：自动命名只针对新会话的首条用户消息。
     pub fn reset_session(&mut self) {
         self.seen_user_message = false;
+        self.armed_turn = None;
     }
 
     pub fn on_event(&mut self, event: &Value) -> Effects {
         let mut fx = Effects::default();
         match event["type"].as_str().unwrap_or_default() {
             "agent_start" => fx.agent_started = true,
-            "agent_settled" => fx.settled = Some(event["aborted"] == true),
+            "agent_settled" => {
+                // 回合结束：没被消费的条目是陈旧的，不能带进下一回合
+                self.armed_turn = None;
+                fx.settled = Some(event["aborted"] == true);
+            }
             "message_end" => {
-                if event["message"]["role"] == "user" && !self.seen_user_message {
-                    self.seen_user_message = true;
-                    let text = message_text(&event["message"]["content"]);
-                    if !is_system_prompt(&text) {
-                        fx.auto_title = Some(title_from_message(&text));
+                let message = &event["message"];
+                let text = message_text(&message["content"]);
+                match message["role"].as_str().unwrap_or_default() {
+                    "user" => {
+                        if !self.seen_user_message {
+                            self.seen_user_message = true;
+                            if !is_system_prompt(&text) {
+                                fx.auto_title = Some(title_from_message(&text));
+                            }
+                        }
+                        // 候选人的回答；UI 系统类提示词（确认、快捷动作）与斜杠命令不算
+                        if !is_system_prompt(&text) {
+                            fx.interview = Some(Captured::Answer(text));
+                        }
                     }
+                    "assistant" => {
+                        fx.interview = match self.armed_turn.take() {
+                            Some(turn) => Some(Captured::Turn(turn)),
+                            None if text.trim().is_empty() => None,
+                            None => Some(Captured::Summary(text)),
+                        };
+                    }
+                    _ => {}
                 }
             }
             "entry_appended" => {
                 fx.rescan = true;
-                if event["entry"]["customType"] == HEALTH_ENTRY {
-                    fx.health_tools = event["entry"]["data"]["tools"].as_array().map(|t| t.len());
+                let entry = &event["entry"];
+                if entry["customType"] == HEALTH_ENTRY {
+                    fx.health_tools = entry["data"]["tools"].as_array().map(|t| t.len());
+                } else if entry["customType"] == INTERVIEW_TURN_ENTRY
+                    && let Some(turn) = capture::parse_turn(&entry["data"])
+                {
+                    // 形状不合法的条目忽略：这条消息随后按普通助手发言落库
+                    self.armed_turn = Some(turn);
                 }
             }
             "session_info_changed" => {
@@ -138,7 +174,52 @@ pub fn title_from_message(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interviews::capture::{Segment, Turn};
     use serde_json::json;
+
+    #[test]
+    fn interview_turn_entry_arms_the_next_assistant_message() {
+        let mut router = PiEventRouter::new();
+        let entry = |text: &str, segments: Value| {
+            json!({"type":"entry_appended","entry":{"type":"custom","customType":"bossagent.interview_turn","data":{"version":1,"text":text,"segments":segments}}})
+        };
+        let assistant = |text: &str| json!({"type":"message_end","message":{"role":"assistant","content":text}});
+        let turn = entry("【第1题】讲讲所有权", json!([{ "kind": "question", "text": "讲讲所有权", "question_no": 1 }]));
+
+        // 带标记的回合：条目先到（本身不产出待落库文本），随后的 assistant message_end 消费它
+        let fx = router.on_event(&turn);
+        assert!(fx.rescan && fx.interview.is_none());
+        let fx = router.on_event(&assistant("【第1题】讲讲所有权"));
+        assert_eq!(fx.interview, Some(Captured::Turn(Turn { segments: vec![Segment { kind: "question".into(), text: "讲讲所有权".into(), question_no: Some(1) }] })));
+        // 条目只消费一次：之后不带标记的消息是普通发言；空文本（只有工具调用）不记
+        assert_eq!(router.on_event(&assistant("不错")).interview, Some(Captured::Summary("不错".into())));
+        assert_eq!(router.on_event(&assistant("  ")).interview, None);
+
+        // 形状不合法的条目被忽略 → 这条消息回退成普通发言
+        assert!(router.on_event(&entry("原文", json!([{ "kind": "summary", "text": "不在原文里" }]))).interview.is_none());
+        assert_eq!(router.on_event(&assistant("【第2题】原文")).interview, Some(Captured::Summary("【第2题】原文".into())));
+
+        // 陈旧的条目不跨回合：agent_settled / 会话切换后清空
+        router.on_event(&turn);
+        router.on_event(&json!({"type":"agent_settled","aborted":false}));
+        assert_eq!(router.on_event(&assistant("下一位")).interview, Some(Captured::Summary("下一位".into())));
+        router.on_event(&turn);
+        router.reset_session();
+        assert_eq!(router.on_event(&assistant("新会话")).interview, Some(Captured::Summary("新会话".into())));
+    }
+
+    #[test]
+    fn user_messages_become_answers_unless_they_are_system_prompts() {
+        let mut router = PiEventRouter::new();
+        let user = |text: &str| json!({"type":"message_end","message":{"role":"user","content":text}});
+        let pinned = "所有权是值语义\n\n[岗位 #7] 某公司";
+        assert_eq!(router.on_event(&user(pinned)).interview, Some(Captured::Answer(pinned.into())), "岗位引用行由落库一侧剥离");
+        for system in ["[BossAgent 面试：提示] 请就当前这一题给出提示", "/skill:mock-interview 岗位#7", "[BossAgent 确认] 用户已批准"] {
+            assert_eq!(router.on_event(&user(system)).interview, None, "{system}");
+        }
+        // 非用户 / 助手消息（工具结果）与面试无关
+        assert_eq!(router.on_event(&json!({"type":"message_end","message":{"role":"toolResult","content":"x"}})).interview, None);
+    }
 
     #[test]
     fn lifecycle_effects_follow_arch_sequence() {

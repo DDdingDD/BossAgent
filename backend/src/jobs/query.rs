@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::api::rest::query_u64;
 use crate::conversations::{self, ConversationSummary};
 use crate::error::AppError;
+use crate::interviews::{self, InterviewSummary};
 use crate::jobs::assessment::AgentAssessment;
 use crate::jobs::normalize::edu_level;
 use crate::resumes::tailored::{self, TailoredSummary};
@@ -365,21 +366,22 @@ impl From<JobRow> for JobCard {
     }
 }
 
-/// 关联信息（ARCH §9.2「详情 / 关联」）：M3 起填充候选与定制简历摘要；M4 起填充会话摘要（没有会话为 `null`）；面试记录在接入前恒空。
+/// 关联信息（ARCH §9.2「详情 / 关联」）：M3 起填充候选与定制简历摘要；M4 起填充会话摘要（没有会话为 `null`）；
+/// M5 起填充该岗位的模拟面试摘要（至多 [`interviews::RELATED_MAX`] 条，最新在前）。
 #[derive(Debug, Clone, Serialize)]
 pub struct Related {
     /// 本方向 `candidates` 表的记录 `{status, note, created_at, updated_at}`；尚未加入候选为 `null`。
     pub candidate: Option<Value>,
     /// 该岗位的定制简历摘要（PRD F-06-02），最近更新在前。
     pub resumes: Vec<TailoredSummary>,
-    pub interviews: Vec<Value>,
+    pub interviews: Vec<InterviewSummary>,
     /// 该岗位的会话摘要（PRD F-10-01）；从未同步到会话为 `null`。
     pub conversation: Option<ConversationSummary>,
 }
 
 impl Related {
-    fn new(candidate: Option<Value>, resumes: Vec<TailoredSummary>, conversation: Option<ConversationSummary>) -> Self {
-        Self { candidate, resumes, interviews: Vec::new(), conversation }
+    fn new(candidate: Option<Value>, resumes: Vec<TailoredSummary>, interviews: Vec<InterviewSummary>, conversation: Option<ConversationSummary>) -> Self {
+        Self { candidate, resumes, interviews, conversation }
     }
 }
 
@@ -424,29 +426,30 @@ pub async fn list(state: &AppState, filter: &JobFilter) -> Result<JobList, AppEr
 
 /// 详情（PRD F-02-06：查看详情后清零 `is_new`）；不属于该方向的 id 同样 404。
 pub async fn get(state: &AppState, id: i64, project_id: i64) -> Result<JobDetail, AppError> {
-    let (row, candidate, resumes, conversation) = state
+    let (row, candidate, resumes, interviews, conversation) = state
         .db
         .with_conn(move |c| {
             let Some(mut row) = JobRepo::get(c, id)?.filter(|r| r.project_id == project_id) else {
-                return Ok((None, None, Vec::new(), None));
+                return Ok((None, None, Vec::new(), Vec::new(), None));
             };
             let candidate = JobRepo::candidate(c, project_id, row.id)?;
             let resumes = tailored::job_summaries(c, project_id, &row)?;
+            let interviews = interviews::job_summaries(c, project_id, &row)?;
             let conversation = conversations::job_summary(c, &row)?;
             if row.is_new {
                 JobRepo::clear_is_new(c, row.id)?;
                 row.is_new = false;
             }
-            Ok((Some(row), candidate, resumes, conversation))
+            Ok((Some(row), candidate, resumes, interviews, conversation))
         })
         .await?;
     let row = row.ok_or_else(|| AppError::not_found("岗位不存在"))?;
-    Ok(JobDetail::new(row, Related::new(candidate, resumes, conversation)))
+    Ok(JobDetail::new(row, Related::new(candidate, resumes, interviews, conversation)))
 }
 
 /// 关联信息单独读取：不动 `is_new`（界面打开详情时才清零）。
 pub async fn related(state: &AppState, id: i64, project_id: i64) -> Result<Related, AppError> {
-    let (row, candidate, resumes, conversation) = state
+    let (row, candidate, resumes, interviews, conversation) = state
         .db
         .with_conn(move |c| {
             let row = JobRepo::get(c, id)?.filter(|r| r.project_id == project_id);
@@ -458,15 +461,19 @@ pub async fn related(state: &AppState, id: i64, project_id: i64) -> Result<Relat
                 Some(r) => tailored::job_summaries(c, project_id, r)?,
                 None => Vec::new(),
             };
+            let interviews = match &row {
+                Some(r) => interviews::job_summaries(c, project_id, r)?,
+                None => Vec::new(),
+            };
             let conversation = match &row {
                 Some(r) => conversations::job_summary(c, r)?,
                 None => None,
             };
-            Ok((row, candidate, resumes, conversation))
+            Ok((row, candidate, resumes, interviews, conversation))
         })
         .await?;
     row.ok_or_else(|| AppError::not_found("岗位不存在"))?;
-    Ok(Related::new(candidate, resumes, conversation))
+    Ok(Related::new(candidate, resumes, interviews, conversation))
 }
 
 #[cfg(test)]

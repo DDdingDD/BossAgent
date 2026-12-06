@@ -1,9 +1,9 @@
-//! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、状态等待）；MCP 相关见 [`mcp`]；WebSocket 客户端见 [`ws`]；
+//! 集成测试共用装配：Pi 进程相关（mock Pi 包、剧本、脚本回复、状态等待）；MCP 相关见 [`mcp`]；WebSocket 客户端见 [`ws`]；
 //! 假 sidecar（`tokio::io::simplex` 脚本化回放）见 [`fake_sidecar`]；BOSS wapi mock 与设置键小工具见 [`boss_mock`]；
 //! 回环 MQTT-over-WebSocket mock broker 见 [`mqtt_mock`]；回环 WebDriver mock（按脚本标记路由）见 [`webdriver_mock`]；
 //! 回环 CDP mock（假扮 Chrome DevTools 端点）见 [`cdp_mock`]；岗位库测试数据集见 [`jobs`]；
 //! 平台写装配（preview → approve → execute 小工具）见 [`writes`]；
-//! 假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]。
+//! 假任务（占住串行槽位但不跑执行器）见 [`launch_fake_task`]；模拟面试的脚本回复、直接入库与快捷动作小工具也在本文件。
 #![allow(dead_code)]
 
 pub mod boss_mock;
@@ -19,9 +19,11 @@ pub mod ws;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use axum::http::{Method, StatusCode};
 use bossagent_backend::agent::{models, PiStatus};
 use bossagent_backend::api::rest::projects::create_project;
 use bossagent_backend::state::AppState;
+use bossagent_backend::storage::repos::interviews::InterviewRepo;
 use bossagent_backend::storage::repos::projects::Project;
 use bossagent_backend::storage::repos::settings::{project_model_key, SettingsRepo, KEY_PI_PACKAGE_DIR};
 use bossagent_backend::storage::repos::tasks::{TaskRepo, TaskRow};
@@ -63,6 +65,59 @@ pub fn set_scenario(state: &AppState, scenario: &str) {
     let dir = &state.paths.agent_pi;
     std::fs::create_dir_all(dir).expect("create agent pi dir");
     std::fs::write(dir.join("mock-scenario"), scenario).expect("write scenario");
+}
+
+/// 把随包扩展旁边的面试回合解析器复制到测试 Home 的扩展目录：mock Pi 从 `-e` 所在目录导入它，
+/// 用来把带标记的脚本回复拆成 `bossagent.interview_turn` 条目。
+pub fn copy_interview_extension(state: &AppState) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("resources").join("pi-extensions").join("interview-turn.mjs");
+    let dir = state.paths.resource_dir.join("pi-extensions");
+    std::fs::create_dir_all(&dir).expect("create pi-extensions dir");
+    std::fs::copy(src, dir.join("interview-turn.mjs")).expect("copy interview-turn.mjs");
+}
+
+/// 写入 mock Pi 的脚本回复队列：之后每次 prompt 取走第一条作为助手回复（取走即从文件里删掉）；
+/// 队列空了沿用 mock 的固定回复。
+pub fn set_replies(state: &AppState, replies: &[&str]) {
+    let dir = &state.paths.agent_pi;
+    std::fs::create_dir_all(dir).expect("create agent pi dir");
+    std::fs::write(dir.join("mock-replies.json"), serde_json::to_string(replies).expect("serialize replies")).expect("write mock replies");
+}
+
+/// 不经 MCP，直接入库一场绑定在 `pi_session_id` 上的进行中面试（技术面 · 自适应 · 6 题），返回面试 id。
+pub async fn seed_active_interview(state: &AppState, project_id: i64, job_id: i64, pi_session_id: &str) -> i64 {
+    let keys = ["rust_basics", "concurrency", "storage", "system_design", "soft_skills"];
+    let dimensions: Vec<Value> = keys.iter().map(|k| json!({ "key": k, "name": k, "weight": 20 })).collect();
+    let plan = json!({ "dimensions": dimensions, "outline": [], "based_on_resume": true }).to_string();
+    let ts = bossagent_backend::util::now_iso();
+    let (pi_session_id, ts) = (pi_session_id.to_owned(), ts);
+    state
+        .db
+        .with_conn(move |c| InterviewRepo::insert(c, project_id, job_id, "technical", Some("auto"), Some(6), &plan, &pi_session_id, &ts))
+        .await
+        .expect("seed active interview")
+}
+
+/// 轮询 `GET /api/interviews/:id?project_id=` 直到 `pred` 对详情成立（10 s），返回该详情。
+pub async fn wait_interview(state: &AppState, project_id: i64, id: i64, pred: impl Fn(&Value) -> bool + Send) -> Value {
+    let uri = format!("/api/interviews/{id}?project_id={project_id}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, body) = mcp::rest(state, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let detail = body["data"].clone();
+        if pred(&detail) {
+            return detail;
+        }
+        assert!(Instant::now() < deadline, "面试 {id} 未在期限内满足条件：{detail}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 对话页快捷动作 `POST /api/interviews/:id/action` `{kind}` → `(状态码, 响应体)`。
+pub async fn interview_action(state: &AppState, project_id: i64, id: i64, kind: &str) -> (StatusCode, Value) {
+    let uri = format!("/api/interviews/{id}/action?project_id={project_id}");
+    mcp::rest(state, Method::POST, &uri, Some(&json!({ "kind": kind }))).await
 }
 
 /// 装配隔离的 AppState（端口固定 43127，oneshot 测试用），并把 `pi.package_dir` 指向 mock 包。

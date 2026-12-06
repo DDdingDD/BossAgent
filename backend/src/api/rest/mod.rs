@@ -10,6 +10,7 @@ pub mod conversations;
 pub mod dev;
 pub mod env;
 pub mod health;
+pub mod interviews;
 pub mod jobs;
 pub mod messaging;
 pub mod profile;
@@ -44,6 +45,7 @@ pub fn router() -> Router<AppState> {
         .merge(profile::router())
         .merge(suggestions::router())
         .merge(tailored::router())
+        .merge(interviews::router())
         .merge(conversations::router())
         .merge(messaging::router())
         .merge(attempts::router())
