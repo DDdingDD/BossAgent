@@ -939,7 +939,7 @@
       "selectHint": "选择左侧的一场面试查看详情",
       "loadFailed": "面试记录加载失败：{{message}}",
       "missing": "这场面试不存在（已删除，或属于别的方向）",
-      "itemMeta": "已问 {{asked}}/{{target}} 题 · {{time}}",
+      "itemMeta": "已问 {{asked}}/{{target}} 题",
       "score": "总分 {{score}}",
       "planTitle": "面试方案",
       "planHint": "权重在创建面试时确定；逐题主题只有 Agent 知道，不在这里展示。",

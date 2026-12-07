@@ -536,16 +536,46 @@ struct Live {
 }
 
 async fn live() -> Live {
+    live_with_scenario("ready").await
+}
+
+async fn live_with_scenario(scenario: &str) -> Live {
     let home = tempfile::tempdir().unwrap();
-    let s = mock_state(home.path(), "ready").await;
+    let s = mock_state(home.path(), scenario).await;
     // 解析器要在 Pi 启动前就位：mock 启动时从扩展目录导入它
     copy_interview_extension(&s);
     let p = project(&s, "后端").await;
     let other = project(&s, "前端").await;
     let job = seed_job(&s, p.id, "j-1", "Rust 开发", "某公司").await;
+    // Pi 首次启动也会用 new_session 建会话；装配阶段先放行，Ready 后重新武装门闩。
+    if scenario == "ready-session-change-gate" {
+        release_mock_gate(&s);
+    }
     s.pi.start_current(&s).await.unwrap();
     let session_id = wait_status(&s, PiStatus::Ready).await.session.unwrap().id.unwrap();
+    if scenario == "ready-session-change-gate" {
+        for name in ["mock-session-change-release", "mock-session-change-entered"] {
+            std::fs::remove_file(s.paths.agent_pi.join(name)).unwrap();
+        }
+    }
     Live { _home: home, s, project_id: p.id, other_id: other.id, job, session_id }
+}
+
+fn release_mock_gate(s: &AppState) {
+    std::fs::write(s.paths.agent_pi.join("mock-session-change-release"), b"release").unwrap();
+}
+
+/// 等 mock Pi 确实停在 new_session / switch_session 改状态之前；超时也先放行，避免遗留挂死进程。
+async fn wait_mock_gate(s: &AppState) {
+    let entered = s.paths.agent_pi.join("mock-session-change-entered");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entered.exists() {
+        if Instant::now() >= deadline {
+            release_mock_gate(s);
+            panic!("mock Pi 没有进入会话切换门闩");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// 创建参数：技术面 · 自适应 · 8 题。
@@ -760,6 +790,105 @@ async fn leaving_a_session_aborts_its_interview_and_stops_capture() {
     let (status, body) = rest(s, Method::POST, &format!("/api/sessions/{}/switch", row_a["id"].as_i64().unwrap()), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(interview_updates(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn create_during_new_session_rpc_is_reconciled_before_the_switch_returns() {
+    if skip_without_node() {
+        return;
+    }
+    let f = live_with_scenario("ready-session-change-gate").await;
+    let s = &f.s;
+
+    // RPC 已受理但还没改 Pi 会话：此时创建仍绑定旧会话，切换完成前必须由第二次复核中止。
+    let switching = tokio::spawn({
+        let s = s.clone();
+        async move { rest(&s, Method::POST, "/api/sessions", None).await }
+    });
+    wait_mock_gate(s).await;
+    let created = interviews::create(s, f.project_id, &create_input(f.job)).await;
+    release_mock_gate(s);
+    let created = created.expect("RPC 窗口内旧会话仍是当前会话").summary;
+    assert_eq!(created.pi_session_id, f.session_id);
+
+    let (status, body) = switching.await.expect("new session task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let new_session = s.pi.snapshot().session.unwrap().id.unwrap();
+    assert_ne!(new_session, f.session_id);
+    let stale = get(s, &format!("/api/interviews/{}", created.id)).await;
+    assert_eq!((stale["status"].as_str(), stale["pi_session_id"].as_str()), (Some(STATUS_ABORTED), Some(f.session_id.as_str())));
+    let aborts: Vec<_> = audit(s, f.project_id).await.into_iter().filter(|(action, _)| action == "interview.abort").collect();
+    assert_eq!(aborts.len(), 1, "{aborts:?}");
+    assert_eq!(aborts[0].1["reason"], "session_new");
+
+    // 切换后的正常创建绑定新会话；旧会话没有遗留 active 行。
+    let current = interviews::create(s, f.project_id, &create_input(f.job)).await.unwrap().summary;
+    assert_eq!(current.pi_session_id, new_session);
+    assert_eq!(ids(&get(s, "/api/interviews?status=active").await), [current.id]);
+}
+
+#[tokio::test]
+async fn create_during_switch_session_rpc_is_reconciled_and_same_session_switch_is_a_noop() {
+    if skip_without_node() {
+        return;
+    }
+    let f = live_with_scenario("ready-session-change-gate").await;
+    let s = &f.s;
+    // 先建立第二个会话并切回第一个；预置 release 让准备步骤不被门闩挡住。
+    release_mock_gate(s);
+    let (status, body) = rest(s, Method::POST, "/api/sessions", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session_b = s.pi.snapshot().session.unwrap().id.unwrap();
+    let items = get(s, "/api/sessions").await["items"].as_array().unwrap().clone();
+    let row_of = |session: &str| items.iter().find(|item| item["pi_session_id"] == session).expect("会话在列表里").clone();
+    let (row_a, row_b) = (row_of(&f.session_id), row_of(&session_b));
+    let (status, body) = rest(s, Method::POST, &format!("/api/sessions/{}/switch", row_a["id"].as_i64().unwrap()), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for name in ["mock-session-change-release", "mock-session-change-entered"] {
+        std::fs::remove_file(s.paths.agent_pi.join(name)).unwrap();
+    }
+    let switching = tokio::spawn({
+        let s = s.clone();
+        let uri = format!("/api/sessions/{}/switch", row_b["id"].as_i64().unwrap());
+        async move { rest(&s, Method::POST, &uri, None).await }
+    });
+    wait_mock_gate(s).await;
+    let created = interviews::create(s, f.project_id, &create_input(f.job)).await;
+    release_mock_gate(s);
+    let created = created.expect("RPC 窗口内旧会话仍是当前会话").summary;
+    assert_eq!(created.pi_session_id, f.session_id);
+
+    let (status, body) = switching.await.expect("switch session task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(s.pi.snapshot().session.unwrap().id.unwrap(), session_b);
+    assert_eq!(get(s, &format!("/api/interviews/{}", created.id)).await["status"], STATUS_ABORTED);
+    let aborts: Vec<_> = audit(s, f.project_id).await.into_iter().filter(|(action, _)| action == "interview.abort").collect();
+    assert_eq!(aborts.len(), 1, "{aborts:?}");
+    assert_eq!(aborts[0].1["reason"], "session_switch");
+
+    // 切到当前会话本身既不触发第二次复核，也不误伤当前 active 面试。
+    let current = interviews::create(s, f.project_id, &create_input(f.job)).await.unwrap().summary;
+    let (status, body) = rest(s, Method::POST, &format!("/api/sessions/{}/switch", row_b["id"].as_i64().unwrap()), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(get(s, &format!("/api/interviews/{}", current.id)).await["status"], STATUS_ACTIVE);
+    assert_eq!(audit(s, f.project_id).await.into_iter().filter(|(action, _)| action == "interview.abort").count(), 1);
+}
+
+#[tokio::test]
+async fn create_rejects_the_old_project_even_when_the_pi_snapshot_is_stale() {
+    if skip_without_node() {
+        return;
+    }
+    let f = live().await;
+    let s = &f.s;
+    // 模拟项目设置已更新、后台 Pi 尚未切走的窗口；不能用旧 Pi 快照给旧方向创建面试。
+    s.set_current_project(f.other_id).await.unwrap();
+    assert_eq!(s.pi.snapshot().project_id, Some(f.project_id));
+    let err = interviews::create(s, f.project_id, &create_input(f.job)).await.err().unwrap();
+    assert_eq!(err.code, ErrorCode::PiUnavailable);
+    assert!(get(s, &format!("/api/interviews?project_id={}", f.project_id)).await.as_array().unwrap().is_empty());
+    s.set_current_project(f.project_id).await.unwrap();
 }
 
 #[tokio::test]
@@ -1021,6 +1150,20 @@ async fn to_suggestions_dispatches_a_pinned_prompt_and_writes_no_draft() {
     let done = interviews::create(s, f.project_id, &create_input(f.job)).await.unwrap().summary;
     add_messages(s, done.id, &TURNS).await;
     interviews::finish(s, f.project_id, done.id, &Report::from_json(&report_json(&[1, 2])).unwrap()).await.unwrap();
+
+    // 别的 session 有 active 不挡；当前 session 有 active B 时，A 的 plain 提示词绝不能发出去污染 B 的回答
+    seed_active_interview(s, f.project_id, f.job, "pi-elsewhere").await;
+    let current = seed_active_interview(s, f.project_id, f.job, &f.session_id).await;
+    add_messages(s, current, &[("interviewer", "question", 1, "讲讲所有权")]).await;
+    let before_prompts = get(s, "/api/agent/messages").await["messages"].as_array().unwrap().len();
+    let (status, body) = rest(s, Method::POST, &uri(done.id), None).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("ACTION_DISABLED")), "{body}");
+    assert_eq!(get(s, "/api/agent/messages").await["messages"].as_array().unwrap().len(), before_prompts, "拒绝时不发送提示词");
+    assert_eq!(rows(&get(s, &format!("/api/interviews/{current}")).await), ["interviewer/question/1/讲讲所有权"]);
+    assert!(!audit(s, f.project_id).await.iter().any(|(action, _)| action == "interview.to_suggestions"), "拒绝不写成功审计");
+    interviews::abort(s, f.project_id, current, "user").await.unwrap();
+
+    // 已完成且报告有简历建议 → 发一条带岗位引用行的提示词；草案仍只能由 Agent 经 MCP 生成
     let (status, body) = rest(s, Method::POST, &uri(done.id), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], json!({ "disposition": "dispatched" }));
@@ -1644,6 +1787,33 @@ async fn create_interview_binds_the_session_current_at_consume() {
     assert_eq!(get(s, &format!("/api/interviews?project_id={}", f.other_id)).await, json!([]));
     let stale = common::mcp::connect(f.srv.port, &pi_token(s, f.project_id)).await.unwrap();
     expect_code(&stale, "create_interview", create_args(f.job, None), "PI_UNAVAILABLE").await;
+}
+
+/// 完成面试只认它绑定的当前 Pi 会话：预览就拒绝异会话；预览后绑定变化，consume 仍须重新拒绝。
+#[tokio::test]
+async fn finish_requires_the_bound_pi_session_at_preview_and_consume() {
+    if skip_without_node() {
+        return;
+    }
+    let f = mcp().await;
+    let (s, c) = (&f.srv.state, &f.client);
+    let elsewhere = seed_active_interview(s, f.project_id, f.job, "pi-elsewhere").await;
+    expect_code(c, "finish_interview", finish_args(elsewhere, &[], None), "ACTION_DISABLED").await;
+    assert!(s.confirm.list_open(Some(f.project_id)).is_empty(), "异会话预览不出票");
+
+    let id = create_confirmed(c, s, f.job).await;
+    let env = expect_code(c, "finish_interview", finish_args(id, &[], None), "CONFIRMATION_REQUIRED").await;
+    let ticket = ticket_of(&env);
+    approve(s, &ticket).await;
+    // 模拟竞态/崩溃遗留造成的陈旧绑定：绕过正常会触发自动中止的 session switch。
+    s.db.with_conn(move |c| c.execute("UPDATE interview_sessions SET pi_session_id = 'pi-previous' WHERE id = ?1", [id])).await.unwrap();
+    expect_code(c, "finish_interview", finish_args(id, &[], Some(&ticket)), "ACTION_DISABLED").await;
+    assert!(s.confirm.list_open(Some(f.project_id)).is_empty(), "票据仍一次性消费");
+
+    let detail = get(s, &format!("/api/interviews/{id}")).await;
+    assert_eq!((detail["status"].as_str(), detail["report"].is_null()), (Some(STATUS_ACTIVE), true));
+    assert_eq!(interview_files(&f), 0, "异会话 consume 不写报告文件");
+    assert!(!audit_actions(s, f.project_id).await.iter().any(|action| action == "interview.finish"));
 }
 
 // ---------- S6：剩余验收用例 ----------

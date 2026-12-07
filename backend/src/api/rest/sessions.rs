@@ -51,10 +51,15 @@ async fn list(State(state): State<AppState>, Query(q): Query<Value>) -> Result<J
 async fn create(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
     let project_id = state.require_current_project().await?.id;
     // 新会话开始后 Pi 不再回到原来那个会话：绑定在它上面的面试先中止
-    if let Some(session) = crate::interviews::current_session_id(&state.pi.snapshot(), project_id) {
-        crate::interviews::abort_for_session(&state, project_id, &session, "session_new").await?;
+    let previous = crate::interviews::current_session_id(&state.pi.snapshot(), project_id);
+    if let Some(session) = &previous {
+        crate::interviews::abort_for_session(&state, project_id, session, "session_new").await?;
     }
     let session = state.pi.new_session(&state).await?;
+    // RPC 窗口里可能又创建了一场绑定旧会话的面试；切换返回前复核，不能留下无法捕获的 active 行。
+    if let Some(previous) = previous {
+        crate::interviews::abort_for_session(&state, project_id, &previous, "session_new").await?;
+    }
     let rows = state.db.with_conn(move |c| AgentSessionRepo::list(c, project_id)).await?;
     let row = rows.iter().find(|r| Some(r.pi_session_id.as_str()) == session.id.as_deref());
     Ok(ok(json!({ "session": session, "item": row.map(|r| view(r, true)) })))
@@ -139,10 +144,13 @@ async fn switch(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>
         .await?
         .ok_or_else(|| AppError::not_found("会话不存在或不属于当前方向"))?;
     // 切到别的会话后 Pi 不再回到当前会话：绑定在当前会话上的面试先中止
-    let current = crate::interviews::current_session_id(&state.pi.snapshot(), project.id);
-    if let Some(session) = current.filter(|current| current != &row.pi_session_id) {
-        crate::interviews::abort_for_session(&state, project.id, &session, "session_switch").await?;
+    let previous = crate::interviews::current_session_id(&state.pi.snapshot(), project.id).filter(|current| current != &row.pi_session_id);
+    if let Some(session) = &previous {
+        crate::interviews::abort_for_session(&state, project.id, session, "session_switch").await?;
     }
     let session = state.pi.switch_session(&state, &row.file_path).await?;
+    if let Some(previous) = previous {
+        crate::interviews::abort_for_session(&state, project.id, &previous, "session_switch").await?;
+    }
     Ok(ok(json!({ "session": session, "item": view(&row, true) })))
 }

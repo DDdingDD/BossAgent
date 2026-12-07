@@ -44,11 +44,6 @@ export function useInterview(stream: Stream, projectId: number | null): { curren
   const requestRef = useRef(0);
   // 挂载即以当前 seq 为水合基线：之前的事件里只有终态摘要值得显示，进行中的面试等水合结果
   const [hydrated, setHydrated] = useState<Hydrated>(() => ({ projectId: projectId ?? 0, seq: stream.lastSeq, summary: null }));
-  const [dismissedId, setDismissedId] = useState<number | null>(null);
-
-  useEffect(() => {
-    setDismissedId(null);
-  }, [projectId]);
 
   useEffect(() => {
     const generation = ++requestRef.current;
@@ -69,12 +64,13 @@ export function useInterview(stream: Stream, projectId: number | null): { curren
   const hydratedSummary = sameProject && hydrated.summary !== null && hydrated.summary.pi_session_id === sessionId ? hydrated.summary : null;
   const live = sessionId === null ? null : pickCurrentInterview(events, sessionId, sameProject ? hydrated.seq : 0);
   const summary = live ? live.summary : hydratedSummary;
-  const current = summary !== null && summary.id !== dismissedId && summary.status !== 'aborted' ? summary : null;
+  const current = summary !== null && summary.id !== stream.dismissedInterviewId && summary.status !== 'aborted' ? summary : null;
   // 关闭只作用于当前这场：之后同会话的新面试照常显示
   const currentIdRef = useRef<number | null>(null);
   currentIdRef.current = current?.id ?? null;
+  const dismissInterview = stream.dismissInterview;
   const dismiss = useCallback(() => {
-    if (currentIdRef.current !== null) setDismissedId(currentIdRef.current);
-  }, []);
+    if (currentIdRef.current !== null) dismissInterview(currentIdRef.current);
+  }, [dismissInterview]);
   return { current, dismiss };
 }

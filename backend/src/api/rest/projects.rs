@@ -250,10 +250,19 @@ async fn create(State(state): State<AppState>, JsonBody(body): JsonBody) -> Resu
 pub async fn switch_project(state: &AppState, id: i64) -> Result<Project, AppError> {
     let project = state.require_project(id).await?;
     let before = state.current_project_id().await?;
-    if let Some(from) = before.filter(|from| *from != id) {
+    let from = before.filter(|from| *from != id);
+    if let Some(from) = from {
         crate::interviews::abort_active_in_project(state, from, "project_switch").await?;
     }
-    state.set_current_project(id).await?;
+    // 只让 current project 更新与创建互斥；不要在 interview_lock 内等待 Pi RPC。
+    {
+        let _guard = state.interview_lock.lock().await;
+        state.set_current_project(id).await?;
+    }
+    // RPC / 设置窗口里创建的旧方向面试同样不能遗留在 active 状态。
+    if let Some(from) = from {
+        crate::interviews::abort_active_in_project(state, from, "project_switch").await?;
+    }
     state
         .audit
         .record(

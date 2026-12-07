@@ -8,7 +8,8 @@
 //     exit           ：写一行 stderr 后以退出码 3 结束（启动即崩溃）
 //     handled        ：prompt 直接返回 disposition:"handled"（斜杠命令）
 //     ready-start-gate / ready-stop-gate：在启动 / stdin EOF 退出处等待测试写入门闩文件，
-//                    用于确定性地让两个生命周期操作重叠（文件位于 PI_CODING_AGENT_DIR）。
+//     ready-session-change-gate：在 new_session / switch_session 改状态前等待 mock-session-change-release，
+//                    用于确定性地覆盖「RPC 窗口里创建面试」（文件位于 PI_CODING_AGENT_DIR）。
 // - 特殊消息：含 "tool" → 发出 tool_execution_* 事件；含 "confirm" → 工具结果为确认信封（isError:true）；
 //   含 "health" → entry_appended(bossagent.health)；含 "slow" → 拉长流式时间（abort 测试）；含 "boom" → 中途 exit(7)。
 // - 脚本回复：每次 prompt 先取 `<PI_CODING_AGENT_DIR>/mock-replies.json` 的第一条（取走即从文件里删掉），没有则用固定回复。
@@ -282,6 +283,7 @@ const commands = {
     await respond(id, "abort", {});
   },
   async new_session(id) {
+    if (scenario === "ready-session-change-gate") await waitForGate("session-change");
     sessionId = randomUUID();
     sessionName = null;
     messages = [];
@@ -289,6 +291,7 @@ const commands = {
     await respond(id, "new_session", { cancelled: false });
   },
   async switch_session(id, p) {
+    if (scenario === "ready-session-change-gate") await waitForGate("session-change");
     if (!p.sessionPath || !existsSync(p.sessionPath)) {
       await respondErr(id, "switch_session", "Session file not found");
       return;

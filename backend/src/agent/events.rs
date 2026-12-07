@@ -80,11 +80,16 @@ impl PiEventRouter {
                         }
                     }
                     "assistant" => {
-                        fx.interview = match self.armed_turn.take() {
-                            Some(turn) => Some(Captured::Turn(turn)),
-                            None if text.trim().is_empty() => None,
-                            None => Some(Captured::Summary(text)),
-                        };
+                        if matches!(message["stopReason"].as_str(), Some("aborted" | "error")) {
+                            // 中断 / 错误消息只是残文：丢弃已武装条目，不落库，也不泄漏给下一条消息
+                            self.armed_turn = None;
+                        } else {
+                            fx.interview = match self.armed_turn.take() {
+                                Some(turn) => Some(Captured::Turn(turn)),
+                                None if text.trim().is_empty() => None,
+                                None => Some(Captured::Summary(text)),
+                            };
+                        }
                     }
                     _ => {}
                 }
@@ -147,7 +152,7 @@ pub fn message_text(content: &Value) -> String {
                 .filter(|b| b["type"] == "text")
                 .filter_map(|b| b["text"].as_str())
                 .collect::<Vec<_>>()
-                .join("")
+                .join("\n")
         })
         .unwrap_or_default()
 }
@@ -206,6 +211,39 @@ mod tests {
         router.on_event(&turn);
         router.reset_session();
         assert_eq!(router.on_event(&assistant("新会话")).interview, Some(Captured::Summary("新会话".into())));
+    }
+
+    #[test]
+    fn aborted_or_error_assistant_messages_drop_partial_text_and_armed_turn() {
+        let mut router = PiEventRouter::new();
+        let entry = json!({"type":"entry_appended","entry":{"type":"custom","customType":"bossagent.interview_turn","data":{"version":1,"text":"【第1题】讲讲所有权","segments":[{"kind":"question","text":"讲讲所有权","question_no":1}]}}});
+        let partial = |reason: &str| json!({"type":"message_end","message":{"role":"assistant","content":"残文","stopReason":reason}});
+
+        for reason in ["aborted", "error"] {
+            assert_eq!(router.on_event(&partial(reason)).interview, None);
+            router.on_event(&entry);
+            assert_eq!(router.on_event(&partial(reason)).interview, None);
+            // 异常消息既不能产出 Summary / Turn，也不能把条目留给下一条正常消息
+            assert_eq!(router.on_event(&json!({"type":"message_end","message":{"role":"assistant","content":"下一条"}})).interview, Some(Captured::Summary("下一条".into())));
+        }
+
+        // 正常 stop 仍消费条目；其他既有用例覆盖缺失 stopReason
+        router.on_event(&entry);
+        let stopped = json!({"type":"message_end","message":{"role":"assistant","content":"【第1题】讲讲所有权","stopReason":"stop"}});
+        assert!(matches!(router.on_event(&stopped).interview, Some(Captured::Turn(_))));
+    }
+
+    #[test]
+    fn message_text_joins_multiple_text_blocks_with_newlines() {
+        let mut router = PiEventRouter::new();
+        let content = json!([{"type":"text","text":"第一段"},{"type":"image","text":"忽略"},{"type":"text","text":"第二段"}]);
+        let user = json!({"type":"message_end","message":{"role":"user","content":content.clone()}});
+        assert_eq!(router.on_event(&user).interview, Some(Captured::Answer("第一段\n第二段".into())));
+        let assistant = json!({"type":"message_end","message":{"role":"assistant","content":content}});
+        assert_eq!(router.on_event(&assistant).interview, Some(Captured::Summary("第一段\n第二段".into())));
+
+        assert_eq!(message_text(&json!("字符串")), "字符串");
+        assert_eq!(message_text(&json!([{"type":"text","text":"单块"}])), "单块");
     }
 
     #[test]

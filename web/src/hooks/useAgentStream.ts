@@ -86,6 +86,8 @@ export interface StreamState {
   conversationUpdated: ConversationUpdated;
   /** 每场面试最近一次变更（面试 id → seq + 摘要）：对话页横幅跟进当前会话的那场，抽屉 / 面试页按岗位或 id 找到自己的。 */
   interview: Record<number, InterviewUpdated>;
+  /** 用户已关闭的「报告已生成」横幅；只按面试 id 屏蔽，新面试不受影响。 */
+  dismissedInterviewId: number | null;
   /** 补偿事件不完整时递增；业务页面据此做权威重载。 */
   dataRevision: number;
   lastSeq: number;
@@ -105,6 +107,7 @@ export type Action =
   | { type: 'profileUpdated'; payload: unknown; seq: number }
   | { type: 'conversationUpdated'; jobId: number; seq: number }
   | { type: 'interviewUpdated'; summary: InterviewSummary; seq: number }
+  | { type: 'interviewDismissed'; id: number }
   | { type: 'dataReload' }
   | { type: 'seq'; seq: number };
 
@@ -119,6 +122,7 @@ export const initialState: StreamState = {
   profileUpdated: null,
   conversationUpdated: {},
   interview: {},
+  dismissedInterviewId: null,
   dataRevision: 0,
   lastSeq: 0,
   connection: 'connecting',
@@ -400,6 +404,8 @@ export function reducer(state: StreamState, action: Action): StreamState {
       if (seen !== undefined && action.seq <= seen.seq) return state;
       return { ...state, interview: { ...state.interview, [action.summary.id]: { seq: action.seq, summary: action.summary } } };
     }
+    case 'interviewDismissed':
+      return { ...state, dismissedInterviewId: action.id };
     case 'dataReload':
       return { ...state, dataRevision: state.dataRevision + 1 };
     case 'seq':
@@ -662,6 +668,7 @@ export function useAgentStream(projectId: number | null) {
 
   const pendingMessage: PiMessage | null = state.pendingBlocks ? { role: 'assistant', content: state.pendingBlocks, stopReason: 'pending' } : null;
   const clearNotice = useCallback(() => setResyncNotice(null), []);
+  const dismissInterview = useCallback((id: number) => dispatch({ type: 'interviewDismissed', id }), []);
 
-  return { ...state, pendingMessage, resyncNotice, clearNotice };
+  return { ...state, pendingMessage, resyncNotice, clearNotice, dismissInterview };
 }

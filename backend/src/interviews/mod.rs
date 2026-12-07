@@ -338,9 +338,12 @@ pub(crate) fn report_questions(messages: &[MessageRow]) -> Vec<ReportQuestion<'_
 
 /// 完成前的报告校验（预览与 consume 各一次）并顺手渲染 Markdown：面试须 active，报告须通过库内事实核对。
 /// 返回 `(岗位, Markdown, 文件名)`。
-pub(crate) fn validate_report(c: &Connection, row: &InterviewRow, report: &Report, stage: Stage) -> Result<(JobRow, String, String), AppError> {
+pub(crate) fn validate_report(c: &Connection, row: &InterviewRow, current_session: Option<&str>, report: &Report, stage: Stage) -> Result<(JobRow, String, String), AppError> {
     if row.status != ACTIVE {
         return Err(action_disabled("面试已不在进行中，无法提交报告"));
+    }
+    if current_session != Some(row.pi_session_id.as_str()) {
+        return Err(action_disabled("面试所在的 Agent 会话不是当前会话，无法提交报告"));
     }
     let job = job_of(c, row)?;
     let plan = Plan::from_stored(&row.plan_json).map_err(|e| internal_json("面试方案", e))?;
@@ -425,9 +428,13 @@ pub async fn get_for_agent(state: &AppState, project_id: i64, id: i64) -> Result
 /// 创建面试（MCP `create_interview` 的 consume）：岗位须属本方向，当前 Pi 会话不能已有 active 面试。
 /// 绑定的 Pi 会话 id 取自当前 Pi 状态——Agent 正是在那个会话里调用工具。
 pub async fn create(state: &AppState, project_id: i64, input: &CreateInput) -> Result<InterviewDetail, AppError> {
+    let _guard = state.interview_lock.lock().await;
+    // 项目切换后、旧 Pi 快照尚未更新时也不能继续给旧方向创建面试。
+    if state.current_project_id().await? != Some(project_id) {
+        return Err(AppError::pi_unavailable("Agent 已切离当前方向，无法绑定面试"));
+    }
     let pi_session_id = current_session_id(&state.pi.snapshot(), project_id)
         .ok_or_else(|| AppError::pi_unavailable("Agent 会话未知，无法绑定面试"))?;
-    let _guard = state.interview_lock.lock().await;
     let ts = now_iso();
     let detail = state
         .db
@@ -481,6 +488,7 @@ pub(crate) async fn job_id_of(state: &AppState, project_id: i64, id: i64) -> Res
 pub async fn finish(state: &AppState, project_id: i64, id: i64, report: &Report) -> Result<InterviewDetail, AppError> {
     let project = state.require_project(project_id).await?;
     let _guard = state.interview_lock.lock().await;
+    let current = current_session_id(&state.pi.snapshot(), project_id);
     let ts = now_iso();
     let (job, markdown, name) = state
         .db
@@ -489,7 +497,7 @@ pub async fn finish(state: &AppState, project_id: i64, id: i64, report: &Report)
             move |c| {
                 Ok(row_in_conn(c, project_id, id)?
                     .ok_or_else(|| AppError::not_found("面试不存在"))
-                    .and_then(|row| validate_report(c, &row, &report, Stage::Consume)))
+                    .and_then(|row| validate_report(c, &row, current.as_deref(), &report, Stage::Consume)))
             }
         })
         .await??;
@@ -545,18 +553,19 @@ pub(crate) struct FinishPreview {
 }
 
 pub(crate) async fn preview_finish(state: &AppState, project_id: i64, id: i64, report: &Report) -> Result<FinishPreview, AppError> {
+    let current = current_session_id(&state.pi.snapshot(), project_id);
     state
         .db
         .with_conn({
             let report = report.clone();
-            move |c| Ok(preview_finish_in_conn(c, project_id, id, &report))
+            move |c| Ok(preview_finish_in_conn(c, project_id, id, current.as_deref(), &report))
         })
         .await?
 }
 
-fn preview_finish_in_conn(c: &Connection, project_id: i64, id: i64, report: &Report) -> Result<FinishPreview, AppError> {
+fn preview_finish_in_conn(c: &Connection, project_id: i64, id: i64, current_session: Option<&str>, report: &Report) -> Result<FinishPreview, AppError> {
     let row = row_in_conn(c, project_id, id)?.ok_or_else(|| AppError::not_found("面试不存在"))?;
-    let (job, _markdown, _file_name) = validate_report(c, &row, report, Stage::Preview)?;
+    let (job, _markdown, _file_name) = validate_report(c, &row, current_session, report, Stage::Preview)?;
     let plan = Plan::from_stored(&row.plan_json).map_err(|e| internal_json("面试方案", e))?;
     let total_score = report::total_score(report, &plan).ok_or_else(|| AppError::internal("报告维度与面试方案不一致"))?;
     let counts = InterviewRepo::counts(c, row.id)?;
@@ -700,16 +709,29 @@ fn prepare_action(
 /// 「转入简历建议」：面试须已完成且报告含简历建议，Agent 须正运行在这个方向上；向它发一条带岗位引用行的提示词，
 /// 由它重读报告、经 `save_resume_suggestions`（两段确认）生成草案——服务端不写草案。
 pub async fn to_suggestions(state: &AppState, project_id: i64, id: i64) -> Result<(), AppError> {
-    let (message, job_id, suggestions) = state.db.with_conn(move |c| Ok(to_suggestions_in_conn(c, project_id, id))).await??;
-    if current_session_id(&state.pi.snapshot(), project_id).is_none() {
-        return Err(AppError::pi_unavailable("Agent 未在当前方向的会话里运行，无法转入简历建议"));
-    }
+    let _guard = state.interview_lock.lock().await;
+    let current_project = state.current_project_id().await?;
+    let current = current_session_id(&state.pi.snapshot(), project_id);
+    let (message, job_id, suggestions) = state
+        .db
+        .with_conn(move |c| Ok(to_suggestions_in_conn(c, project_id, id, current_project, current.as_deref())))
+        .await??;
     let disposition = state.pi.prompt(state, &message).await?;
     audit(state, AUDIT_TO_SUGGESTIONS, project_id, id, json!({ "job_id": job_id, "suggestions": suggestions, "disposition": disposition })).await
 }
 
-fn to_suggestions_in_conn(c: &Connection, project_id: i64, id: i64) -> Result<(String, i64, usize), AppError> {
+fn to_suggestions_in_conn(
+    c: &Connection,
+    project_id: i64,
+    id: i64,
+    current_project: Option<i64>,
+    current_session: Option<&str>,
+) -> Result<(String, i64, usize), AppError> {
     let row = row_in_conn(c, project_id, id)?.ok_or_else(|| AppError::not_found("面试不存在"))?;
+    if current_project != Some(project_id) {
+        return Err(AppError::pi_unavailable("Agent 已切离当前方向，无法转入简历建议"));
+    }
+    let current_session = current_session.ok_or_else(|| AppError::pi_unavailable("Agent 未在当前方向的会话里运行，无法转入简历建议"))?;
     if row.status != COMPLETED {
         return Err(AppError::validation("面试尚未完成，无法转入简历建议"));
     }
@@ -717,6 +739,10 @@ fn to_suggestions_in_conn(c: &Connection, project_id: i64, id: i64) -> Result<(S
     let report = Report::from_json(report).map_err(|e| internal_json("面试报告", e))?;
     if report.resume_suggestions.is_empty() {
         return Err(AppError::validation("报告里没有可转入的简历建议"));
+    }
+    // plain tailor-resume 提示词会被捕获为普通用户消息；当前会话有 active 面试时不能发送。
+    if InterviewRepo::active_for_session(c, project_id, current_session)?.is_some() {
+        return Err(action_disabled("当前 Agent 会话有进行中的面试，请先结束或放弃，再转入简历建议"));
     }
     let job = job_of(c, &row)?;
     let message = format!("{}\n\n{}", PROMPT_TO_SUGGESTIONS.replacen("{id}", &id.to_string(), 1), pinned_line(&job));

@@ -214,6 +214,21 @@ describe('interview.update tracking (M5)', () => {
     expect(reducer(state, { type: 'reset' }).interview).toEqual({});
   });
 
+  it('keeps a dismissal across unrelated events and clears it on project switch', () => {
+    let state = reducer(initialState, { type: 'interviewDismissed', id: 3 });
+    state = reducer(state, { type: 'jobsUpdated', payload: { reason: 'collection', inserted: 1 }, seq: 14 });
+    state = reducer(state, { type: 'profileUpdated', payload: { reason: 'confirm' }, seq: 15 });
+    expect(state.dismissedInterviewId).toBe(3);
+    expect(reducer(state, { type: 'reset' }).dismissedInterviewId).toBeNull();
+  });
+
+  it('does not dismiss a new interview with a different id', () => {
+    let state = reducer(initialState, { type: 'interviewDismissed', id: 3 });
+    state = reducer(state, { type: 'interviewUpdated', summary: summary(4, 'active', 1), seq: 16 });
+    expect(state.dismissedInterviewId).toBe(3);
+    expect(state.interview[4]?.summary.id).not.toBe(state.dismissedInterviewId);
+  });
+
   it('tolerates partial payloads and drops events without a usable summary', () => {
     expect(parseInterviewSummary(undefined)).toBeNull();
     expect(parseInterviewSummary({ id: 0, job_id: 10, status: 'active', pi_session_id: 's1' })).toBeNull();

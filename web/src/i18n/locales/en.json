@@ -939,7 +939,7 @@
       "selectHint": "Pick an interview on the left to see its details",
       "loadFailed": "Failed to load the interview: {{message}}",
       "missing": "This interview does not exist (deleted, or belonging to another track)",
-      "itemMeta": "{{asked}}/{{target}} questions · {{time}}",
+      "itemMeta": "{{asked}}/{{target}} questions",
       "score": "Score {{score}}",
       "planTitle": "Interview plan",
       "planHint": "Weights are fixed when the interview is created; the per-question topics are known only to the Agent.",
