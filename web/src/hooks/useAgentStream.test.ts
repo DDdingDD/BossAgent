@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { dispatchDataEvent, initialState, parseConversationUpdated, parseInterviewSummary, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
-import type { ConfirmationResolved, Envelope, InterviewSummary, Ticket } from '../types';
+import { dispatchDataEvent, initialState, parseAutoRetry, parseConversationUpdated, parseInterviewSummary, parseJobsUpdated, parseProfileUpdated, reducer, type Action } from './useAgentStream';
+import type { ConfirmationResolved, Envelope, InterviewSummary, PiAgentEvent, Ticket } from '../types';
 
 function ticket(id: string, status: Ticket['status'] = 'pending'): Ticket {
   return {
@@ -260,5 +260,50 @@ describe('interview.update tracking (M5)', () => {
     const dropped: Action[] = [];
     dispatchDataEvent((action) => dropped.push(action), { kind: 'interview.update', seq: 61, ts: 't', payload: { id: 3, job_id: 10, status: 'active' } }, new Set());
     expect(dropped).toEqual([{ type: 'seq', seq: 61 }]);
+  });
+});
+
+describe('auto retry tracking (M6)', () => {
+  const failedEnd = (errorMessage: string): Action => ({
+    type: 'agentEvent',
+    event: { type: 'message_end', message: { role: 'assistant', content: '', stopReason: 'error', errorMessage } },
+  });
+  const start = (attempt: number): Action => ({
+    type: 'agentEvent',
+    event: { type: 'auto_retry_start', attempt, maxAttempts: 3, delayMs: 2000, errorMessage: 'fetch failed' },
+  });
+
+  it('tracks the retry in progress and keeps the failed messages in the raw list', () => {
+    let state = reducer(initialState, failedEnd('fetch failed'));
+    state = reducer(state, { type: 'agentEvent', event: { type: 'agent_end', willRetry: true } });
+    expect(state.retry).toBeNull();
+    state = reducer(state, start(1));
+    expect(state.retry).toEqual({ attempt: 1, maxAttempts: 3, errorMessage: 'fetch failed' });
+    state = reducer(state, failedEnd('503 Service Unavailable'));
+    state = reducer(state, start(2));
+    expect(state.retry?.attempt).toBe(2);
+    // messages 始终是原始列表：折叠只在渲染时做
+    expect(state.messages).toHaveLength(2);
+    state = reducer(state, { type: 'agentEvent', event: { type: 'auto_retry_end', success: false, attempt: 2, finalError: '503' } });
+    expect(state.retry).toBeNull();
+    expect(state.messages).toHaveLength(2);
+  });
+
+  it('clears a stale retry when the agent settles or a snapshot says it is no longer streaming', () => {
+    const state = reducer(initialState, start(1));
+    expect(reducer(state, { type: 'agentEvent', event: { type: 'agent_settled' } }).retry).toBeNull();
+    expect(reducer(state, { type: 'snapshot', payload: { status: 'ready', is_streaming: false } }).retry).toBeNull();
+    expect(reducer(state, { type: 'snapshot', payload: { status: 'streaming', is_streaming: true } }).retry?.attempt).toBe(1);
+    expect(reducer(state, { type: 'reset' }).retry).toBeNull();
+  });
+
+  it('tolerates partial payloads', () => {
+    expect(parseAutoRetry({ type: 'agent_end', willRetry: true })).toBeNull();
+    expect(parseAutoRetry({ type: 'auto_retry_start', attempt: 1, maxAttempts: 0, delayMs: 0, errorMessage: 'x' })).toEqual({
+      attempt: 1,
+      maxAttempts: 0,
+      errorMessage: 'x',
+    });
+    expect(parseAutoRetry({ type: 'auto_retry_start' } as unknown as PiAgentEvent)).toEqual({ attempt: 0, maxAttempts: 0, errorMessage: '' });
   });
 });

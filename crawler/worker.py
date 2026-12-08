@@ -8,7 +8,8 @@
 `login` / `collect` / `process_partial` 在**单个** daemon 工作线程执行，同时只允许一个（重复下发 → ``error(INTERNAL, busy)``）。
 浏览器后端 :class:`boss_crawler.DrissionBackend` 在工作线程内懒创建。真实模式由主线程在进入 stdin 循环前
 预导入 DrissionPage，避免 Windows 原生依赖在工作线程首次导入、主线程阻塞读 stdin 时卡死；
-``--self-test`` 注入 :class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` / ``process_partial`` 循环（不等待、不碰浏览器、不导入 DrissionPage）。
+``--self-test`` 注入 :class:`FakeBackend` 回放协议剧本，并用 :class:`FakePage` 驱动真实的 ``collect`` / ``process_partial`` 循环（不等待、不碰浏览器、不导入 DrissionPage）；
+``--import-check`` 只真实导入 DrissionPage 并打印版本（PyInstaller 打包后验收用，ADR-023）。
 Chrome 由 sidecar 启动但**不关闭**：实例留给后续任务，由 Rust 在退出 / 删方向 /
 他方向预检时关闭（§7.1、§4.4）。stdin EOF = Rust 要求退出。
 
@@ -282,8 +283,13 @@ FAKE_EXPIRES = "2026-12-09T00:00:00+08:00"
 Step = Callable[["Emitter", StopToken], None]
 
 
+def _data_dir() -> Path:
+    """数据文件所在目录：源码运行时是本文件所在目录，PyInstaller one-dir 打包后是 ``sys._MEIPASS``（``_internal/``）。"""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+
 def _golden(name: str) -> list[dict[str, Any]]:
-    path = Path(__file__).resolve().parent / "golden" / name
+    path = _data_dir() / "golden" / name
     rows = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
     return rows
 
@@ -1320,9 +1326,24 @@ def self_test() -> int:
     return 0
 
 
+def import_check() -> int:
+    """真实执行 DrissionPage 的延迟导入并打印版本后退出（打包验收用）。
+
+    golden 自检刻意不导入 DrissionPage，覆盖不到 PyInstaller 冻结后这条路径；``--import-check`` 只做这一件事，不读 stdin、不碰浏览器。
+    """
+    try:
+        import DrissionPage
+    except Exception as exc:
+        print(f"import-check failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+    print(f"import-check ok: DrissionPage {getattr(DrissionPage, '__version__', '?')}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BossAgent Python sidecar")
     parser.add_argument("--self-test", action="store_true", help="回放 golden 文件并自检协议与线程模型，不读 stdin、不碰浏览器")
+    parser.add_argument("--import-check", action="store_true", help="真实导入 DrissionPage 并打印版本后退出（打包验收用），不读 stdin、不碰浏览器")
     args = parser.parse_args(argv)
     # Windows 管道默认可能是本地代码页；统一 UTF-8 + LF，确保中文与 "…" 之类字符单行可达
     for stream in (sys.stdin, sys.stdout):
@@ -1330,6 +1351,8 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     if args.self_test:
         return self_test()
+    if args.import_check:
+        return import_check()
 
     # Windows 下主线程阻塞读 stdin 时，工作线程首次导入 DrissionPage 的 NumPy/OpenBLAS
     # 传递依赖可能卡死。真实模式先在主线程完成导入；失败只诊断，保留无依赖时 ping 等协议能力。

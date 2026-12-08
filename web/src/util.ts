@@ -49,3 +49,20 @@ export function safeJsonParse(text: string): unknown {
     return undefined;
   }
 }
+
+/**
+ * `Content-Disposition: attachment; filename="…"` 里的文件名：去掉路径分隔符与控制字符；
+ * 头缺失、为空或只剩 `.` / `..` 时用 `fallback`（只认 `filename=`，不认 RFC 5987 的 `filename*=`）。
+ */
+export function attachmentFilename(disposition: string | null | undefined, fallback: string): string {
+  const match = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(disposition ?? '');
+  // 未加引号或单引号的值也接受（先去掉首尾单引号）
+  const name = (match?.[1] ?? match?.[2] ?? '').trim().replace(/^'+|'+$/g, '').replace(/[\\/]/g, '_').replace(/[\u0000-\u001f]/g, '').trim();
+  return name && name !== '.' && name !== '..' ? name : fallback;
+}
+
+/** 本地时区的 `YYYYMMDD-HHMMSS`（下载文件名里的时间戳，与后端诊断包命名一致）。 */
+export function localFileStamp(date = new Date()): string {
+  const pad = (value: number, width: number) => String(value).padStart(width, '0');
+  return `${pad(date.getFullYear(), 4)}${pad(date.getMonth() + 1, 2)}${pad(date.getDate(), 2)}-${pad(date.getHours(), 2)}${pad(date.getMinutes(), 2)}${pad(date.getSeconds(), 2)}`;
+}

@@ -2,16 +2,19 @@
 // 助手正文里的档案项引用 `[P-n]` 由 MarkdownView 改写成应用内链接，这里在容器上委托点击 → onProfileRef（切到档案页定位）。
 // 用户消息末尾的固定岗位引用行（F-04-08，chat/pinned.ts）拆出来显示为气泡下方的小标签。
 // `focusToolCallId`（档案卡片「查看来源消息」）：滚动到对应的工具卡片并高亮几秒，然后回调 onFocusHandled 清掉定位状态。
+// 自动重试（M6，chat/retryFolding.ts）：列表渲染的是折叠后的 `items`——重试后成功的回复带一行「已自动重试 N 次」，
+// 仍未成功的只留最后一条错误；`retry` 非空时末尾显示重试进度。
 
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pin, User, Bot } from 'lucide-react';
+import { Pin, User, Bot, RefreshCw } from 'lucide-react';
 import { profileRefFromHref } from '../agent/profileRefs';
 import { splitTrailingPinned } from '../chat/pinned';
+import type { FoldedMessage } from '../chat/retryFolding';
 import type { SavedSuggestion } from '../resumes/suggestions';
 import type { ContentBlock, PiMessage } from '../types';
-import type { ToolRun } from '../hooks/useAgentStream';
+import type { AutoRetry, ToolRun } from '../hooks/useAgentStream';
 import { MarkdownView } from './MarkdownView';
 import { ToolCard } from './ToolCard';
 import { messageText } from '../util';
@@ -20,7 +23,10 @@ import { messageText } from '../util';
 const FOCUS_HIGHLIGHT_MS = 3000;
 
 interface MessageListProps {
-  messages: PiMessage[];
+  /** 渲染时折叠过自动重试的消息（`foldRetries(messages)`）。 */
+  items: FoldedMessage[];
+  /** Pi 自动重试进行中：列表末尾显示一行进度（出错的助手消息保持原样）。 */
+  retry: AutoRetry | null;
   pendingMessage: PiMessage | null;
   toolRuns: Record<string, ToolRun>;
   emptyText: string;
@@ -95,7 +101,19 @@ function AssistantContent({ message, toolRuns, streaming, onOpenReview, onOpenTa
   );
 }
 
-export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onProfileRef, onOpenReview, onOpenTailored, focusToolCallId, onFocusHandled }: MessageListProps) {
+/** 自动重试留下的痕迹：折叠到正常回复 = 重试后成功；末尾的错误条目 = 重试后仍未成功。 */
+function RetryNote({ item }: { item: FoldedMessage }) {
+  const { t } = useTranslation();
+  const failed = item.message.stopReason === 'error';
+  return (
+    <div className="mb-2 flex items-center gap-1 text-xs text-ink-3" title={failed ? undefined : item.foldedError}>
+      <RefreshCw className="h-3 w-3 shrink-0" />
+      <span>{failed ? t('message.retryFailed', { n: item.foldedErrors }) : t('message.retried', { n: item.foldedErrors })}</span>
+    </div>
+  );
+}
+
+export function MessageList({ items, retry, pendingMessage, toolRuns, emptyText, onProfileRef, onOpenReview, onOpenTailored, focusToolCallId, onFocusHandled }: MessageListProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -125,7 +143,7 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
   useEffect(() => {
     const el = containerRef.current;
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [messages, pendingMessage]);
+  }, [items, pendingMessage, retry]);
 
   // 定位到某张工具卡片：消息 / 工具状态每次变化都重试，找到后滚动、高亮并清掉定位状态
   useEffect(() => {
@@ -137,7 +155,7 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
     card.scrollIntoView({ block: 'center' });
     setHighlightedId(focusToolCallId);
     onFocusHandled?.();
-  }, [focusToolCallId, messages, toolRuns, onFocusHandled]);
+  }, [focusToolCallId, items, toolRuns, onFocusHandled]);
 
   // 高亮几秒后自行褪去
   useEffect(() => {
@@ -146,15 +164,15 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
     return () => window.clearTimeout(timer);
   }, [highlightedId]);
 
-  const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
   const activeFocus = focusToolCallId ?? highlightedId;
 
   return (
     <div ref={containerRef} className="h-full overflow-y-auto px-6 py-4" onClick={onContainerClick}>
       <div className="mx-auto flex max-w-3xl flex-col gap-4">
-        {visible.length === 0 && !pendingMessage ? <div className="py-16 text-center text-sm text-ink-3">{emptyText}</div> : null}
-        {visible.map((message, index) =>
-          isSystemMessage(message) ? (
+        {items.length === 0 && !pendingMessage ? <div className="py-16 text-center text-sm text-ink-3">{emptyText}</div> : null}
+        {items.map((item, index) => {
+          const message = item.message;
+          return isSystemMessage(message) ? (
             <div key={index} className="self-center rounded-full bg-raised px-3 py-1 text-xs text-ink-3">
               {messageText(message.content)}
             </div>
@@ -166,11 +184,12 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
                 <Bot className="h-4 w-4" />
               </div>
               <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-border/70 bg-panel px-4 py-3">
+                {item.foldedErrors > 0 ? <RetryNote item={item} /> : null}
                 <AssistantContent message={message} toolRuns={toolRuns} streaming={false} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} focusToolCallId={activeFocus} />
               </div>
             </div>
-          ),
-        )}
+          );
+        })}
         {pendingMessage ? (
           <div className="flex items-start gap-2">
             <div className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
@@ -179,6 +198,15 @@ export function MessageList({ messages, pendingMessage, toolRuns, emptyText, onP
             <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm border border-border/70 bg-panel px-4 py-3">
               <AssistantContent message={pendingMessage} toolRuns={toolRuns} streaming onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} focusToolCallId={activeFocus} />
             </div>
+          </div>
+        ) : null}
+        {retry ? (
+          <div className="flex items-center gap-2 self-center rounded-full border border-border bg-raised px-3 py-1.5 text-xs text-ink-2">
+            <RefreshCw className="h-3 w-3 shrink-0 animate-spin text-accent" />
+            <span className="shrink-0">{t('message.autoRetrying', { attempt: retry.attempt, max: retry.maxAttempts })}</span>
+            <span className="max-w-xs truncate text-ink-3" title={retry.errorMessage}>
+              {retry.errorMessage}
+            </span>
           </div>
         ) : null}
       </div>

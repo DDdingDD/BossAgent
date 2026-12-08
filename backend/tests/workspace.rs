@@ -230,7 +230,7 @@ async fn ancestors_with_agents_md_block_creation() {
 
 #[tokio::test]
 async fn settings_get_put_and_validation() {
-    let (_dir, st) = state();
+    let (dir, st) = state();
 
     // 默认值
     let resp = oneshot(app(st.clone()), request(Method::GET, "/api/settings", h())).await;
@@ -255,6 +255,35 @@ async fn settings_get_put_and_validation() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["ui.theme"], json!("dark"));
     assert_eq!(body["data"]["throttle.min_interval_s"], json!(120));
+
+    // 「沟通与浏览器」输入框的其余四个键（M6 设置页）：int 键以数字回读，路径键去首尾空白后保存、留空即清除
+    let driver = dir.path().join("chromedriver.exe");
+    std::fs::write(&driver, b"MZ").unwrap();
+    let driver_path = driver.to_string_lossy().replace('\\', "/");
+    let resp = oneshot(
+        app(st.clone()),
+        json_request(
+            Method::PUT,
+            "/api/settings",
+            h(),
+            &json!({ "throttle.daily_greetings": 5, "cdp.port": 9222, "chromedriver.port": 9516, "chromedriver.path": format!(" {driver_path} ") }),
+        ),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (key, value) in [
+        ("throttle.daily_greetings", json!(5)),
+        ("cdp.port", json!(9222)),
+        ("chromedriver.port", json!(9516)),
+        ("chromedriver.path", json!(driver_path)),
+    ] {
+        assert_eq!(body["data"][key], value, "{key}");
+    }
+    let resp = oneshot(app(st.clone()), json_request(Method::PUT, "/api/settings", h(), &json!({ "chromedriver.path": "" }))).await;
+    let body = body_json(resp).await;
+    assert_eq!(body["data"]["chromedriver.path"], json!(""));
 
     // 越界 / 类型错误 / 未知键 / 服务端维护键
     let bad = [

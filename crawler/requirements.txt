@@ -1,6 +1,8 @@
 # BossAgent Python sidecar 依赖（ARCH §2.3）。
 # worker.py / protocol.py 只用标准库；DrissionPage 供 boss_crawler.py 的登录 / 采集使用，真实模式由主线程预导入，
 # `python worker.py --self-test` 不需要它。锁定 <5：4.x 的 ChromiumOptions / ChromiumPage 接口已按 4.1 验证。
+# 不钉死小版本（4.1.1.2 已从 PyPI 下架，钉住会让全新安装失败）：本机开发态已装的 4.1.x 与 PyInstaller 打包版解析到的可能不同
+# （2026-12 打包得到 4.1.1.4），所以发布验收以打包版的真实登录 / 采集为准。
 DrissionPage>=4.1,<5
 # OCR（P1）：PyMuPDF + RapidOCR（ONNX）+ onnxruntime
 # pymupdf

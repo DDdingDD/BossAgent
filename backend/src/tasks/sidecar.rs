@@ -373,8 +373,8 @@ impl JobItem {
 // 进程与环境
 // ---------------------------------------------------------------------------
 
-/// sidecar 程序位置：打包版 `<资源目录>/crawler/worker.exe`（PyInstaller，M6 打包时才产出，ADR-023）或 `worker.py`；
-/// M1–M5 与开发态直接运行仓库内 `crawler/worker.py`（本机 Python；`<资源目录>/../crawler`）。
+/// sidecar 程序位置：安装包里的随包 `<资源目录>/crawler/worker.exe`（PyInstaller one-dir，不需要本机 Python，ADR-023）或
+/// `worker.py`；开发态直接运行仓库内 `crawler/worker.py`（本机 Python；`<资源目录>/../crawler`）。定位顺序固定：先 exe，后脚本。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerTarget {
     Exe(PathBuf),
@@ -661,10 +661,12 @@ impl SidecarClient {
         Ok(client)
     }
 
-    /// 按资源目录定位 worker 并以环境检测到的 Python 拉起；Python / worker 缺失 → `SIDECAR_UNAVAILABLE`（不阻断服务）。
+    /// 按资源目录定位 worker 并拉起：随包 `worker.exe` 直接运行，`worker.py` 用环境检测到的 Python；
+    /// Python / worker 缺失 → `SIDECAR_UNAVAILABLE`（不阻断服务）。
     pub async fn start_for(paths: &Paths, python: &ToolReport) -> Result<Self, AppError> {
-        let target = WorkerTarget::locate(&paths.resource_dir)
-            .ok_or_else(|| AppError::sidecar_unavailable(format!("未找到 crawler/worker.py（资源目录 {}）", paths.resource_dir.display())))?;
+        let target = WorkerTarget::locate(&paths.resource_dir).ok_or_else(|| {
+            AppError::sidecar_unavailable(format!("未找到采集 sidecar（crawler/worker.exe 或 worker.py；资源目录 {}）", paths.resource_dir.display()))
+        })?;
         Self::spawn(&target, python, &paths.home).await
     }
 

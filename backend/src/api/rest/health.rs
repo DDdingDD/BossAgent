@@ -10,21 +10,26 @@ use crate::error::AppError;
 use crate::state::AppState;
 
 pub async fn get_health(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    Ok(ok(health_report(&state).await?))
+}
+
+/// 健康快照（`GET /api/health` 与诊断包共用）。
+pub async fn health_report(state: &AppState) -> Result<Value, AppError> {
     let db_ok = state
         .db
         .with_conn(|c| c.query_row("SELECT 1", [], |_| Ok(())))
         .await
         .is_ok();
     let env = state.env_report.read().await.clone();
-    Ok(ok(json!({
+    Ok(json!({
         "db": if db_ok { "ok" } else { "error" },
-        "pi": pi_health(&state).await,
+        "pi": pi_health(state).await,
         "sidecar": state.sidecar.read().await.diagnostics(),
-        "chrome": chrome_health(&state).await,
+        "chrome": chrome_health(state).await,
         "chromedriver": serde_json::to_value(state.driver.health().await).unwrap_or(Value::Null),
         "breaker": state.breaker.snapshot(),
         "env": env.summary(),
-    })))
+    }))
 }
 
 /// Pi 组件：§6.9 状态 + 进程诊断（无进程 → pid / version 为 null）。

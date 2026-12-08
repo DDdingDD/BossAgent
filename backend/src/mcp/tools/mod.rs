@@ -44,6 +44,11 @@ pub async fn preview_action(
     params: &Value,
     preview: Value,
 ) -> CallToolResult {
+    // 确认卡片只认契约里登记的键：违约在测试与调试构建里立即暴露，发布构建只告警（问题描述里只有键名）
+    if let Err(problem) = super::preview_contract::check(&preview, action, job_id) {
+        debug_assert!(false, "{problem}");
+        tracing::warn!("confirmation preview violated its contract: {problem}");
+    }
     let issued = state.confirm.issue(action, project_id, job_id, params, preview, None);
     announce_created(state, &issued).await;
     envelope::confirmation_required(&issued.ticket, time::OffsetDateTime::now_utc())

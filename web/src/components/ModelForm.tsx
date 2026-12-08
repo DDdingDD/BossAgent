@@ -1,12 +1,14 @@
 // 模型配置表单（ADR-021）：provider / API Key / Base URL / 模型 id → PUT /api/agent/providers/:id →
 // 等 Pi 重启 → GET /api/agent/models → PUT /api/agent/model。Key 只提交不回显；明示发送范围（PRD §11.2）。
+// 入口「从我的 Pi 配置导入」（ADR-031）打开 PiImportDialog，导入写入后同样等 Pi 重启再刷新。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, LoaderCircle, Trash2 } from 'lucide-react';
+import { Check, FolderDown, LoaderCircle, Trash2 } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
 import type { PiStatus, ProviderModel, ProviderUpsertBody, ProviderView } from '../types';
+import { PiImportDialog } from './PiImportDialog';
 
 const CUSTOM = '__custom__';
 const API_TYPES = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'openai-codex-responses'] as const;
@@ -48,6 +50,7 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
   const [notice, setNotice] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -231,12 +234,28 @@ export function ModelForm({ status, statusVersion, onMessage }: ModelFormProps) 
         </label>
       </div>
 
-      <div className="mt-3 flex items-center gap-3">
+      <div className="mt-3 flex flex-wrap items-center gap-3">
         <button type="button" disabled={waiting} onClick={() => void save()} className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50">
           {phase !== 'idle' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
           {phase === 'waiting' ? t('settings.providerSaved') : phase === 'saving' ? t('settings.saving') : t('settings.saveProvider')}
         </button>
+        <button type="button" disabled={waiting} onClick={() => setImporting(true)} className="inline-flex items-center gap-1.5 rounded-md border border-border bg-raised px-3 py-1.5 text-sm text-ink-2 hover:bg-hover hover:text-ink disabled:opacity-50">
+          <FolderDown className="h-3.5 w-3.5" />
+          {t('settings.import.open')}
+        </button>
       </div>
+
+      {importing ? (
+        <PiImportDialog
+          status={status}
+          onClose={() => setImporting(false)}
+          onImported={(message) => {
+            setNotice(message);
+            onMessage(message);
+            void refresh();
+          }}
+        />
+      ) : null}
 
       <div className="mt-5 border-t border-border pt-4">
         <div className="text-sm text-ink-2">

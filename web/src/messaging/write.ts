@@ -4,7 +4,7 @@
 
 import { ApiError, errorMessage, type WritePathAction } from '../api';
 import type { TranslateFn } from '../agent/ready';
-import type { AttemptResult, AttemptStatus, BreakerScope, BreakerSnapshot, ConfirmationPreview, Ticket, TicketOrigin, WechatExchangeState, WriteAction, WriteAttemptView, WriteChannel } from '../types';
+import type { AttemptResult, AttemptStatus, BreakerScope, BreakerSnapshot, BreakerState, ConfirmationPreview, Ticket, TicketOrigin, WechatExchangeState, WriteAction, WriteAttemptView, WriteChannel } from '../types';
 import { isRecord } from '../util';
 
 export const MAX_MESSAGE_CHARS = 200;
@@ -211,6 +211,42 @@ export function openBreakerScopes(snapshot: BreakerSnapshot | null | undefined):
   if (snapshot.send?.open) scopes.push('send');
   if (snapshot.page_write?.open) scopes.push('page_write');
   return scopes;
+}
+
+/** 熔断原因词汇（ARCH §9.2；来源 `backend/src/messaging`）。`publish_rejected` 带 `:<平台业务码>` 后缀。 */
+export type BreakerReasonKind = 'verify_page' | 'page_identity_mismatch' | 'account_mismatch' | 'publish_rejected';
+
+const PLAIN_BREAKER_REASONS: readonly BreakerReasonKind[] = ['verify_page', 'page_identity_mismatch', 'account_mismatch'];
+const PUBLISH_REJECTED_PREFIX = 'publish_rejected:';
+
+/** 原因串 → 词汇；未记录或词汇外（含上次会话的占位文案）返回 null，界面回退显示原文。 */
+export function breakerReasonKind(reason: string | null | undefined): BreakerReasonKind | null {
+  if (!reason) return null;
+  if (PLAIN_BREAKER_REASONS.includes(reason as BreakerReasonKind)) return reason as BreakerReasonKind;
+  return reason.startsWith(PUBLISH_REJECTED_PREFIX) && reason.length > PUBLISH_REJECTED_PREFIX.length ? 'publish_rejected' : null;
+}
+
+/** 原因文案键；词汇外返回 null（调用方显示原文）。 */
+export function breakerReasonKey(reason: string | null | undefined): string | null {
+  const kind = breakerReasonKind(reason);
+  return kind ? `breaker.reason.${kind}` : null;
+}
+
+/** 原因文案的占位参数：`publish_rejected:<code>` 带平台业务码，其余为空。 */
+export function breakerReasonParam(reason: string | null | undefined): Record<string, string> {
+  return breakerReasonKind(reason) === 'publish_rejected' ? { code: reason!.slice(PUBLISH_REJECTED_PREFIX.length) } : {};
+}
+
+/** 熔断状态的展示原因：词汇内本地化，其余（含上次会话的占位文案）显示原文；未记录返回 null。 */
+export function breakerReasonText(t: TranslateFn, state: Pick<BreakerState, 'reason'> | null | undefined): string | null {
+  const key = breakerReasonKey(state?.reason);
+  if (key) return t(key, breakerReasonParam(state?.reason));
+  return state?.reason ?? null;
+}
+
+/** 该 scope 打开时的影响说明文案键（`check_scopes`：send 拦两条通道的招呼 / 消息；page_write 拦页面通道的一切）。 */
+export function breakerEffectKey(scope: BreakerScope): string {
+  return scope === 'page_write' ? 'breaker.effect.page_write' : 'breaker.effect.send';
 }
 
 const ATTEMPT_STATUSES = ['reserved', 'attempted', 'released', 'completed', 'needs_manual_review'];

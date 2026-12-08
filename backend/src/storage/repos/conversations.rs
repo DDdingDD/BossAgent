@@ -1,6 +1,10 @@
-//! `conversations` 与 `chat_messages` 表（ARCH §10.2；PRD F-10-01 / F-10-09）：每个岗位一行会话，消息**脱敏后**入库。
+//! `conversations` 与 `chat_messages` 表（ARCH §10.2；PRD F-06 / F-10-01 / F-10-09）：每个岗位一行会话，消息**脱敏后**入库。
 //! 会话行的四个来源（发送招呼、`refresh` 读取、REST 同步、平台写前置同步）都经 [`ConversationRepo::upsert_from_platform`]；
 //! 平台写执行器创建的 outgoing `pending` 行由历史同步按 `text_sha256` 认领，而不是重复插入（[`crate::conversations`]）。
+//!
+//! 未读数：`unread_count` 恒等于对方消息中 `sent_at` 晚于已读水位 `last_read_at` 的条数（[`ConversationRepo::recompute_unread`]，
+//! 历史同步落库后重算）。行首次创建时水位取创建时刻，此前已有的消息都算已读；水位只由 [`ConversationRepo::mark_read`] 前移
+//! （REST 读过会话 / 本人发送成功），为 NULL 的行未读数按 0 处理。
 
 use std::fmt;
 
@@ -52,6 +56,8 @@ pub struct ConversationRow {
     pub unread_count: i64,
     pub wechat_exchange_state: String,
     pub wechat_exchanged_at: Option<String>,
+    /// 已读水位（ISO-8601）：对方消息中时间晚于它的条数即 `unread_count`；`None` → 未读数按 0 处理。
+    pub last_read_at: Option<String>,
 }
 
 impl fmt::Debug for ConversationRow {
@@ -70,12 +76,13 @@ impl fmt::Debug for ConversationRow {
             .field("unread_count", &self.unread_count)
             .field("wechat_exchange_state", &self.wechat_exchange_state)
             .field("wechat_exchanged_at", &self.wechat_exchanged_at)
+            .field("last_read_at", &self.last_read_at)
             .finish()
     }
 }
 
 const COLS: &str = "id, project_id, job_id, boss_remote_id, hr_name, hr_title, greeting_sent_at, last_direction, last_message_at, \
-                    last_synced_at, unread_count, wechat_exchange_state, wechat_exchanged_at";
+                    last_synced_at, unread_count, wechat_exchange_state, wechat_exchanged_at, last_read_at";
 
 pub struct ConversationRepo;
 
@@ -110,6 +117,7 @@ impl ConversationRepo {
 
     /// 以平台好友列表为准 upsert（唯一索引 `(project_id, job_id)`）：`boss_remote_id` 与本次读到的 HR 姓名 / 职位覆盖为最新
     /// （平台没给则保留旧值），`last_synced_at` 更新；本地状态列（招呼时间 / 最近消息 / 换微信）不动。返回行 id。
+    /// 新建行的已读水位取 `ts`（此前已有的消息都算已读）；已有行的水位只在还是 NULL 时补成 `ts`，否则不动。
     pub fn upsert_from_platform(
         conn: &Connection,
         project_id: i64,
@@ -120,23 +128,24 @@ impl ConversationRepo {
         ts: &str,
     ) -> rusqlite::Result<i64> {
         conn.execute(
-            "INSERT INTO conversations (project_id, job_id, boss_remote_id, hr_name, hr_title, last_synced_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO conversations (project_id, job_id, boss_remote_id, hr_name, hr_title, last_synced_at, last_read_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(project_id, job_id) DO UPDATE SET
                 boss_remote_id = excluded.boss_remote_id,
                 hr_name = COALESCE(excluded.hr_name, conversations.hr_name),
                 hr_title = COALESCE(excluded.hr_title, conversations.hr_title),
-                last_synced_at = excluded.last_synced_at",
+                last_synced_at = excluded.last_synced_at,
+                last_read_at = COALESCE(conversations.last_read_at, excluded.last_read_at)",
             params![project_id, job_id, boss_remote_id, hr_name, hr_title, ts],
         )?;
         conn.query_row("SELECT id FROM conversations WHERE project_id = ?1 AND job_id = ?2", params![project_id, job_id], |r| r.get(0))
     }
 
-    /// 本地补建会话行（发招呼成功但拿不到平台 `boss_remote_id` 时）：已存在则返回现有 id，不动任何列。
-    pub fn ensure_local(conn: &Connection, project_id: i64, job_id: i64) -> rusqlite::Result<i64> {
+    /// 本地补建会话行（发招呼成功但拿不到平台 `boss_remote_id` 时）：已存在则返回现有 id，不动任何列；新建行的已读水位取 `ts`。
+    pub fn ensure_local(conn: &Connection, project_id: i64, job_id: i64, ts: &str) -> rusqlite::Result<i64> {
         conn.execute(
-            "INSERT INTO conversations (project_id, job_id) VALUES (?1, ?2) ON CONFLICT(project_id, job_id) DO NOTHING",
-            params![project_id, job_id],
+            "INSERT INTO conversations (project_id, job_id, last_read_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id, job_id) DO NOTHING",
+            params![project_id, job_id, ts],
         )?;
         conn.query_row("SELECT id FROM conversations WHERE project_id = ?1 AND job_id = ?2", params![project_id, job_id], |r| r.get(0))
     }
@@ -164,6 +173,53 @@ impl ConversationRepo {
             params![id, state, at],
         )
     }
+
+    /// 重算未读数：对方（incoming）消息中时间晚于已读水位的条数；水位为 NULL 或消息时间未知的条目不计。
+    /// 历史落库（[`crate::conversations::store_history`]）与 [`Self::mark_read`] 之后调用。
+    pub fn recompute_unread(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
+        conn.execute(
+            "UPDATE conversations SET unread_count =
+                (SELECT COUNT(*) FROM chat_messages m
+                  WHERE m.conversation_id = conversations.id AND m.direction = ?2 AND m.sent_at IS NOT NULL
+                    AND conversations.last_read_at IS NOT NULL AND m.sent_at > conversations.last_read_at)
+             WHERE id = ?1",
+            params![id, INCOMING],
+        )
+    }
+
+    /// 标记已读（用户在界面上读过会话，或本人发送成功）：水位前移到 `ts`——但不早于库里的最近一条消息（读过即全部看过，
+    /// 平台时钟略快时刚同步进来的消息才不会读不掉）与已有水位——然后重算未读数。
+    pub fn mark_read(conn: &Connection, id: i64, ts: &str) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE conversations
+             SET last_read_at = MAX(COALESCE(last_read_at, ''), COALESCE(last_message_at, ''), ?2)
+             WHERE id = ?1",
+            params![id, ts],
+        )?;
+        Self::recompute_unread(conn, id)?;
+        Ok(())
+    }
+
+    /// 有未读消息的会话（`GET /conversations/unread`）：最近消息在前，只含 `unread_count > 0` 的行。
+    pub fn unread(conn: &Connection, project_id: i64) -> rusqlite::Result<Vec<UnreadConversation>> {
+        let mut stmt = conn.prepare(
+            "SELECT job_id, unread_count, last_message_at FROM conversations
+             WHERE project_id = ?1 AND unread_count > 0
+             ORDER BY COALESCE(last_message_at, '') DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok(UnreadConversation { job_id: r.get(0)?, unread_count: r.get(1)?, last_message_at: r.get(2)? })
+        })?;
+        rows.collect()
+    }
+}
+
+/// 有未读消息的会话（岗位 id + 条数）：不携带会话内容。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnreadConversation {
+    pub job_id: i64,
+    pub unread_count: i64,
+    pub last_message_at: Option<String>,
 }
 
 fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRow> {
@@ -181,6 +237,7 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRo
         unread_count: r.get(10)?,
         wechat_exchange_state: r.get(11)?,
         wechat_exchanged_at: r.get(12)?,
+        last_read_at: r.get(13)?,
     })
 }
 
@@ -373,11 +430,20 @@ mod tests {
             assert!(ConversationRepo::get(c, 2, id)?.is_none());
             // 本地补建：已存在返回同一 id 且不动任何列；新建的行没有 boss_remote_id / 招呼时间
             c.execute("INSERT INTO jobs(id, project_id, boss_job_id, title) VALUES(12, 1, 'b12', '岗位 12')", [])?;
-            assert_eq!(ConversationRepo::ensure_local(c, 1, 10)?, id);
-            let fresh = ConversationRepo::ensure_local(c, 1, 12)?;
+            assert_eq!(ConversationRepo::ensure_local(c, 1, 10, "2026-12-06T14:00:00+08:00")?, id);
+            let fresh = ConversationRepo::ensure_local(c, 1, 12, "2026-12-06T14:00:00+08:00")?;
             let row = ConversationRepo::get(c, 1, fresh)?.unwrap();
             assert_eq!((&row.boss_remote_id, &row.greeting_sent_at), (&None, &None));
             assert_eq!(row.wechat_exchange_state, WECHAT_NONE);
+            // 已读水位：平台 upsert 新建的行取创建时刻；已有行（含水位为 NULL 的存量行）只在为空时补，否则不动；
+            // 本地补建的行取 `ts`
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().last_read_at.as_deref(), Some("2026-12-06T10:00:00+08:00"));
+            assert_eq!(row.last_read_at.as_deref(), Some("2026-12-06T14:00:00+08:00"));
+            c.execute("UPDATE conversations SET last_read_at = NULL WHERE id = ?1", [id])?;
+            ConversationRepo::upsert_from_platform(c, 1, 10, "boss-a", None, None, "2026-12-06T15:00:00+08:00")?;
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().last_read_at.as_deref(), Some("2026-12-06T15:00:00+08:00"));
+            ConversationRepo::ensure_local(c, 1, 10, "2026-12-06T16:00:00+08:00")?;
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().last_read_at.as_deref(), Some("2026-12-06T15:00:00+08:00"), "已存在的行水位不动");
             // Debug 输出只给脱敏后的平台标识
             let text = format!("{:?}", ConversationRepo::get(c, 1, id)?.unwrap());
             assert!(text.contains("boss_remote_id: Some(\"b***（6 字符）\")"), "Debug 不暴露 boss_remote_id：{text}");
@@ -413,6 +479,45 @@ mod tests {
             assert!(ChatMessageRepo::exists(c, id, INCOMING, "您好，电话 [redacted]", Some("2026-12-06T10:00:00+08:00"))?);
             assert!(!ChatMessageRepo::exists(c, id, OUTGOING, "您好，电话 [redacted]", Some("2026-12-06T10:00:00+08:00"))?);
             assert!(!ChatMessageRepo::exists(c, id, INCOMING, "您好，电话 [redacted]", None)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unread_counts_only_incoming_messages_after_the_read_watermark() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn_blocking(|c| {
+            let (id, other) = seed(c);
+            // 水位为 NULL 的行按 0 处理：有对方消息也不算未读，也不进未读列表
+            c.execute("UPDATE conversations SET last_read_at = NULL WHERE id IN (?1, ?2)", params![id, other])?;
+            ChatMessageRepo::insert_platform(c, id, INCOMING, "新消息", Some("2026-12-06T10:10:00+08:00"))?;
+            ConversationRepo::recompute_unread(c, id)?;
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().unread_count, 0);
+            assert!(ConversationRepo::unread(c, 1)?.is_empty());
+            // 标记已读：水位前移（这里早于刚插入的消息，所以它仍未读）
+            ConversationRepo::mark_read(c, id, "2026-12-06T10:05:00+08:00")?;
+            let row = ConversationRepo::get(c, 1, id)?.unwrap();
+            assert_eq!((row.last_read_at.as_deref(), row.unread_count), (Some("2026-12-06T10:05:00+08:00"), 1));
+            assert_eq!(ConversationRepo::unread(c, 1)?, vec![UnreadConversation { job_id: 10, unread_count: 1, last_message_at: None }]);
+            assert!(ConversationRepo::unread(c, 2)?.is_empty(), "按方向");
+            // 水位之前的对方消息、外发消息、时间未知的消息都不计；只有水位之后的对方消息计入
+            ChatMessageRepo::insert_platform(c, id, INCOMING, "更早的消息", Some("2026-12-06T10:03:00+08:00"))?;
+            ChatMessageRepo::insert_platform(c, id, OUTGOING, "我发的", Some("2026-12-06T10:12:00+08:00"))?;
+            ChatMessageRepo::insert_platform(c, id, INCOMING, "不知道时间的", None)?;
+            ConversationRepo::recompute_unread(c, id)?;
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().unread_count, 1);
+            ChatMessageRepo::insert_platform(c, id, INCOMING, "又一条", Some("2026-12-06T10:20:00+08:00"))?;
+            ConversationRepo::set_last_message(c, id, INCOMING, "2026-12-06T10:20:00+08:00")?;
+            ConversationRepo::recompute_unread(c, id)?;
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().unread_count, 2);
+            // 读过即全部看过：水位不低于库里的最近一条消息（本机时钟略慢也不会留下读不掉的消息），且只前移
+            ConversationRepo::mark_read(c, id, "2026-12-06T10:06:00+08:00")?;
+            let row = ConversationRepo::get(c, 1, id)?.unwrap();
+            assert_eq!((row.last_read_at.as_deref(), row.unread_count), (Some("2026-12-06T10:20:00+08:00"), 0));
+            assert!(ConversationRepo::unread(c, 1)?.is_empty());
+            ConversationRepo::mark_read(c, id, "2026-12-06T10:00:00+08:00")?;
+            assert_eq!(ConversationRepo::get(c, 1, id)?.unwrap().last_read_at.as_deref(), Some("2026-12-06T10:20:00+08:00"));
             Ok(())
         })
         .unwrap();

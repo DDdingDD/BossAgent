@@ -102,13 +102,22 @@ pub fn validate_input(input: &ProviderInput) -> Result<(), AppError> {
     Ok(())
 }
 
+/// models.json 的读-改-写锁：表单写入与「从我的 Pi 配置导入」（ADR-031，一次写多个 provider）共用。
+pub(crate) fn lock_models_json() -> Result<std::sync::MutexGuard<'static, ()>, AppError> {
+    MODELS_JSON_WRITE_LOCK.lock().map_err(|_| AppError::internal("models.json 写锁已中毒"))
+}
+
+/// 整文件原子写入（调用方须持有 [`lock_models_json`]）。
+pub(crate) fn write_root(paths: &Paths, root: &Map<String, Value>) -> Result<(), AppError> {
+    let text = serde_json::to_string_pretty(root).map_err(|e| AppError::internal(e.to_string()))? + "\n";
+    atomic_write(&models_json_path(paths), text.as_bytes())
+}
+
 /// 写入 / 更新一个 provider：保留文件中其他 provider 与该 provider 未触及的字段（`name` / `headers` / `compat` …）。
 /// 文件位于用户目录下（继承当前用户的 ACL）；写入为整文件原子替换。
 pub fn upsert_provider(paths: &Paths, input: &ProviderInput) -> Result<(), AppError> {
     validate_input(input)?;
-    let _guard = MODELS_JSON_WRITE_LOCK
-        .lock()
-        .map_err(|_| AppError::internal("models.json 写锁已中毒"))?;
+    let _guard = lock_models_json()?;
     let mut root = read_raw(paths)?;
     let providers = root
         .entry("providers")
@@ -142,24 +151,18 @@ pub fn upsert_provider(paths: &Paths, input: &ProviderInput) -> Result<(), AppEr
     );
     providers.insert(input.id.clone(), Value::Object(entry));
 
-    let path = models_json_path(paths);
-    let text = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| AppError::internal(e.to_string()))? + "\n";
-    atomic_write(&path, text.as_bytes())
+    write_root(paths, &root)
 }
 
 pub fn remove_provider(paths: &Paths, id: &str) -> Result<bool, AppError> {
-    let _guard = MODELS_JSON_WRITE_LOCK
-        .lock()
-        .map_err(|_| AppError::internal("models.json 写锁已中毒"))?;
+    let _guard = lock_models_json()?;
     let mut root = read_raw(paths)?;
     let Some(providers) = root.get_mut("providers").and_then(|p| p.as_object_mut()) else {
         return Ok(false);
     };
     let removed = providers.remove(id).is_some();
     if removed {
-        let path = models_json_path(paths);
-        let text = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| AppError::internal(e.to_string()))? + "\n";
-        atomic_write(&path, text.as_bytes())?;
+        write_root(paths, &root)?;
     }
     Ok(removed)
 }

@@ -1,5 +1,6 @@
 //! Agent REST（ARCH §9.2、§9.3；F-04-04 / 06 / 07 / 08 / 11）：状态快照（含 `since` 补偿）、prompt / abort / restart
-//! （`pinned_job_id` 固定岗位：须属于 Agent 当前方向）、消息与斜杠命令、模型选择、provider 配置（设置页表单需要，ARCH 未定义——M0 收尾回写 §9.2）。
+//! （`pinned_job_id` 固定岗位：须属于 Agent 当前方向）、消息与斜杠命令、模型选择、provider 配置（设置页表单需要，ARCH 未定义——M0 收尾回写 §9.2）、
+//! 「从我的 Pi 配置导入」（ADR-031：预览只读不审计，导入写自管 `models.json` 后审计并重启）。
 //!
 //! 全部位于运行时令牌层之下；响应绝不包含 API Key（provider 只回 `api_key_set` 与掩码，ADR-021）。
 
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{ok, query_project_id, query_u64, JsonBody};
-use crate::agent::{models, PiManager};
+use crate::agent::{config_import, models, PiManager};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::storage::repos::jobs::JobRepo;
@@ -27,6 +28,8 @@ pub fn router() -> Router<AppState> {
         .route("/agent/model", axum::routing::put(set_model))
         .route("/agent/providers", axum::routing::get(list_providers))
         .route("/agent/providers/{id}", axum::routing::put(upsert_provider).delete(delete_provider))
+        .route("/agent/config-import/preview", axum::routing::post(import_preview))
+        .route("/agent/config-import/apply", axum::routing::post(import_apply))
         .route("/agent/diagnostics", axum::routing::get(diagnostics))
 }
 
@@ -245,6 +248,72 @@ async fn delete_provider(State(state): State<AppState>, Path(id): Path<String>) 
 /// Pi 无热重载：provider 增删后重启（无方向 / Idle 时不重启）。
 async fn restart_after_config_change(state: &AppState) {
     PiManager::spawn_restart(state).await;
+}
+
+#[derive(Deserialize, Default)]
+struct ImportBody {
+    /// 源目录；缺省或空白 → `~/.pi/agent`
+    #[serde(default)]
+    source_dir: Option<String>,
+    #[serde(default)]
+    picks: Vec<config_import::Pick>,
+}
+
+/// 模板 `$NAME` 按后端进程自己的环境解析（自管 Pi 的环境是白名单，模板原样复制过去解析不到）；空值视为未设置。
+fn process_env(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.is_empty())
+}
+
+/// 「从我的 Pi 配置导入」第一步（ADR-031）：只读预览源目录里的 provider 与可导入性。不写任何文件，不审计；
+/// 响应里只有打码后的 Key。
+async fn import_preview(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let body: ImportBody = serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    let paths = state.paths.clone();
+    let preview = tokio::task::spawn_blocking(move || {
+        let source = config_import::resolve_source(&paths, body.source_dir.as_deref())?;
+        config_import::preview(&paths, &source, &process_env)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取 Pi 配置任务失败：{e}")))??;
+    Ok(ok(serde_json::to_value(&preview).map_err(|e| AppError::internal(e.to_string()))?))
+}
+
+/// 第二步：把勾选的 provider 节点复制进自管 `models.json`（全部校验通过才写一次）。只记 provider id、来源类型与计数——
+/// 不含密钥，也不含源目录路径；确有写入才重启 Pi。
+async fn import_apply(State(state): State<AppState>, JsonBody(body): JsonBody) -> Result<Json<Value>, AppError> {
+    let body: ImportBody = serde_json::from_value(body).map_err(|e| AppError::validation(format!("请求体不合法：{e}")))?;
+    if body.picks.is_empty() {
+        return Err(AppError::validation("请至少选择一个 provider"));
+    }
+    let paths = state.paths.clone();
+    let (outcome, source_kind) = tokio::task::spawn_blocking(move || {
+        let source = config_import::resolve_source(&paths, body.source_dir.as_deref())?;
+        let outcome = config_import::apply(&paths, &source, &body.picks, &process_env)?;
+        Ok::<_, AppError>((outcome, source.kind))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("导入 Pi 配置任务失败：{e}")))??;
+    let _ = state
+        .audit
+        .record(
+            "pi.config.import",
+            None,
+            None,
+            None,
+            "ok",
+            json!({
+                "providers": outcome.imported.iter().chain(&outcome.overwritten).chain(&outcome.skipped).collect::<Vec<_>>(),
+                "source_kind": source_kind,
+                "imported": outcome.imported.len(),
+                "overwritten": outcome.overwritten.len(),
+                "skipped": outcome.skipped.len(),
+            }),
+        )
+        .await;
+    if outcome.written() > 0 {
+        restart_after_config_change(&state).await;
+    }
+    Ok(ok(json!({ "imported": outcome.imported, "overwritten": outcome.overwritten, "skipped": outcome.skipped })))
 }
 
 async fn diagnostics(State(state): State<AppState>) -> Result<Json<Value>, AppError> {

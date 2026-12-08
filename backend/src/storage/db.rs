@@ -118,6 +118,14 @@ mod tests {
             })
             .unwrap();
         assert!(interview_columns.iter().any(|name| name == "report_path"), "V3 应给 interview_sessions 增加 report_path");
+        let conversation_columns: Vec<String> = db
+            .with_conn_blocking(|c| {
+                let mut stmt = c.prepare("PRAGMA table_info(conversations)")?;
+                let rows = stmt.query_map([], |r| r.get(1))?;
+                rows.collect()
+            })
+            .unwrap();
+        assert!(conversation_columns.iter().any(|name| name == "last_read_at"), "V4 应给 conversations 增加 last_read_at");
         let fk: i64 = db
             .with_conn_blocking(|c| c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)))
             .unwrap();
@@ -128,16 +136,20 @@ mod tests {
     fn migrations_upgrade_legacy_v1_with_job_data() {
         let mut conn = Connection::open_in_memory().unwrap();
         embedded::migrations::runner().run(&mut conn).unwrap();
-        // 退回 V1 形态：撤掉 V2 / V3 加的列并清掉这两条迁移记录，再留一行 V1 时期已有的面试
+        // 退回 V1 形态：撤掉 V2 / V3 / V4 加的列并清掉这三条迁移记录，再留 V1 时期已有的面试与会话行
         conn.execute_batch(
             "ALTER TABLE jobs DROP COLUMN encrypt_job_id;
              ALTER TABLE interview_sessions DROP COLUMN report_path;
+             ALTER TABLE conversations DROP COLUMN last_read_at;
              DELETE FROM refinery_schema_history WHERE version >= 2;
              INSERT INTO projects(id, name, workspace_dir, created_at, updated_at)
              VALUES(1, 'legacy', '/legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-             INSERT INTO jobs(project_id, boss_job_id, title) VALUES(1, 'boss-1', '旧岗位');
+             INSERT INTO jobs(project_id, boss_job_id, title) VALUES(1, 'boss-1', '旧岗位'), (1, 'boss-2', '旧岗位 2');
              INSERT INTO interview_sessions(project_id, job_id, mode, status, pi_session_id, started_at)
-             VALUES(1, 1, 'technical', 'completed', 'pi-legacy', '2026-01-02T00:00:00Z');",
+             VALUES(1, 1, 'technical', 'completed', 'pi-legacy', '2026-01-02T00:00:00Z');
+             INSERT INTO conversations(project_id, job_id, last_synced_at, last_message_at)
+             VALUES(1, 1, '2026-01-03T00:00:00Z', '2026-01-02T00:00:00Z');
+             INSERT INTO conversations(project_id, job_id) VALUES(1, 2);",
         )
         .unwrap();
 
@@ -159,10 +171,19 @@ mod tests {
             })
             .unwrap();
         assert_eq!((status.as_str(), report_path), ("completed", None), "V1 时期的面试行保留，新列为 NULL");
+        // V4 回填：存量会话行以最近同步时间为已读水位（未读数从 0 起）；从未同步过的行保持 NULL
+        let watermarks: Vec<(i64, Option<String>, i64)> = db
+            .with_conn_blocking(|c| {
+                let mut stmt = c.prepare("SELECT job_id, last_read_at, unread_count FROM conversations ORDER BY job_id")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect()
+            })
+            .unwrap();
+        assert_eq!(watermarks, vec![(1, Some("2026-01-03T00:00:00Z".to_owned()), 0), (2, None, 0)]);
         let version: i64 = db
             .with_conn_blocking(|c| c.query_row("SELECT MAX(version) FROM refinery_schema_history", [], |r| r.get(0)))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
     }
 
     #[tokio::test]

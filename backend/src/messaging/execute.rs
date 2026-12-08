@@ -22,7 +22,7 @@ use crate::browser::webdriver::Session;
 use crate::browser::wechat::{self, CardWait};
 use crate::browser::{greet, message, page};
 use crate::browser_lock::{LockKind, Owner};
-use crate::conversations::{self, cookie_header, require_job, ConversationDetail, HISTORY_LIMIT};
+use crate::conversations::{self, cookie_header, require_job, ConversationDetail, HISTORY_LIMIT, ReadMark};
 use crate::error::{AppError, ErrorCode};
 use crate::mcp::confirm::Ticket;
 use crate::mcp::{announce_resolved, AUDIT_CONSUME};
@@ -958,6 +958,7 @@ async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<S
             {
                 ChatMessageRepo::update_delivery(&tx, row.id, state, content.as_deref(), sent_at.as_deref())?;
             }
+            // 发招呼 / 发消息成功（含平台判定「已发过」）都是用户在会话里操作：会话标记已读；换微信不动未读数
             let conversation = if is_greeting {
                 let id = match &friend {
                     Some(friend) => {
@@ -967,14 +968,16 @@ async fn settle(state: &AppState, run: &Run<'_>, settle: Settle<'_>) -> Result<S
                     }
                     None => match conversation_id {
                         Some(id) => id,
-                        None => ConversationRepo::ensure_local(&tx, project_id, job_id)?,
+                        None => ConversationRepo::ensure_local(&tx, project_id, job_id, &at)?,
                     },
                 };
                 ConversationRepo::set_greeting_sent(&tx, id, &at)?;
+                ConversationRepo::mark_read(&tx, id, &at)?;
                 ConversationRepo::get(&tx, project_id, id)?
             } else if is_message {
                 let Some(id) = conversation_id else { return Err(rusqlite::Error::InvalidQuery) };
                 ConversationRepo::set_last_message(&tx, id, OUTGOING, sent_at.as_deref().unwrap_or(&at))?;
+                ConversationRepo::mark_read(&tx, id, &at)?;
                 ConversationRepo::get(&tx, project_id, id)?
             } else if let Some(wechat_state) = wechat_state {
                 let Some(id) = conversation_id else { return Err(rusqlite::Error::InvalidQuery) };
@@ -1003,7 +1006,8 @@ async fn complete(
     warnings: Vec<String>,
 ) -> Result<WriteOutcome, AppError> {
     announce(state, run, &settled).await;
-    let conversation = conversations::get_by_job(state, run.ctx.project_id, run.ctx.job.id, false, HISTORY_LIMIT).await?;
+    // 执行器自己重读会话不标记已读（已读只在上面的事务里按动作写）
+    let conversation = conversations::get_by_job(state, run.ctx.project_id, run.ctx.job.id, false, HISTORY_LIMIT, ReadMark::KeepUnread).await?;
     Ok(WriteOutcome { status, attempt: Some(WriteAttemptView::of(&settled.row, Some(&run.ctx.job))), conversation, warnings })
 }
 
@@ -1074,7 +1078,7 @@ pub(super) async fn done(
     status: OutcomeStatus,
     warnings: Vec<String>,
 ) -> Result<WriteOutcome, AppError> {
-    let conversation = conversations::get_by_job(state, project_id, job_id, false, HISTORY_LIMIT).await?;
+    let conversation = conversations::get_by_job(state, project_id, job_id, false, HISTORY_LIMIT, ReadMark::KeepUnread).await?;
     Ok(WriteOutcome { status, attempt: None, conversation, warnings })
 }
 

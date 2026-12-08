@@ -244,7 +244,7 @@ pub async fn seed_attempt(state: &AppState, spec: SeedSpec) -> i64 {
                     created_at: at.clone(),
                 },
             )?;
-            let conversation_id = if conversation { Some(ConversationRepo::ensure_local(&tx, project_id, job_id)?) } else { None };
+            let conversation_id = if conversation { Some(ConversationRepo::ensure_local(&tx, project_id, job_id, &at)?) } else { None };
             match seed {
                 Seed::Reserved => {}
                 Seed::Attempted { throttle_ts } | Seed::Review { throttle_ts } => {

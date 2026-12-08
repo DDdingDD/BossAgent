@@ -10,8 +10,9 @@
     "build:backend": "node ./scripts/build-backend.mjs",
     "build:sidecar": "node ./scripts/build-sidecar.mjs",
     "build:web": "npm --prefix ../web run build",
-    "dist:dir": "npm run build:web && npm run build:backend && electron-builder --win --dir",
-    "dist:win": "npm run build:web && npm run build:backend && electron-builder --win nsis --x64"
+    "icon": "node ./scripts/make-icon.mjs",
+    "dist:dir": "npm run build:sidecar && npm run build:web && npm run build:backend && electron-builder --win --dir",
+    "dist:win": "npm run build:sidecar && npm run build:web && npm run build:backend && electron-builder --win nsis --x64"
   },
   "devDependencies": {
     "electron": "^37.10.3",
@@ -31,10 +32,10 @@
       "buildResources": "build"
     },
     "files": [
-      "main.mjs",
-      "boss-login.mjs",
-      "preload.cjs",
-      "package.json"
+      "*.mjs",
+      "*.cjs",
+      "package.json",
+      "!*.test.mjs"
     ],
     "extraResources": [
       {
@@ -54,15 +55,26 @@
         ]
       },
       {
+        "from": "../crawler/dist/worker",
+        "to": "resources/crawler"
+      },
+      {
         "from": "../crawler",
         "to": "crawler",
         "filter": [
           "**",
-          "!__pycache__/**"
+          "!__pycache__/**",
+          "!dist/**",
+          "!build/**"
         ]
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "app-icon.ico"
       }
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         "nsis"
       ]

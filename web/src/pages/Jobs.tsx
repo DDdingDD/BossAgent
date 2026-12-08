@@ -4,6 +4,7 @@
 // 顶栏入口（F-02-01/03/05）：登录态徽章 → LoginDialog；「采集配置」→ CollectionConfigForm；「启动采集」；
 // 最近一次采集留下断点快照时出现「继续处理未入库岗位」。「分析新增」（F-05-03）把提示预填到对话输入框，由用户发送。
 // 选中岗位提升到 App（M3）：定制简历编辑器「回到岗位」从别的页面打开这里的抽屉；抽屉里的入口交回 App 处理（固定岗位 / 建议审阅 / 定制简历 / 面试页）。
+// 会话未读（M6，PRD F-06）：`useConversationUnread` 给出岗位 id → HR 未读条数，列表行显示「HR 新消息 ×N」；抽屉读到详情后清零。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -15,7 +16,9 @@ import { JobDrawer } from '../components/JobDrawer';
 import { LoginDialog } from '../components/LoginDialog';
 import { PageHeader } from '../components/PageHeader';
 import { LoginStatusBadge } from '../components/StatusBadge';
+import { unreadCount, type UnreadMap } from '../conversations/unread';
 import type { JobsUpdated, useAgentStream } from '../hooks/useAgentStream';
+import { useConversationUnread } from '../hooks/useConversationUnread';
 import type { useProjects } from '../hooks/useProjects';
 import { isTerminal, type TaskStream } from '../hooks/useTaskStream';
 import { brandText, formatScore, locationText, scoreTone } from '../jobs/display';
@@ -92,6 +95,8 @@ function updatedChipText(event: JobsUpdated, t: TranslateFn): string {
 const INPUT = 'rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink';
 const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1.5 text-ink';
 const CHIP = 'rounded-full border border-border bg-canvas px-1.5 py-0 text-xs text-ink-3';
+/** 「HR 新消息 ×N」（M6，PRD F-06）：岗位行与抽屉沟通小节共用。 */
+const UNREAD_CHIP = 'rounded-full bg-warn-soft px-1.5 py-0 text-xs font-medium text-warn';
 const BUTTON = 'inline-flex items-center gap-1 rounded-md border border-border bg-raised px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50';
 const PRIMARY = 'inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-50';
 
@@ -134,6 +139,8 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
     .join(',');
   const loginState = tasks.loginState;
   const running = tasks.task !== null && !isTerminal(tasks.task.status);
+  // 会话未读（M6）：列表行徽标 + 抽屉沟通小节；抽屉读到详情后由它清掉该岗位
+  const conversationUnread = useConversationUnread(stream, projectId);
 
   // 筛选项元数据：筛选栏只取城市列表（其余下拉用固定 BOSS 标签），采集配置表单用城市码与筛选项；
   // 拉取失败时城市退化为文本框，配置表单可重试
@@ -408,6 +415,7 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
             loadingMore={loadingMore}
             hasMore={nextCursor !== null}
             selectedId={selectedId}
+            unread={conversationUnread.unread}
             onSelect={setSelectedId}
             onRefresh={refetch}
             onLoadMore={() => void loadMore()}
@@ -422,8 +430,10 @@ export function Jobs({ projects, stream, tasks, onNotice, onOpenSettings, onOpen
             tailoredSaveKey={tailoredSaveKey}
             conversationSeq={stream.conversationUpdated[selectedId] ?? 0}
             interviewSeq={interviewSeqForJob(stream.interview, selectedId)}
+            unreadCount={unreadCount(conversationUnread.unread, selectedId)}
             onClose={() => setSelectedId(null)}
             onViewed={markViewed}
+            onConversationRead={conversationUnread.markRead}
             onNotice={onNotice}
             onProfileRef={onProfileRef}
             onDiscuss={onDiscuss}
@@ -603,12 +613,14 @@ interface JobListProps {
   loadingMore: boolean;
   hasMore: boolean;
   selectedId: number | null;
+  /** 岗位 id → HR 未读条数（M6，PRD F-06）。 */
+  unread: UnreadMap;
   onSelect: (id: number) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
 }
 
-function JobList({ items, total, loading, loadingMore, hasMore, selectedId, onSelect, onRefresh, onLoadMore }: JobListProps) {
+function JobList({ items, total, loading, loadingMore, hasMore, selectedId, unread, onSelect, onRefresh, onLoadMore }: JobListProps) {
   const { t } = useTranslation();
 
   if (!loading && items.length === 0) {
@@ -648,6 +660,7 @@ function JobList({ items, total, loading, loadingMore, hasMore, selectedId, onSe
           ) : null}
           {items.map((job) => {
             const brand = brandText(job.brand);
+            const unreadHere = unreadCount(unread, job.id);
             return (
               <tr
                 key={job.id}
@@ -658,6 +671,11 @@ function JobList({ items, total, loading, loadingMore, hasMore, selectedId, onSe
                   <div className="flex items-center gap-1.5">
                     {job.is_new ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title={t('jobs.new')} /> : null}
                     <span className="truncate font-medium text-ink">{job.title}</span>
+                    {unreadHere > 0 ? (
+                      <span className={`${UNREAD_CHIP} shrink-0`} title={t('jobs.unreadHint')}>
+                        {t('jobs.unreadBadge', { n: unreadHere })}
+                      </span>
+                    ) : null}
                     {job.live_status === 'closed' ? <span className={`${CHIP} shrink-0`}>{t('jobs.live.closed')}</span> : null}
                   </div>
                   {job.skills.length ? (

@@ -1,32 +1,50 @@
-// 设置页：模型（ModelForm）· Pi 与环境 · BOSS 直聘登录态 · 平台写熔断 · 待核对 · 外观 · 桌面 · 诊断 · 页面探针（仅开发构建）· 审计。
+// 设置页：模型（ModelForm）· Pi 与环境 · BOSS 直聘登录态（分方向表）· 沟通与浏览器（节流 / CDP / ChromeDriver）· 平台写熔断 · 待核对 · 外观 · 桌面 · 诊断 · 数据与备份 · 页面探针（仅开发构建）· 审计。
 // API Key 只在此页的表单中提交，不经其他组件；后端 GET 只回掩码。
 // 登录态与熔断镜像来自全局任务流 `/ws/tasks`（切方向 / 任务终结时刷新），不含任何 Cookie 值。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, Monitor, Moon, RefreshCw, RotateCw, Sun, UserRoundCheck } from 'lucide-react';
+import { Download, ExternalLink, FolderOpen, Monitor, Moon, RefreshCw, RotateCw, Sun } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useSettings } from '../hooks/useSettings';
-import type { TaskStream } from '../hooks/useTaskStream';
+import { isTerminal, type TaskStream } from '../hooks/useTaskStream';
 import { LOCALES } from '../i18n';
 import { isDesktop } from '../theme';
-import type { AgentDiagnostics, AuditItem, DesktopSettings, EnvReport, EnvToolReport, HealthResponse, Locale, LoginStateView, PiStatus, ThemeMode } from '../types';
-import { formatTime, prettyJson } from '../util';
-import { LoginDialog } from '../components/LoginDialog';
+import type {
+  AgentDiagnostics,
+  DesktopSettings,
+  EnvReport,
+  HealthResponse,
+  Locale,
+  LoginStateView,
+  PiStatus,
+  Project,
+  ThemeMode,
+  WorkspacePaths,
+} from '../types';
 import { ModelForm } from '../components/ModelForm';
 import { PageHeader } from '../components/PageHeader';
-import { LoginStatusBadge, StatusBadge } from '../components/StatusBadge';
+import { StatusBadge } from '../components/StatusBadge';
 import { AttemptReviewList } from '../components/settings/AttemptReviewList';
+import { AuditLogViewer } from '../components/settings/AuditLogViewer';
 import { BreakerPanel } from '../components/settings/BreakerPanel';
+import { LoginStateTable } from '../components/settings/LoginStateTable';
+import { NumberSettingField } from '../components/settings/NumberSettingField';
 import { PageProbePanel } from '../components/settings/PageProbePanel';
+import { CHROMEDRIVER_PATH_KEY, NUMBER_SETTINGS, buildMessagingPatch, messagingDrafts, type MessagingDrafts } from '../components/settings/settingInputs';
+import { ENV_ROW_LABEL_KEYS, envRows, sidecarFileName, type EnvRowState } from '../components/settings/envRows';
+
+/** 检测表状态列的颜色：正常绿 · 需要处理红 · 用不到的中性色。 */
+const ENV_ROW_TONE: Record<EnvRowState, string> = { ok: 'text-ok', bad: 'text-bad', skip: 'text-ink-3' };
 
 interface SettingsProps {
   stream: ReturnType<typeof useAgentStream>;
   settings: ReturnType<typeof useSettings>;
-  /** 当前方向与全局任务流（登录态视图随快照 / 任务终态刷新）。 */
+  /** 方向列表、当前方向与全局任务流（登录态视图随快照 / 任务终态刷新）。 */
+  projects: Project[];
   projectId: number | null;
   tasks: TaskStream;
   onNotice: (message: string) => void;
@@ -40,9 +58,12 @@ const THEMES: { value: ThemeMode; icon: typeof Sun }[] = [
 
 const READY_LIKE: PiStatus[] = ['ready', 'no_model'];
 
-export function SettingsPage({ stream, settings, projectId, tasks, onNotice }: SettingsProps) {
+export function SettingsPage({ stream, settings, projects, projectId, tasks, onNotice }: SettingsProps) {
   const { t } = useTranslation();
   const status = stream.snapshot?.status ?? 'idle';
+  const env = useEnvReport();
+  // 任务流里最近进入终态的任务：登录 / 采集结束后各方向的登录态会变，表据此重取
+  const terminalTaskId = tasks.task && isTerminal(tasks.task.status) ? tasks.task.id : null;
 
   // Pi 回到稳定态（provider 保存 → 重启）时让 ModelForm 重新拉取 provider / 模型列表
   const [statusVersion, setStatusVersion] = useState(0);
@@ -59,8 +80,9 @@ export function SettingsPage({ stream, settings, projectId, tasks, onNotice }: S
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-6">
         {settings.error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-4 py-2 text-sm text-bad">{settings.error}</div> : null}
         <ModelForm status={stream.snapshot?.status ?? null} statusVersion={statusVersion} onMessage={onNotice} />
-        <PiAndEnv settings={settings} status={status} />
-        <BossSection settings={settings} projectId={projectId} loginState={tasks.loginState} onNotice={onNotice} />
+        <PiAndEnv settings={settings} status={status} env={env} />
+        <BossSection projects={projects} projectId={projectId} loginState={tasks.loginState} terminalTaskId={terminalTaskId} onNotice={onNotice} />
+        <MessagingSection settings={settings} env={env} onNotice={onNotice} />
         <Section title={t('settings.sectionBreaker')}>
           <BreakerPanel tasks={tasks} onNotice={onNotice} />
         </Section>
@@ -70,12 +92,13 @@ export function SettingsPage({ stream, settings, projectId, tasks, onNotice }: S
         <Appearance settings={settings} />
         <DesktopSection onMessage={onNotice} />
         <Diagnostics status={status} onNotice={onNotice} confirmationCount={Object.keys(stream.confirmations).length} />
+        <DataAndBackup onNotice={onNotice} />
         {import.meta.env.DEV ? (
           <Section title={t('settings.sectionProbe')}>
             <PageProbePanel projectId={projectId} loginState={tasks.loginState} />
           </Section>
         ) : null}
-        <AuditTable confirmationCount={Object.keys(stream.confirmations).length} />
+        <AuditLogViewer projects={projects} confirmationCount={Object.keys(stream.confirmations).length} />
       </div>
     </div>
   );
@@ -92,32 +115,20 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 /* ---------- Pi 与环境 ---------- */
 
-function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSettings>; status: PiStatus }) {
-  const { t } = useTranslation();
-  const [packageDir, setPackageDir] = useState('');
-  const [saving, setSaving] = useState(false);
+/** 环境检测报告（缓存在后端，与 `/api/health` 同源）：「Pi 与环境」分区展示；保存 ChromeDriver 设置后重检。 */
+function useEnvReport() {
   const [report, setReport] = useState<EnvReport | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const value = settings.settings?.['pi.package_dir'];
-    if (typeof value === 'string') setPackageDir(value);
-  }, [settings.settings?.['pi.package_dir']]);
-
-  const loadEnv = async () => {
-    try {
-      setReport(await api.env.get());
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
-
-  useEffect(() => {
-    void loadEnv();
+    api.env
+      .get()
+      .then(setReport)
+      .catch((e: unknown) => setError(errorMessage(e)));
   }, []);
 
-  const recheck = async () => {
+  const recheck = useCallback(async () => {
     setChecking(true);
     try {
       setReport(await api.env.recheck());
@@ -127,7 +138,24 @@ function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSetting
     } finally {
       setChecking(false);
     }
-  };
+  }, []);
+
+  return { report, checking, error, recheck };
+}
+
+type EnvReportState = ReturnType<typeof useEnvReport>;
+
+function PiAndEnv({ settings, status, env }: { settings: ReturnType<typeof useSettings>; status: PiStatus; env: EnvReportState }) {
+  const { t } = useTranslation();
+  const { report, checking, recheck } = env;
+  const [packageDir, setPackageDir] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const value = settings.settings?.['pi.package_dir'];
+    if (typeof value === 'string') setPackageDir(value);
+  }, [settings.settings?.['pi.package_dir']]);
 
   const savePackageDir = async () => {
     if (saving) return;
@@ -144,13 +172,7 @@ function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSetting
     }
   };
 
-  const rows: { label: string; tool: EnvToolReport }[] = [
-    { label: t('settings.envNode'), tool: report?.node ?? { found: false } },
-    { label: t('settings.envPi'), tool: report?.pi ?? { found: false } },
-    { label: t('settings.envPython'), tool: report?.python ?? { found: false } },
-    { label: t('settings.envChrome'), tool: report?.chrome ?? { found: false } },
-    { label: t('settings.envChromedriver'), tool: report?.chromedriver ?? { found: false } },
-  ];
+  const rows = envRows(report, t);
 
   return (
     <Section title={t('settings.sectionPi')}>
@@ -176,115 +198,146 @@ function PiAndEnv({ settings, status }: { settings: ReturnType<typeof useSetting
         </button>
       </div>
       <ul className="mt-2 divide-y divide-border rounded-md border border-border text-sm">
-        {rows.map(({ label, tool }) => (
-          <li key={label} className="flex items-start gap-3 px-3 py-2">
-            <span className="w-24 shrink-0 font-medium text-ink">{label}</span>
-            <span className={`shrink-0 ${tool.found ? 'text-ok' : 'text-bad'}`}>{tool.found ? tool.version ?? '✓' : '✗'}</span>
-            <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink-3" title={tool.path}>{tool.path ?? tool.hint ?? ''}</span>
-            {tool.hint && tool.path ? <span className="text-xs text-ink-3">{tool.hint}</span> : null}
+        {rows.map((row) => (
+          <li key={row.key} className="flex items-start gap-3 px-3 py-2">
+            <span className="w-24 shrink-0 font-medium text-ink">{t(ENV_ROW_LABEL_KEYS[row.key])}</span>
+            <span className={`shrink-0 ${ENV_ROW_TONE[row.state]}`}>{row.mark}</span>
+            <span className={`min-w-0 flex-1 truncate text-xs text-ink-3 ${row.title ? 'font-mono' : ''}`} title={row.title ?? undefined}>{row.text}</span>
+            {row.hint ? <span className="text-xs text-ink-3">{row.hint}</span> : null}
           </li>
         ))}
       </ul>
-      {error ? <div className="mt-2 text-sm text-bad">{error}</div> : null}
+      {error ?? env.error ? <div className="mt-2 text-sm text-bad">{error ?? env.error}</div> : null}
     </Section>
   );
 }
 
-/* ---------- BOSS 直聘 ---------- */
+/* ---------- BOSS 直聘：分方向登录状态表（M6，PRD F-09-03） ---------- */
 
-const DEFAULT_CDP_PORT = 9333;
-
-function BossSection({ settings, projectId, loginState, onNotice }: { settings: ReturnType<typeof useSettings>; projectId: number | null; loginState: LoginStateView | null; onNotice: (message: string) => void }) {
+function BossSection({
+  projects,
+  projectId,
+  loginState,
+  terminalTaskId,
+  onNotice,
+}: {
+  projects: Project[];
+  projectId: number | null;
+  loginState: LoginStateView | null;
+  terminalTaskId: number | null;
+  onNotice: (message: string) => void;
+}) {
   const { t } = useTranslation();
-  const [loginOpen, setLoginOpen] = useState(false);
-  const [port, setPort] = useState('');
-  const [savingPort, setSavingPort] = useState(false);
-  const [portError, setPortError] = useState<string | null>(null);
+  return (
+    <Section title={t('settings.sectionBoss')}>
+      <LoginStateTable projects={projects} currentId={projectId} live={loginState} terminalTaskId={terminalTaskId} onNotice={onNotice} />
+      {loginState?.message ? <p className="mt-2 text-xs text-ink-3">{loginState.message}</p> : null}
+    </Section>
+  );
+}
 
-  const savedPort = settings.settings?.['cdp.port'];
+/* ---------- 沟通与浏览器（节流 / CDP / ChromeDriver，按账号共享） ---------- */
+
+const SAVE_BUTTON = 'rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50';
+
+function MessagingSection({ settings, env, onNotice }: { settings: ReturnType<typeof useSettings>; env: EnvReportState; onNotice: (message: string) => void }) {
+  const { t } = useTranslation();
+  const stored = settings.settings;
+  const savedMin = stored?.[NUMBER_SETTINGS.minIntervalS.key];
+  const savedDaily = stored?.[NUMBER_SETTINGS.dailyGreetings.key];
+  const savedCdp = stored?.[NUMBER_SETTINGS.cdpPort.key];
+  const savedPort = stored?.[NUMBER_SETTINGS.chromedriverPort.key];
+  const savedPath = stored?.[CHROMEDRIVER_PATH_KEY];
+  // 已保存的键变化（保存后回写、他处修改）时才把输入框重置为已保存值
+  const [drafts, setDrafts] = useState<MessagingDrafts>(() => messagingDrafts(stored));
   useEffect(() => {
-    setPort(typeof savedPort === 'number' ? String(savedPort) : String(DEFAULT_CDP_PORT));
-  }, [savedPort]);
+    setDrafts(messagingDrafts(stored));
+  }, [savedMin, savedDaily, savedCdp, savedPort, savedPath]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const savePort = async () => {
-    if (savingPort) return;
-    setSavingPort(true);
-    setPortError(null);
+  const { patch, problems, dirty } = buildMessagingPatch(drafts, stored);
+  const invalid = Object.keys(problems).length > 0;
+
+  const save = async () => {
+    if (saving || !dirty || invalid) return;
+    setSaving(true);
+    setError(null);
     try {
-      if (await settings.update({ 'cdp.port': Number(port) })) onNotice(t('settings.cdpPortSaved'));
-    } catch (e) {
-      setPortError(errorMessage(e));
+      const result = await settings.tryUpdate(patch);
+      if (!result.ok) {
+        setError(result.error);
+        return;
+      }
+      onNotice(t('settings.messagingSaved'));
+      // ChromeDriver 的路径 / 端口参与环境检测：重检并刷新「Pi 与环境」的报告（不需要重启 Pi）
+      if (CHROMEDRIVER_PATH_KEY in patch || NUMBER_SETTINGS.chromedriverPort.key in patch) await env.recheck();
     } finally {
-      setSavingPort(false);
+      setSaving(false);
     }
   };
 
-  const browser = loginState?.browser ?? null;
-  const status = loginState?.status ?? null;
-  const browserText = !browser
-    ? t('settings.login.browserNone')
-    : browser.running
-      ? t('settings.login.browserRunning', { port: browser.port, pid: browser.pid })
-      : t('settings.login.browserStale', { port: browser.port });
-
-  const rows: { label: string; value: ReactNode }[] = [
-    { label: t('settings.login.statusLabel'), value: status ? <LoginStatusBadge status={status} label={t(`settings.login.status.${status}`)} /> : '-' },
-    { label: t('settings.login.account'), value: loginState?.account_bound && loginState.account_id != null ? `#${loginState.account_id}` : t('settings.login.accountUnbound') },
-    { label: t('settings.login.cookieExpiry'), value: formatTime(loginState?.cookie_expires_at) },
-    { label: t('settings.login.cookieBucket'), value: loginState ? (loginState.cookie_in_memory ? t('settings.login.inMemory') : t('settings.login.notInMemory')) : '-' },
-    { label: t('settings.login.browser'), value: browserText },
-  ];
+  const edit = (field: keyof MessagingDrafts) => (value: string) => setDrafts((current) => ({ ...current, [field]: value }));
 
   return (
-    <Section title={t('settings.sectionBoss')}>
-      <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-3">
-        {rows.map(({ label, value }) => (
-          <div key={label} className="flex items-baseline gap-2">
-            <dt className="shrink-0 text-ink-3">{label}</dt>
-            <dd className="min-w-0 text-ink">{value}</dd>
-          </div>
-        ))}
-      </dl>
-      {loginState?.message ? <p className="mt-2 text-xs text-ink-3">{loginState.message}</p> : null}
-
-      <div className="mt-4 flex flex-wrap items-start gap-6">
-        <label className="block text-sm">
-          <span className="mb-1 block text-ink-2">{t('settings.cdpPort')}</span>
-          <div className="flex gap-2">
-            <input
-              type="number"
-              min={1024}
-              max={65535}
-              step={1}
-              value={port}
-              onChange={(event) => setPort(event.target.value)}
-              className="w-28 rounded-md border border-border bg-canvas px-2 py-1.5 font-mono text-sm text-ink"
-            />
-            <button type="button" disabled={savingPort} onClick={() => void savePort()} className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-50">
-              {savingPort ? t('common.loading') : t('common.save')}
-            </button>
-          </div>
-          <span className="mt-1 block text-xs text-ink-3">{t('settings.cdpPortHint')}</span>
+    <Section title={t('settings.sectionMessaging')}>
+      <p className="text-xs text-ink-3">{t('settings.messagingScopeNote')}</p>
+      <div className="mt-3 grid gap-x-6 gap-y-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
+        <NumberSettingField
+          label={t('settings.minIntervalS')}
+          hint={t('settings.minIntervalSHint')}
+          value={drafts.minIntervalS}
+          min={NUMBER_SETTINGS.minIntervalS.min}
+          max={NUMBER_SETTINGS.minIntervalS.max}
+          problem={problems.minIntervalS}
+          onChange={edit('minIntervalS')}
+        />
+        <NumberSettingField
+          label={t('settings.dailyGreetings')}
+          hint={t('settings.dailyGreetingsHint')}
+          value={drafts.dailyGreetings}
+          min={NUMBER_SETTINGS.dailyGreetings.min}
+          max={NUMBER_SETTINGS.dailyGreetings.max}
+          problem={problems.dailyGreetings}
+          onChange={edit('dailyGreetings')}
+        />
+        <NumberSettingField
+          label={t('settings.cdpPort')}
+          hint={t('settings.cdpPortHint')}
+          value={drafts.cdpPort}
+          min={NUMBER_SETTINGS.cdpPort.min}
+          max={NUMBER_SETTINGS.cdpPort.max}
+          problem={problems.cdpPort}
+          onChange={edit('cdpPort')}
+        />
+        <NumberSettingField
+          label={t('settings.chromedriverPort')}
+          hint={t('settings.chromedriverPortHint')}
+          value={drafts.chromedriverPort}
+          min={NUMBER_SETTINGS.chromedriverPort.min}
+          max={NUMBER_SETTINGS.chromedriverPort.max}
+          problem={problems.chromedriverPort}
+          onChange={edit('chromedriverPort')}
+        />
+        <label className="block text-sm sm:col-span-2">
+          <span className="mb-1 block text-ink-2">{t('settings.chromedriverPath')}</span>
+          <input
+            value={drafts.chromedriverPath}
+            onChange={(event) => edit('chromedriverPath')(event.target.value)}
+            placeholder="chromedriver.exe"
+            spellCheck={false}
+            className="w-full min-w-0 rounded-md border border-border bg-canvas px-2 py-1.5 font-mono text-sm text-ink"
+          />
+          <span className="mt-1 block text-xs text-ink-3">{t('settings.chromedriverPathHint')}</span>
         </label>
-        <div className="text-sm">
-          <span className="mb-1 block text-ink-2">{t('settings.login.reloginTitle')}</span>
-          <button
-            type="button"
-            disabled={projectId === null}
-            onClick={() => setLoginOpen(true)}
-            title={projectId === null ? t('settings.login.noProject') : undefined}
-            className="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-50"
-          >
-            <UserRoundCheck className="h-4 w-4" />
-            {t('settings.login.relogin')}
-          </button>
-          <span className="mt-1 block text-xs text-ink-3">{t('settings.login.reloginHint')}</span>
-        </div>
       </div>
-      {portError ? <div className="mt-2 text-sm text-bad">{portError}</div> : null}
-      {loginOpen && projectId !== null ? (
-        <LoginDialog projectId={projectId} loginState={loginState} onClose={() => setLoginOpen(false)} onStarted={() => { setLoginOpen(false); onNotice(t('login.started')); }} />
-      ) : null}
+      <div className="mt-4 flex items-center gap-3">
+        <button type="button" disabled={saving || !dirty || invalid} onClick={() => void save()} className={SAVE_BUTTON}>
+          {saving ? t('common.loading') : t('common.save')}
+        </button>
+        {!dirty ? <span className="text-xs text-ink-3">{t('settings.messagingUpToDate')}</span> : null}
+      </div>
+      {error ? <div className="mt-2 text-sm text-bad">{error}</div> : null}
     </Section>
   );
 }
@@ -433,7 +486,7 @@ function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus
     { label: t('settings.pid'), value: diagnostics?.pid != null ? String(diagnostics.pid) : '-' },
     { label: t('settings.protocolErrors'), value: String(diagnostics?.protocol_errors ?? 0) },
     { label: t('settings.sidecar'), value: health ? (health.sidecar.running ? `${t('settings.running')} · PID ${health.sidecar.pid ?? '-'}` : t('settings.notRunning')) : '-' },
-    { label: 'Node / Pi / Python / Chrome / ChromeDriver', value: health ? `${health.env.node ?? '-'} / ${health.env.pi ?? '-'} / ${health.env.python ?? '-'} / ${health.env.chrome ?? '-'} / ${health.env.chromedriver ?? '-'}` : '-' },
+    { label: 'Node / Pi / Python / Sidecar / Chrome / ChromeDriver', value: health ? `${health.env.node ?? '-'} / ${health.env.pi ?? '-'} / ${health.env.python ?? '-'} / ${sidecarFileName(health.env.worker)} / ${health.env.chrome ?? '-'} / ${health.env.chromedriver ?? '-'}` : '-' },
     { label: t('settings.chromedriver'), value: chromedriverText },
   ];
 
@@ -470,62 +523,89 @@ function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus
   );
 }
 
-/* ---------- 审计 ---------- */
+/* ---------- 数据与备份（M6，PRD F-09-05） ---------- */
 
-function AuditTable({ confirmationCount }: { confirmationCount: number }) {
+// 诊断包由后端按白名单组包并逐行打码（ARCH §12.2）；这里只负责触发下载（桌面主进程弹另存对话框）与展示数据目录。
+// 备份 = 关闭应用后整体复制数据目录；本页不提供「一键备份」，避免复制到一半的 SQLite。
+function DataAndBackup({ onNotice }: { onNotice: (message: string) => void }) {
   const { t } = useTranslation();
-  const [items, setItems] = useState<AuditItem[]>([]);
+  const [paths, setPaths] = useState<WorkspacePaths | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      setItems(await api.audit.list(50));
-      setError(null);
-    } catch (e) {
-      setError(errorMessage(e));
-    }
+  useEffect(() => {
+    api.workspace
+      .paths()
+      .then(setPaths)
+      .catch((e: unknown) => setError(errorMessage(e)));
   }, []);
 
-  useEffect(() => {
-    void load();
-  }, [load, confirmationCount]);
+  const exportBundle = async () => {
+    if (exporting) return;
+    setExporting(true);
+    setError(null);
+    try {
+      const name = await api.diagnostics.download();
+      onNotice(t('settings.exportDone', { name }));
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const openDataDir = () => {
+    if (!window.bossagentDesktop) {
+      setError(t('settings.desktopOnly'));
+      return;
+    }
+    window.bossagentDesktop.openPath('').catch((e: unknown) => setError(String(e)));
+  };
+
+  const locations = paths
+    ? [
+        { label: t('settings.pathHome'), value: paths.home },
+        { label: t('settings.db'), value: paths.db },
+        { label: t('settings.pathProjects'), value: paths.projects },
+        { label: t('settings.pathLogs'), value: paths.logs },
+        { label: t('settings.pathAgentPi'), value: paths.agent_pi },
+      ]
+    : [];
 
   return (
-    <Section title={t('settings.sectionAudit')}>
-      <div className="flex justify-end">
-        <button type="button" onClick={() => void load()} className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-ink-2 hover:bg-hover">
-          <RefreshCw className="h-3 w-3" />
-          {t('common.refresh')}
+    <Section title={t('settings.sectionData')}>
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={exporting}
+          onClick={() => void exportBundle()}
+          className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-ink-2 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <Download className={`h-3 w-3 ${exporting ? 'animate-spin' : ''}`} />
+          {exporting ? t('settings.exporting') : t('settings.exportDiagnostics')}
+        </button>
+        <button type="button" onClick={openDataDir} className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-ink-2 hover:bg-hover">
+          <FolderOpen className="h-3 w-3" />
+          {t('settings.openDataDir')}
         </button>
       </div>
-      {items.length === 0 ? (
-        <p className="mt-2 text-sm text-ink-3">{t('settings.auditEmpty')}</p>
-      ) : (
-        <div className="mt-2 max-h-72 overflow-auto rounded-md border border-border">
-          <table className="w-full text-xs">
-            <thead className="sticky top-0 bg-raised text-left text-ink-3">
-              <tr>
-                <th className="px-2 py-1.5 font-medium">ts</th>
-                <th className="px-2 py-1.5 font-medium">action</th>
-                <th className="px-2 py-1.5 font-medium">target</th>
-                <th className="px-2 py-1.5 font-medium">result</th>
-                <th className="px-2 py-1.5 font-medium">detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => (
-                <tr key={item.id} className="border-t border-border align-top">
-                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-ink-3">{item.ts}</td>
-                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-ink">{item.action}</td>
-                  <td className="px-2 py-1.5 font-mono text-ink-2">{item.target ?? '-'}</td>
-                  <td className={`px-2 py-1.5 ${item.result === 'ok' ? 'text-ok' : 'text-bad'}`}>{item.result}</td>
-                  <td className="max-w-md px-2 py-1.5 font-mono text-ink-3"><pre className="whitespace-pre-wrap break-all">{item.detail ? prettyJson(item.detail) : '-'}</pre></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <p className="mt-2 text-xs leading-5 text-ink-3">{t('settings.diagnosticsHint')}</p>
+      {locations.length ? (
+        <>
+          <h3 className="mt-3 text-sm font-medium text-ink">{t('settings.dataLocations')}</h3>
+          <dl className="mt-1 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+            {locations.map(({ label, value }) => (
+              <div key={label} className="flex items-baseline gap-2">
+                <dt className="shrink-0 text-ink-3">{label}</dt>
+                <dd className="min-w-0 truncate font-mono text-xs text-ink" title={value}>
+                  {value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-2 text-xs leading-5 text-ink-3">{t('settings.backupHint')}</p>
+        </>
+      ) : null}
       {error ? <div className="mt-2 text-sm text-bad">{error}</div> : null}
     </Section>
   );

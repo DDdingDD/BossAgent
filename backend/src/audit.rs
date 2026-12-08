@@ -9,12 +9,12 @@ use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
 use crate::error::AppError;
-use crate::storage::repos::audit::{AuditRepo, AuditRow, NewAudit};
+use crate::storage::repos::audit::{AuditQuery, AuditRepo, AuditRow, NewAudit};
 use crate::storage::Db;
 use crate::util::now_iso;
 
-/// 键名（去符号、小写）包含以下片段即视为敏感。
-const SENSITIVE: &[&str] = &["apikey", "token", "cookie", "password", "secret", "authorization"];
+/// 键名（去符号、小写）包含以下片段即视为敏感（诊断包的文本打码 `diagnostics::scrub_line` 共用）。
+pub(crate) const SENSITIVE: &[&str] = &["apikey", "token", "cookie", "password", "secret", "authorization"];
 
 pub struct AuditService {
     db: Db,
@@ -75,6 +75,13 @@ impl AuditService {
     pub async fn list(&self, project_id: Option<i64>, limit: usize) -> Result<Vec<AuditRow>, AppError> {
         self.db
             .with_conn(move |c| AuditRepo::list(c, project_id, limit))
+            .await
+    }
+
+    /// 筛选 + 键集翻页（M6 审计查看器）：调用方多取一条判断是否还有更早的记录。
+    pub async fn list_page(&self, query: AuditQuery, limit: usize) -> Result<Vec<AuditRow>, AppError> {
+        self.db
+            .with_conn(move |c| AuditRepo::list_page(c, &query, limit))
             .await
     }
 

@@ -7,6 +7,7 @@
 pub mod confirm;
 pub mod context;
 pub mod envelope;
+pub mod preview_contract;
 pub mod tools;
 
 use std::sync::Arc;

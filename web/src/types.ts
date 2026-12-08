@@ -108,7 +108,10 @@ export interface AssistantMessageEvent {
  *  其余事件（turn_* / entry_* / …）运行时按 type 落到 switch default 分支忽略。 */
 export type PiAgentEvent =
   | { type: 'agent_start' }
+  | { type: 'agent_end'; willRetry?: boolean }
   | { type: 'agent_settled'; aborted?: boolean }
+  | { type: 'auto_retry_start'; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+  | { type: 'auto_retry_end'; success: boolean; attempt: number; finalError?: string }
   | { type: 'message_start'; message: PiMessage }
   | { type: 'message_update'; assistantMessageEvent: AssistantMessageEvent; usage?: Record<string, unknown> }
   | { type: 'message_end'; message: PiMessage }
@@ -144,6 +147,8 @@ export interface ConfirmationPreview {
   params: Record<string, unknown>;
   impact: string;
   warnings: string[];
+  /** 逐项列表（岗位评估 / 档案项 / 建议 / 内容块等动作带）：每项是动作自己的对象，由确认卡片按动作解读。 */
+  items?: unknown[];
 }
 
 export type TicketStatus = 'pending' | 'approved' | 'rejected' | 'consumed' | 'expired';
@@ -235,6 +240,16 @@ export interface AuditItem {
   detail: Record<string, unknown> | null;
 }
 
+/** 数据目录各路径（`GET /api/workspace/paths`，M6）：备份 = 关闭应用后整体复制 `home`；不含任何密钥。 */
+export interface WorkspacePaths {
+  home: string;
+  db: string;
+  projects: string;
+  logs: string;
+  agent_pi: string;
+  resource_dir: string;
+}
+
 /* ---------- 模型配置 ---------- */
 
 export interface ProviderModel {
@@ -261,6 +276,54 @@ export interface ProviderUpsertBody {
   models?: ProviderModel[];
 }
 
+/* ---------- 从我的 Pi 配置导入（M6，ADR-031） ---------- */
+
+/** 源目录：`~/.pi/agent`（default）或请求体指定的目录（custom）。 */
+export type ImportSourceKind = 'default' | 'custom';
+
+/** 源里凭据的形态：字面量 / `$NAME` 模板（导入时解析成字面量）/ `!command`（原样复制）/ OAuth 登录会话（不可导入）/ 没有。 */
+export type ImportCredential = 'literal' | 'env' | 'command' | 'oauth' | 'none';
+
+/** 不可导入的原因（后端 `agent::config_import::Refusal`）。 */
+export type ImportRefusal = 'invalid_id' | 'invalid_node' | 'oauth_login' | 'builtin_no_key' | 'custom_no_node' | 'env_not_set';
+
+export interface ImportCandidate {
+  id: string;
+  name?: string;
+  base_url?: string;
+  api?: string;
+  builtin: boolean;
+  /** 源节点里的模型对象（展示用，原样）。 */
+  models: ProviderModel[];
+  credential: ImportCredential;
+  /** 打码后的 Key（`••••` + 末 4 位）；`command` / 未设置的环境变量 / 没有凭据时缺省。 */
+  api_key_masked?: string;
+  /** 自管 models.json 里已有同 id 的 provider（勾选即覆盖）。 */
+  exists_here: boolean;
+  importable: boolean;
+  refusal?: ImportRefusal;
+  /** `env_not_set` 时未设置的环境变量名。 */
+  missing_env: string[];
+}
+
+export interface ImportPreview {
+  source_dir: string;
+  source_kind: ImportSourceKind;
+  candidates: ImportCandidate[];
+}
+
+export interface ImportPick {
+  id: string;
+  /** 已存在时是否覆盖；false → 计为 skipped。 */
+  overwrite?: boolean;
+}
+
+export interface ImportOutcome {
+  imported: string[];
+  overwritten: string[];
+  skipped: string[];
+}
+
 export interface ModelsResponse {
   current: string | null;
   models: PiModel[];
@@ -275,11 +338,22 @@ export interface EnvToolReport {
   hint?: string;
 }
 
+/** 采集 sidecar 的定位结果（M6 阶段 C）：随包 `worker.exe` 不需要本机 Python，脚本 `worker.py` 需要；定位规则同后端拉起 sidecar 的规则。 */
+export interface EnvWorkerReport {
+  found: boolean;
+  /** `exe`（随包）/ `script`（源码脚本）；两者都没有时为 null。 */
+  kind: 'exe' | 'script' | null;
+  path?: string;
+  hint?: string;
+}
+
 export interface EnvReport {
   checked_at: string;
   node: EnvToolReport;
   pi: EnvToolReport;
   python: EnvToolReport;
+  /** 采集 sidecar；随包（`exe`）时本机 Python 不计入 `all_ok`。 */
+  worker: EnvWorkerReport;
   chrome: EnvToolReport;
   /** M4：页面通道依赖的 ChromeDriver（设置 `chromedriver.path` → `<HOME>/driver` → PATH；大版本须与 Chrome 一致）。 */
   chromedriver: EnvToolReport;
@@ -318,7 +392,8 @@ export interface HealthResponse {
   chromedriver: ChromedriverHealth;
   /** 平台写熔断镜像（`task.snapshot.breaker` 同一形态）；重启不会自动解除。 */
   breaker: BreakerSnapshot;
-  env: { node: string | null; pi: string | null; python: string | null; chrome: string | null; chromedriver: string | null };
+  /** `worker` 是采集 sidecar 的形态（`exe` 随包 / `script` 脚本 / `null` 未找到）。 */
+  env: { node: string | null; pi: string | null; python: string | null; worker: 'exe' | 'script' | null; chrome: string | null; chromedriver: string | null };
 }
 
 /* ---------- 只读页面探针（M4 开发期，ARCH §9.7）：路由仅开发构建注册 ---------- */
@@ -579,6 +654,13 @@ export interface SyncReport {
   failed: number;
   /** 好友列表超过 5 页等：请对剩余岗位单独同步。 */
   truncated: boolean;
+}
+
+/** `GET /api/conversations/unread` 的条目（M6，PRD F-06）：只含未读 > 0 的岗位；读取这个列表不标记已读。 */
+export interface ConversationUnread {
+  job_id: number;
+  unread_count: number;
+  last_message_at: string | null;
 }
 
 /** 平台写动作（票据 `action` 同名）：send_greeting / send_message / exchange_wechat。 */

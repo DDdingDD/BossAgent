@@ -4,6 +4,8 @@
 // - 首次连接与每次重连都会水合 open 票据，按 id 合并，不重建消息流。
 // - 流式消息按 Pi 规则重建：message_update 的 delta 进 pending，message_end 的 message 为准。
 // - 工具卡片状态由 tool_execution_* 驱动，重载消息时从历史 toolCall / toolResult 重建。
+// - Pi 自动重试（M6，ARCH §9.3）：auto_retry_start / auto_retry_end 只维护 `retry` 进度；出错的助手消息原样留在
+//   `messages` 里，折叠与失败横幅在渲染时由 chat/retryFolding.ts、chat/connectionBanner.ts 推导。
 
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { api } from '../api';
@@ -25,6 +27,13 @@ import { isRecord, safeJsonParse } from '../util';
 
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
 export type ResyncNotice = 'resynced' | 'reloaded' | null;
+
+/** Pi 自动重试进行中（`auto_retry_start` 到 `auto_retry_end` 之间）。 */
+export interface AutoRetry {
+  attempt: number;
+  maxAttempts: number;
+  errorMessage: string;
+}
 
 export interface ToolRun {
   toolCallId: string;
@@ -74,6 +83,8 @@ export interface StreamState {
   messages: PiMessage[];
   /** 正在流式生成的助手消息内容块。 */
   pendingBlocks: ContentBlock[] | null;
+  /** Pi 自动重试中；null = 不在重试。出错的助手消息仍留在 `messages` 里（折叠在渲染时做）。 */
+  retry: AutoRetry | null;
   toolRuns: Record<string, ToolRun>;
   confirmations: Record<string, Ticket>;
   /** resolved 可早于 Created / REST 水合到达；保留它以防旧 open 快照回滚状态。 */
@@ -115,6 +126,7 @@ export const initialState: StreamState = {
   snapshot: null,
   messages: [],
   pendingBlocks: null,
+  retry: null,
   toolRuns: {},
   confirmations: {},
   confirmationResolutions: {},
@@ -292,11 +304,17 @@ function applyAgentEvent(state: StreamState, event: PiAgentEvent): StreamState {
         durationMs: event.durationMs,
       });
     }
+    case 'auto_retry_start':
+      // Pi 进入退避重试：只记进度，出错的助手消息仍留在 messages 里（折叠在渲染时做）
+      return { ...state, retry: parseAutoRetry(event) ?? state.retry };
+    case 'auto_retry_end':
+      return state.retry ? { ...state, retry: null } : state;
     case 'agent_settled': {
       // 中止时 Pi 仍会发 message_end；若没有，保留已收到的部分内容
-      if (!state.pendingBlocks) return state;
+      const base = state.retry ? { ...state, retry: null } : state;
+      if (!state.pendingBlocks) return base;
       return {
-        ...state,
+        ...base,
         messages: [...state.messages, { role: 'assistant', content: state.pendingBlocks, stopReason: event.aborted ? 'aborted' : 'stop' }],
         pendingBlocks: null,
       };
@@ -304,6 +322,13 @@ function applyAgentEvent(state: StreamState, event: PiAgentEvent): StreamState {
     default:
       return state;
   }
+}
+
+/** `auto_retry_start` 载荷 `{attempt, maxAttempts, delayMs, errorMessage}`；非正整数按 0、非字符串按空串处理。 */
+export function parseAutoRetry(event: PiAgentEvent): AutoRetry | null {
+  if (event.type !== 'auto_retry_start') return null;
+  const positive = (value: number) => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+  return { attempt: positive(event.attempt), maxAttempts: positive(event.maxAttempts), errorMessage: typeof event.errorMessage === 'string' ? event.errorMessage : '' };
 }
 
 /** `jobs.updated` 载荷 `{reason, inserted, updated, rejected}`；缺字段按 0 处理（`rescore` 为档案确认后的全库重评分）。 */
@@ -383,8 +408,10 @@ export function reducer(state: StreamState, action: Action): StreamState {
     case 'reset':
       // 切换方向：丢弃上一方向的消息 / 工具 / 票据，seq 与连接态保留
       return { ...initialState, connection: state.connection, lastSeq: state.lastSeq };
-    case 'snapshot':
-      return { ...state, snapshot: action.payload };
+    case 'snapshot': {
+      // Pi 已不在生成中：自动重试必然已结束（漏掉结束事件时不留下「重试中」）
+      return { ...state, snapshot: action.payload, retry: action.payload.status === 'streaming' ? state.retry : null };
+    }
     case 'messages':
       return { ...state, messages: action.messages, pendingBlocks: null, toolRuns: toolRunsFromMessages(action.messages) };
     case 'jobsUpdated':

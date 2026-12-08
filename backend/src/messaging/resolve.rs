@@ -150,7 +150,7 @@ pub async fn resolve(state: &AppState, project_id: i64, attempt_id: i64, result:
         }
     };
     if result == ResolveResult::Verified
-        && let Err(e) = conversations::sync_job(state, project_id, job_id).await
+        && let Err(e) = conversations::sync_job(state, project_id, job_id, conversations::ReadMark::KeepUnread).await
     {
         tracing::warn!(error = %e, job_id, "sync after resolve failed");
     }

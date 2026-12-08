@@ -13,9 +13,10 @@ use crate::audit::AuditService;
 use crate::browser::driver::{DriverCommand, DriverOps, DriverManager};
 use crate::browser::webdriver::{DriverError, DriverStatus};
 use crate::config::EnvConfig;
-use crate::env_detect::{EnvReport, ToolReport};
+use crate::env_detect::{EnvReport, ToolReport, WorkerKind, WorkerReport};
 use crate::state::{AppState, Shutdown};
 use crate::storage::Db;
+use crate::zhipin::http::{RetryPolicy, ZhipinClient};
 
 /// 测试默认的 ChromeDriver 操作：绝不拉起真实进程。需要页面通道的测试在 `serve()` 之前把 `state.driver`
 /// 换成指向进程内 mock 的管理器（`tests/common/webdriver_mock.rs` 的 `manager()`：`with_external(mock 地址)`，
@@ -78,6 +79,12 @@ pub fn make_state_with_config(cfg: EnvConfig, port: u16) -> AppState {
             path: None,
             hint: None,
         },
+        worker: WorkerReport {
+            found: true,
+            kind: Some(WorkerKind::Script),
+            path: None,
+            hint: None,
+        },
         chrome: ToolReport {
             found: true,
             version: Some("130.0.0.0-test".into()),
@@ -95,7 +102,10 @@ pub fn make_state_with_config(cfg: EnvConfig, port: u16) -> AppState {
     let (shutdown, _rx) = Shutdown::channel();
     // 测试默认不拉起 sidecar（需要真实进程的测试自行 spawn 并替换句柄），也不拉起 chromedriver（页面通道测试注入 mock）
     let driver = DriverManager::new(paths.home.clone(), std::sync::Arc::new(NoDriver));
-    let state = AppState::new(cfg, paths, db, audit, env_report, port, shutdown, crate::tasks::sidecar::SidecarClient::detached(), driver.into());
+    let mut state = AppState::new(cfg, paths, db, audit, env_report, port, shutdown, crate::tasks::sidecar::SidecarClient::detached(), driver.into());
+    // BOSS 客户端默认指向一个刚释放的回环端口（连接必然失败、不重试）：测试绝不访问真实 BOSS。需要 BOSS 的测试在 `serve()`
+    // 之前把 `zhipin` 换成 `tests/common/boss_mock.rs` 的客户端——真实监听的服务读的是 serve 时那份克隆，事后再换只对 oneshot 的 `rest()` 可见
+    state.zhipin = std::sync::Arc::new(dead_zhipin());
     // 默认指向一个版本不受支持的假包：单元测试绝不拉起本机真实 Pi（locate 命中后不再回退到全局安装）；
     // 需要真实进程的测试自行把 pi.package_dir 覆盖为 mock 包目录
     let fake = state.paths.home.join(".no-pi");
@@ -117,6 +127,19 @@ pub fn make_state_with_config(cfg: EnvConfig, port: u16) -> AppState {
         })
         .expect("seed test pi.package_dir");
     state
+}
+
+/// 指向已关闭回环端口的 BOSS 客户端：忘了装 BOSS mock 的装配只会得到连接失败（`PLATFORM_UNAVAILABLE`），到不了真实平台。
+fn dead_zhipin() -> ZhipinClient {
+    // 绑定后立刻释放：装配时没有进程在监听这个端口
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+    let port = listener.local_addr().expect("loopback addr").port();
+    drop(listener);
+    ZhipinClient::from_builder(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(1)).connect_timeout(std::time::Duration::from_millis(500)),
+        format!("http://127.0.0.1:{port}"),
+    )
+    .with_retry_policy(RetryPolicy { max_retries: 0, backoff_ms: [0; 3], jitter_ms: 0 })
 }
 
 /// 以 `token`（可为 `None` 表示不校验）与 `Host` 构造请求头。

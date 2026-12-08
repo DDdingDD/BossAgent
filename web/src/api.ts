@@ -17,9 +17,13 @@ import type {
   ContentBlockInput,
   ConversationDetail,
   ConversationPage,
+  ConversationUnread,
   DecisionInput,
   EnvReport,
   HealthResponse,
+  ImportOutcome,
+  ImportPick,
+  ImportPreview,
   InterviewActionKind,
   InterviewDetail,
   InterviewStatus,
@@ -55,11 +59,13 @@ import type {
   Ticket,
   StopOutcome,
   LoginStateView,
+  WorkspacePaths,
   WriteAttemptView,
   WriteChannel,
   WriteOutcome,
   WritePreviewResponse,
 } from './types';
+import { attachmentFilename, localFileStamp } from './util';
 
 /** 平台写预览体（`POST /api/jobs/:id/{greeting,message,wechat}/preview`）：`channel` 缺省按动作（招呼 / 换微信 page，消息 mqtt）；`text` 仅消息。 */
 export interface WritePreviewBody {
@@ -74,6 +80,15 @@ export interface WriteExecuteBody extends WritePreviewBody {
 
 /** REST 路径段 ↔ 票据动作名（`exchange_wechat` 的路径段是 `wechat`）。 */
 export type WritePathAction = 'greeting' | 'message' | 'wechat';
+
+/** `GET /api/audit` 查询参数（全部可选）：`limit` 1–500；`cursor` 为上一页最后一条的 id。 */
+export interface AuditListParams {
+  limit?: number;
+  project_id?: number;
+  action?: string;
+  result?: string;
+  cursor?: number;
+}
 
 /** `POST /api/dev/page-probe` 请求体：`open_detail` 缺省 true（greet 流程点岗位卡片开详情面板）；`city_code` 覆盖搜索页城市码。 */
 export interface PageProbeBody {
@@ -170,6 +185,39 @@ export function upload<T>(path: string, form: FormData): Promise<T> {
   return request<T>(path, { method: 'POST', body: form });
 }
 
+/** 把 Blob 交给浏览器下载（临时 object URL + `<a download>`）；桌面主进程的 `will-download` 负责另存对话框。 */
+function saveViaAnchor(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  // 过早 revoke 会让下载读不到内容
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/**
+ * 下载非 JSON 信封的附件（诊断包）。出错时后端仍回错误信封 → `ApiError`；成功后把 Blob 交给 `save`。
+ * 文件名取 `Content-Disposition`，缺失时为 `<prefix>-<本地 YYYYMMDD-HHMMSS>.zip`。返回实际文件名。
+ */
+export async function downloadAttachment(path: string, prefix: string, save: (blob: Blob, fileName: string) => void = saveViaAnchor): Promise<string> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { cache: 'no-store' });
+  } catch (error) {
+    throw new ApiError(0, 'NETWORK', `无法连接到 BossAgent 后端：${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!response.ok) {
+    const err = asErrorBody(safeJsonParse(await response.text()));
+    throw new ApiError(response.status, err?.code ?? 'HTTP_ERROR', err?.message ?? `请求失败（HTTP ${response.status}）`, err?.details ?? null);
+  }
+  const fileName = attachmentFilename(response.headers.get('Content-Disposition'), `${prefix}-${localFileStamp()}.zip`);
+  save(await response.blob(), fileName);
+  return fileName;
+}
+
 function asErrorBody(body: unknown): { code: string; message: string; details?: unknown } | null {
   if (!isRecord(body) || typeof body.code !== 'string' || typeof body.message !== 'string') return null;
   return { code: body.code, message: body.message, details: body.details };
@@ -177,6 +225,15 @@ function asErrorBody(body: unknown): { code: string; message: string; details?: 
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+/** 附件下载里的错误信封解析（正文不是 JSON 时 `safeJsonParse` 返回 undefined → 通用 HTTP 错误）。 */
+function safeJsonParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 const json = (value: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(value) });
@@ -213,6 +270,16 @@ export const api = {
     breakerReset: (scope: BreakerScope) => request<BreakerResetResult>('/api/settings/breaker/reset', json({ scope })),
   },
 
+  // 数据目录与诊断包（M6，PRD F-09-05；ARCH §12.2）：都是 REST-only，不给 Agent 工具
+  workspace: {
+    /** 数据目录各路径（只读、不审计）：备份 = 关闭应用后整体复制 `home`。 */
+    paths: () => request<WorkspacePaths>('/api/workspace/paths'),
+  },
+  diagnostics: {
+    /** 导出诊断包（白名单文件 + 逐行打码的 ZIP；审计 `diagnostics.export`）→ 实际文件名。 */
+    download: () => downloadAttachment('/api/diagnostics', 'bossagent-diagnostics'),
+  },
+
   agent: {
     state: (since = 0) => request<AgentStateResponse>(`/api/agent/state${buildQuery({ since })}`),
     prompt: (message: string, pinnedJobId?: number) =>
@@ -227,6 +294,10 @@ export const api = {
     upsertProvider: (id: string, body: ProviderUpsertBody) =>
       request<ProviderView | null>(`/api/agent/providers/${encodeURIComponent(id)}`, { ...json(body), method: 'PUT' }),
     deleteProvider: (id: string) => request<unknown>(`/api/agent/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    /** 「从我的 Pi 配置导入」（ADR-031）：只读预览源目录（缺省 `~/.pi/agent`）里的 provider；响应里只有打码后的 Key，不审计。 */
+    importPreview: (sourceDir?: string) => request<ImportPreview>('/api/agent/config-import/preview', json({ source_dir: sourceDir?.trim() || undefined })),
+    /** 把勾选的 provider 复制进自管 models.json（审计 `pi.config.import`）；确有写入则 Pi 随之重启。 */
+    importApply: (picks: ImportPick[], sourceDir?: string) => request<ImportOutcome>('/api/agent/config-import/apply', json({ source_dir: sourceDir?.trim() || undefined, picks })),
     diagnostics: () => request<AgentDiagnostics>('/api/agent/diagnostics'),
   },
 
@@ -245,7 +316,9 @@ export const api = {
   },
 
   audit: {
-    list: (limit = 100) => request<{ items: AuditItem[] }>(`/api/audit${buildQuery({ limit })}`).then((r) => r.items),
+    /** 审计日志（M6 查看器）：按 id 倒序；`action` 为动作名前缀，`cursor` 为上一页最后一条的 id；还有更早记录时 `next_cursor` 非空。 */
+    list: (params: AuditListParams = {}) =>
+      request<{ items: AuditItem[]; next_cursor: number | null }>(`/api/audit${buildQuery({ limit: params.limit, project_id: params.project_id, action: params.action, result: params.result, cursor: params.cursor })}`),
   },
 
   // 任务（ARCH §9.2「任务」）；WS `/ws/tasks` 见 hooks/useTaskStream.ts
@@ -381,6 +454,8 @@ export const api = {
       request<ConversationDetail | null>(`/api/jobs/${jobId}/conversation/sync${buildQuery({ project_id: projectId, limit })}`, { method: 'POST' }),
     /** 全量同步好友列表与各会话历史。 */
     syncAll: (projectId?: number) => request<SyncReport>(`/api/conversations/sync${buildQuery({ project_id: projectId })}`, { method: 'POST' }),
+    /** 方向内未读 > 0 的岗位（M6，PRD F-06）：只读，不标记已读——只有上面的详情读取与本人发送成功会清零。 */
+    unread: (projectId?: number) => request<ConversationUnread[]>(`/api/conversations/unread${buildQuery({ project_id: projectId })}`),
   },
 
   // 平台写（M4，PRD F-10-04…08；ARCH §10.2）：预览出票 → 界面批准 → execute 重传同一参数（ADR-015）；UI 批准本身不执行写入

@@ -36,22 +36,24 @@ export function useSettings() {
     void changeLocale(locale);
   }, [locale]);
 
-  const update = useCallback(
-    async (patch: Partial<AppSettings> & Record<string, unknown>) => {
-      try {
-        const next = await api.settings.update(patch);
-        setSettings(next);
-        setError(null);
-        return true;
-      } catch (e) {
-        setError(errorMessage(e));
-        return false;
-      }
-    },
-    [],
-  );
+  type SettingsPatch = Partial<AppSettings> & Record<string, unknown>;
+
+  /** 错误进 `error`（设置页顶部横幅），同时把文案带回给发起保存的分区就地显示。 */
+  const tryUpdate = useCallback(async (patch: SettingsPatch) => {
+    try {
+      setSettings(await api.settings.update(patch));
+      setError(null);
+      return { ok: true as const, error: null };
+    } catch (e) {
+      const message = errorMessage(e);
+      setError(message);
+      return { ok: false as const, error: message };
+    }
+  }, []);
+
+  const update = useCallback(async (patch: SettingsPatch) => (await tryUpdate(patch)).ok, [tryUpdate]);
 
   const setTheme = useCallback((mode: ThemeMode) => update({ 'ui.theme': mode }), [update]);
 
-  return { settings, theme, locale, error, reload, update, setTheme };
+  return { settings, theme, locale, error, reload, update, tryUpdate, setTheme };
 }

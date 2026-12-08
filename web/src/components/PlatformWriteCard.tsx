@@ -6,7 +6,8 @@
 
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ExternalLink, LoaderCircle, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { Briefcase, Check, ExternalLink, LoaderCircle, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { ticketPhase } from '../chat/confirmationPreview';
 import {
   MAX_MESSAGE_CHARS,
   TONE_BADGE,
@@ -41,14 +42,16 @@ export interface PlatformWriteCardProps {
   onRepreview?: (ticket: Ticket, text: string) => Promise<void>;
   /** 「在浏览器中查看」（仅页面通道）：把方向专属 Chrome 的聊天页标签带到前台；失败只提示。 */
   onFocusBrowser?: () => Promise<void>;
+  /** 点击卡片上的岗位：切到岗位页并打开它的抽屉。 */
+  onOpenJob?: (jobId: number) => void;
 }
 
-export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, onReject, onRetry, onRepreview, onFocusBrowser }: PlatformWriteCardProps) {
+export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, onReject, onRetry, onRepreview, onFocusBrowser, onOpenJob }: PlatformWriteCardProps) {
   const { t } = useTranslation();
   const remaining = useRemainingSeconds(ticket.expires_at);
-  const expired = ticket.status === 'expired' || remaining === 0;
-  const pending = ticket.status === 'pending' && !expired;
-  const retryable = ticket.status === 'approved' && !expired;
+  const phase = ticketPhase(ticket.status, remaining);
+  const pending = phase === 'pending';
+  const retryable = phase === 'approved';
   const target = parseWriteTarget(ticket.preview.target) ?? { company: '', title: '', aligned: false };
   const channel = ticketChannel(ticket);
   const editable = canEditTicket(ticket);
@@ -98,7 +101,7 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
       <div className="flex items-center gap-2">
         <ShieldAlert className={`h-4 w-4 ${pending ? 'text-bad' : 'text-ink-3'}`} />
         <span className="text-xs text-ink-3">{t('write.card.title')}</span>
-        <span className={`ml-auto rounded-full px-2 py-0.5 text-xs font-medium ${TICKET_STATUS_STYLE[ticket.status] ?? TICKET_STATUS_STYLE.pending}`}>{t(`chat.confirmStatus.${ticket.status}`)}</span>
+        <span className={`ml-auto rounded-full px-2 py-0.5 text-xs font-medium ${TICKET_STATUS_STYLE[phase] ?? TICKET_STATUS_STYLE.pending}`}>{t(`chat.confirmStatus.${phase}`)}</span>
       </div>
       <div className="mt-2 text-base font-semibold text-ink">{ticket.preview.title}</div>
       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
@@ -107,6 +110,12 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
         <span className={`rounded-full px-2 py-0.5 font-medium ${TONE_BADGE[target.aligned ? 'ok' : 'warn']}`}>
           {t(target.aligned ? 'write.card.aligned' : 'write.card.unaligned')}
         </span>
+        {onOpenJob && typeof ticket.job_id === 'number' ? (
+          <button type="button" onClick={() => onOpenJob(ticket.job_id as number)} className="ml-auto inline-flex items-center gap-1 text-accent hover:underline" title={t('chat.card.openJob')}>
+            <Briefcase className="h-3 w-3" />
+            {t('write.card.openJob')}
+          </button>
+        ) : null}
       </div>
 
       {editable ? (
@@ -153,6 +162,8 @@ export function PlatformWriteCard({ ticket, busy, disabled, origin, onApprove, o
         {t('write.card.expires', { time: formatTime(ticket.expires_at) })}
         {remainingText(remaining, pending)}
       </div>
+      {retryable && origin === 'agent' ? <p className="mt-2 text-xs text-accent">{t('chat.card.approvedWaiting')}</p> : null}
+      {phase === 'expired' ? <p className="mt-2 text-xs text-warn">{t('chat.card.expired')}</p> : null}
       {ticket.reject_reason ? <div className="mt-2 text-xs text-bad">{ticket.reject_reason === 'superseded' ? t('write.card.superseded') : ticket.reject_reason}</div> : null}
       {error ? <div className="mt-2 text-xs text-bad">{error}</div> : null}
 

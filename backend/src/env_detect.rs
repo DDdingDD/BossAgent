@@ -1,4 +1,5 @@
-//! 环境检测：Node ≥ 22.19 · Pi 1.6.x · Python ≥ 3.10 · Chrome 桌面版 · ChromeDriver（ARCH §5.1 `env_detect`、§14.1、§9.7）。
+//! 环境检测：Node ≥ 22.19 · Pi 1.6.x · 采集 sidecar（随包 `worker.exe`，或脚本 `worker.py` + Python ≥ 3.10）·
+//! Chrome 桌面版 · ChromeDriver（ARCH §5.1 `env_detect`、§14.1、§9.7）。
 //!
 //! 检测会同步执行子进程，调用方须经 `spawn_blocking`。
 
@@ -11,6 +12,7 @@ use serde_json::json;
 use crate::agent::locate;
 use crate::browser::driver;
 use crate::process;
+use crate::tasks::sidecar::WorkerTarget;
 
 pub const NODE_MIN: (u32, u32) = (22, 19);
 pub const PYTHON_MIN: (u32, u32) = (3, 10);
@@ -20,6 +22,8 @@ pub const CHROME_HINT: &str = "未找到 Chrome，请安装 Chrome 桌面版：h
 pub const CHROMEDRIVER_VERSION_HINT: &str = "ChromeDriver 已找到但读不到版本，请确认它是与 Chrome 大版本一致的 Chrome for Testing 版本";
 /// `chromedriver --version` 的执行上限。
 const DRIVER_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// 既没有随包 `worker.exe` 也没有 `worker.py` 时的指引。
+pub const WORKER_HINT: &str = "未找到采集 sidecar（worker.exe / worker.py），请重新安装 BossAgent";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolReport {
@@ -33,12 +37,45 @@ pub struct ToolReport {
     pub hint: Option<String>,
 }
 
+/// 采集 sidecar 的形态（M6 阶段 C，ADR-023）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerKind {
+    /// 安装包里 PyInstaller one-dir 的 `worker.exe`：不需要本机 Python。
+    Exe,
+    /// 源码 `worker.py`（开发态）：需要本机 Python。
+    Script,
+}
+
+impl WorkerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkerKind::Exe => "exe",
+            WorkerKind::Script => "script",
+        }
+    }
+}
+
+/// 采集 sidecar 的定位结果（规则同 [`WorkerTarget::locate`]，与后端实际拉起 sidecar 的位置一致）。
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerReport {
+    pub found: bool,
+    /// `worker.exe` 与 `worker.py` 都没有时为 `None`。
+    pub kind: Option<WorkerKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvReport {
     pub checked_at: String,
     pub node: ToolReport,
     pub pi: ToolReport,
     pub python: ToolReport,
+    /// 采集 sidecar：随包（`exe`）时本机 Python 不参与 [`Self::all_ok`]。
+    pub worker: WorkerReport,
     pub chrome: ToolReport,
     /// M4：页面通道依赖的 ChromeDriver（设置 `chromedriver.path` → `<HOME>/driver` → PATH；大版本须与 Chrome 一致）。
     pub chromedriver: ToolReport,
@@ -46,15 +83,50 @@ pub struct EnvReport {
 }
 
 impl EnvReport {
+    /// 组装报告并得出 `all_ok`。
+    fn new(node: ToolReport, pi: ToolReport, python: ToolReport, chrome: ToolReport, chromedriver: ToolReport, worker: WorkerReport) -> Self {
+        let mut report = Self {
+            checked_at: crate::util::now_iso(),
+            node,
+            pi,
+            python,
+            worker,
+            chrome,
+            chromedriver,
+            all_ok: false,
+        };
+        report.all_ok = report.required_tools().iter().all(|r| r.found && r.hint.is_none()) && report.worker.found;
+        report
+    }
+
     /// `GET /api/health` 的 `env` 摘要。
     pub fn summary(&self) -> serde_json::Value {
         json!({
             "node": self.node.version,
             "pi": self.pi.version,
             "python": self.python.version,
+            "worker": self.worker.kind.map(WorkerKind::as_str),
             "chrome": self.chrome.version,
             "chromedriver": self.chromedriver.version,
         })
+    }
+
+    /// 计入 `all_ok` 的检测项。随包 sidecar（`worker.exe`）用不到本机 Python：它的缺失或版本过低不计入。
+    fn required_tools(&self) -> Vec<&ToolReport> {
+        let mut tools = vec![&self.node, &self.pi, &self.chrome, &self.chromedriver];
+        if self.worker.kind != Some(WorkerKind::Exe) {
+            tools.push(&self.python);
+        }
+        tools
+    }
+
+    /// 需要处理的指引（启动日志）：计入 `all_ok` 的检测项与采集 sidecar 本身。找不到的检测项一定带指引，所以空 ⇔ `all_ok`。
+    pub fn hints(&self) -> Vec<&str> {
+        self.required_tools()
+            .into_iter()
+            .filter_map(|r| r.hint.as_deref())
+            .chain(self.worker.hint.as_deref())
+            .collect()
     }
 }
 
@@ -82,22 +154,39 @@ fn with_hint(mut report: ToolReport, hint: String) -> ToolReport {
 }
 
 /// 执行全部检测。`pi_package_dir` 来自设置项 `pi.package_dir`、`chromedriver_path` 来自 `chromedriver.path`（均可为空）；
-/// `home` 为 `<HOME>`（ChromeDriver 的自动定位目录）。
-pub fn detect(pi_package_dir: Option<&str>, chromedriver_path: Option<&str>, home: &Path) -> EnvReport {
+/// `home` 为 `<HOME>`（ChromeDriver 的自动定位目录），`resource_dir` 为资源目录（定位采集 sidecar）。
+pub fn detect(pi_package_dir: Option<&str>, chromedriver_path: Option<&str>, home: &Path, resource_dir: &Path) -> EnvReport {
     let node = detect_node();
     let pi = detect_pi(pi_package_dir);
     let python = detect_python();
     let chrome = detect_chrome();
     let chromedriver = detect_chromedriver(chromedriver_path, home, chrome.version.as_deref());
-    let all_ok = [&node, &pi, &python, &chrome, &chromedriver].iter().all(|r| r.found && r.hint.is_none());
-    EnvReport {
-        checked_at: crate::util::now_iso(),
-        node,
-        pi,
-        python,
-        chrome,
-        chromedriver,
-        all_ok,
+    let worker = detect_worker(resource_dir);
+    EnvReport::new(node, pi, python, chrome, chromedriver, worker)
+}
+
+/// 采集 sidecar：定位规则同 [`SidecarClient::start_for`]（先随包 `worker.exe`，再 `worker.py`）。只看文件，不运行。
+///
+/// [`SidecarClient::start_for`]: crate::tasks::sidecar::SidecarClient::start_for
+fn detect_worker(resource_dir: &Path) -> WorkerReport {
+    match WorkerTarget::locate(resource_dir) {
+        Some(WorkerTarget::Exe(path)) => worker_found(WorkerKind::Exe, &path),
+        Some(WorkerTarget::Script(path)) => worker_found(WorkerKind::Script, &path),
+        None => WorkerReport {
+            found: false,
+            kind: None,
+            path: None,
+            hint: Some(WORKER_HINT.to_owned()),
+        },
+    }
+}
+
+fn worker_found(kind: WorkerKind, path: &Path) -> WorkerReport {
+    WorkerReport {
+        found: true,
+        kind: Some(kind),
+        path: Some(path.display().to_string()),
+        hint: None,
     }
 }
 
@@ -348,18 +437,94 @@ mod tests {
 
     #[test]
     fn detect_runs_on_this_machine() {
-        // ChromeDriver 以临时目录为 `<HOME>`：只可能经 PATH 命中，不读用户真实的 `<HOME>/driver`
+        // ChromeDriver 以临时目录为 `<HOME>`：只可能经 PATH 命中，不读用户真实的 `<HOME>/driver`；
+        // 资源目录取仓库的 resources/：开发态回退到 ../crawler/worker.py（脚本形态）
         let home = tempfile::tempdir().unwrap();
-        let report = detect(None, None, home.path());
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("resources");
+        let report = detect(None, None, home.path(), &resources);
         eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
         assert!(report.node.found, "测试机需要 node");
         assert_eq!(report.summary()["chrome"], json!(report.chrome.version));
         assert_eq!(report.summary()["chromedriver"], json!(report.chromedriver.version));
-        assert_eq!(report.all_ok, [&report.node, &report.pi, &report.python, &report.chrome, &report.chromedriver].iter().all(|r| r.found && r.hint.is_none()));
+        assert_eq!((report.worker.found, report.worker.kind), (true, Some(WorkerKind::Script)));
+        assert_eq!(report.summary()["worker"], json!("script"));
+        assert!(report.worker.path.as_deref().is_some_and(|p| p.ends_with("worker.py")), "{:?}", report.worker.path);
+        assert_eq!(report.all_ok, report.hints().is_empty(), "{:?}", report.hints());
         // 没有 chromedriver（临时 HOME、PATH 上也没有）→ 未找到且指引提到 Chrome for Testing
         if !report.chromedriver.found {
             assert!(report.chromedriver.hint.as_deref().is_some_and(|h| h.contains("Chrome for Testing")), "{:?}", report.chromedriver.hint);
         }
+    }
+
+    fn tool(version: &str) -> ToolReport {
+        ok(format!("{version}-test"), None)
+    }
+
+    #[test]
+    fn all_ok_ignores_python_only_when_the_sidecar_is_bundled() {
+        let python_missing = missing("未找到 python，请安装 Python ≥ 3.10".to_owned());
+        let python_old = with_hint(tool("3.9"), "Python 版本过低，需要 ≥ 3.10".to_owned());
+        let bundled = worker_found(WorkerKind::Exe, Path::new(r"C:\app\resources\crawler\worker.exe"));
+        let script = worker_found(WorkerKind::Script, Path::new(r"C:\git\BossAgent\crawler\worker.py"));
+        // 其余四项都正常，只有 Python 与 sidecar 不同
+        let report_of = |python: ToolReport, worker: WorkerReport| EnvReport::new(tool("1"), tool("1"), python, tool("1"), tool("1"), worker);
+
+        // 脚本形态（开发态）：Python 必须正常
+        assert!(report_of(tool("3.12"), script.clone()).all_ok);
+        assert!(!report_of(python_missing.clone(), script.clone()).all_ok);
+        assert!(!report_of(python_old.clone(), script.clone()).all_ok);
+        assert_eq!(report_of(python_missing.clone(), script.clone()).hints(), ["未找到 python，请安装 Python ≥ 3.10"]);
+
+        // 随包：用不到本机 Python——缺失或版本过低都不计入，也不进启动日志
+        assert!(report_of(tool("3.12"), bundled.clone()).all_ok);
+        assert!(report_of(python_missing.clone(), bundled.clone()).all_ok);
+        assert!(report_of(python_old.clone(), bundled.clone()).all_ok);
+        assert!(report_of(python_missing, bundled.clone()).hints().is_empty());
+
+        // 其余各项照常计入
+        let low_node = with_hint(tool("v18"), "Node 版本过低，需要 ≥ 22.19".to_owned());
+        let report = EnvReport::new(low_node, tool("1"), python_old, tool("1"), tool("1"), bundled);
+        assert!(!report.all_ok);
+        assert_eq!(report.hints(), ["Node 版本过低，需要 ≥ 22.19"]);
+
+        // 采集 sidecar 本身找不到：不就绪，指引给出处理办法
+        let lost = WorkerReport {
+            found: false,
+            kind: None,
+            path: None,
+            hint: Some(WORKER_HINT.to_owned()),
+        };
+        let report = EnvReport::new(tool("v24"), tool("1.6"), tool("3.12"), tool("130"), tool("130"), lost);
+        assert!(!report.all_ok);
+        assert_eq!(report.hints(), [WORKER_HINT]);
+        assert_eq!(report.summary()["worker"], json!(null));
+    }
+
+    #[test]
+    fn worker_report_follows_the_sidecar_lookup_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = dir.path().join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        // 既没有随包 worker.exe 也没有 worker.py：未找到 + 指引，kind 为 null
+        let lost = detect_worker(&resources);
+        assert_eq!(serde_json::to_value(&lost).unwrap(), json!({ "found": false, "kind": null, "hint": WORKER_HINT }));
+
+        // 开发态：<资源目录>/../crawler/worker.py
+        let crawler = dir.path().join("crawler");
+        std::fs::create_dir_all(&crawler).unwrap();
+        std::fs::write(crawler.join("worker.py"), b"").unwrap();
+        let script = detect_worker(&resources);
+        assert_eq!((script.found, script.kind, script.hint), (true, Some(WorkerKind::Script), None));
+        assert_eq!(script.path.as_deref().map(Path::new), Some(crawler.join("worker.py").as_path()));
+
+        // 安装包：<资源目录>/crawler/worker.exe 优先于脚本
+        std::fs::create_dir_all(resources.join("crawler")).unwrap();
+        std::fs::write(resources.join("crawler").join("worker.exe"), b"").unwrap();
+        let exe = detect_worker(&resources);
+        assert_eq!((exe.found, exe.kind, exe.hint), (true, Some(WorkerKind::Exe), None));
+        assert_eq!(exe.path.as_deref().map(Path::new), Some(resources.join("crawler").join("worker.exe").as_path()));
+        assert_eq!(serde_json::to_value(WorkerKind::Exe).unwrap(), json!("exe"));
+        assert_eq!(serde_json::to_value(WorkerKind::Script).unwrap(), json!("script"));
     }
 
     #[test]

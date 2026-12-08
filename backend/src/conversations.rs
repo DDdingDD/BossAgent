@@ -1,7 +1,8 @@
-//! 会话读取与同步的唯一入口（PRD F-10-01 / F-10-05 / F-10-08；ARCH §10.2）：列表 / 详情默认只读本地库；同步经方向 Cookie 桶
+//! 会话读取与同步的唯一入口（PRD F-06 / F-10-01 / F-10-05 / F-10-08；ARCH §10.2）：列表 / 详情默认只读本地库；同步经方向 Cookie 桶
 //! 读平台好友列表（按 `encrypt_job_id` 定位 HR）与聊天历史后落库。内容一律先脱敏（[`crate::zhipin::mask`]）再入库与外发，
 //! `boss_remote_id` 不进任何视图；平台写执行器留下的 outgoing 行由同步按 `text_sha256` 认领（[`claim_rank`]，ARCH §10.2）。
 //! 会话行的四个来源（发送招呼、`refresh` 读取、REST 同步、平台写前置同步）都走这里的 [`sync_job_row`]。
+//! 未读数（[`ReadMark`]）：只有 REST 读取详情把会话标记已读；MCP 读取、平台写执行器与人工核对后的重读都不标记。
 
 use std::collections::HashMap;
 
@@ -16,7 +17,7 @@ use crate::resumes::suggestions::JobBrief;
 use crate::state::AppState;
 use crate::storage::repos::conversations::{
     ChatMessageRepo, ChatMessageRow, ConversationRepo, ConversationRow, INCOMING, MESSAGE_VERIFIED, NOT_SENT, OUTGOING, PENDING, REJECTED,
-    UNVERIFIED,
+    UNVERIFIED, UnreadConversation,
 };
 use crate::storage::repos::jobs::{JobRepo, JobRow};
 use crate::storage::repos::settings::{KEY_BOSS_ACCOUNT_ID, SettingsRepo};
@@ -33,6 +34,14 @@ pub const MAX_MESSAGES: usize = 50;
 pub const LIST_PAGE_SIZE: usize = 50;
 /// 全量同步时最多拉取多少个会话的历史（其余只建 / 刷新会话行）。
 pub const SYNC_ALL_HISTORY_MAX: usize = 20;
+
+/// 读取详情时是否把会话标记已读（PRD F-06 未读语义）。只有 REST 读取（界面打开会话）用 [`ReadMark::MarkRead`]；
+/// MCP 读取、平台写执行器与人工核对后的重读用 [`ReadMark::KeepUnread`]——Agent 读过不等于用户看过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMark {
+    MarkRead,
+    KeepUnread,
+}
 
 /// 会话行视图：不含 `boss_remote_id`。
 #[derive(Debug, Clone, Serialize)]
@@ -146,30 +155,36 @@ pub async fn list(state: &AppState, project_id: i64, page: u64) -> Result<Conver
     Ok(ConversationPage { items, page, total, has_more })
 }
 
-/// 详情（含最近 `limit` 条消息）；不属于该方向的 id → 404。
-pub async fn get(state: &AppState, project_id: i64, id: i64, limit: usize) -> Result<ConversationDetail, AppError> {
+/// 有未读消息的岗位（`GET /conversations/unread`，PRD F-06）：最近消息在前，只含 `unread_count > 0` 的会话，不携带会话内容。
+pub async fn unread(state: &AppState, project_id: i64) -> Result<Vec<UnreadConversation>, AppError> {
+    state.db.with_conn(move |c| ConversationRepo::unread(c, project_id)).await
+}
+
+/// 详情（含最近 `limit` 条消息）；不属于该方向的 id → 404。`read` 决定是否标记已读（[`ReadMark`]）。
+pub async fn get(state: &AppState, project_id: i64, id: i64, limit: usize, read: ReadMark) -> Result<ConversationDetail, AppError> {
     let row = state
         .db
         .with_conn(move |c| ConversationRepo::get(c, project_id, id))
         .await?
         .ok_or_else(|| AppError::not_found("会话不存在"))?;
-    detail(state, row, limit).await
+    detail(state, row, limit, read).await
 }
 
-/// 单岗位会话：默认只读本地（没有会话为 `None`，不发网络）；`refresh` 先同步平台再返回。
+/// 单岗位会话：默认只读本地（没有会话为 `None`，不发网络）；`refresh` 先同步平台再返回。`read` 决定是否标记已读（[`ReadMark`]）。
 pub async fn get_by_job(
     state: &AppState,
     project_id: i64,
     job_id: i64,
     refresh: bool,
     limit: usize,
+    read: ReadMark,
 ) -> Result<Option<ConversationDetail>, AppError> {
     if refresh {
-        return sync_job_with(state, project_id, job_id, limit).await;
+        return sync_job_with(state, project_id, job_id, limit, read).await;
     }
     let row = state.db.with_conn(move |c| ConversationRepo::by_job(c, project_id, job_id)).await?;
     match row {
-        Some(row) => Ok(Some(detail(state, row, limit).await?)),
+        Some(row) => Ok(Some(detail(state, row, limit, read).await?)),
         None => Ok(None),
     }
 }
@@ -189,13 +204,14 @@ pub struct JobConversation {
 /// 按岗位批量读取会话（MCP `list_conversations`）：显式给出时 1–[`MAX_LIST_JOBS`] 个岗位（去重、保持给定顺序）；
 /// 缺省取最近 [`RECENT_JOBS`] 个已缓存岗位（最新发现在前，与 `search_jobs` 缺省排序一致）。
 /// `refresh` 语义同 [`get_by_job`]：为 true 时逐个同步平台并落库，任一失败即整体报错（此前已同步的已落库）。
-/// 岗位不属于该方向 → 404。
+/// 岗位不属于该方向 → 404。`read` 决定是否标记已读（[`ReadMark`]）。
 pub async fn list_by_jobs(
     state: &AppState,
     project_id: i64,
     job_ids: Option<&[i64]>,
     refresh: bool,
     limit: usize,
+    read: ReadMark,
 ) -> Result<Vec<JobConversation>, AppError> {
     let ids: Vec<i64> = match job_ids {
         Some(ids) => {
@@ -219,7 +235,7 @@ pub async fn list_by_jobs(
     for job_id in ids {
         // 无论是否 refresh 都先确认岗位属于该方向：错误 id 得到 404 而不是「没有会话」
         require_job(state, project_id, job_id).await?;
-        let conversation = get_by_job(state, project_id, job_id, refresh, limit).await?;
+        let conversation = get_by_job(state, project_id, job_id, refresh, limit, read).await?;
         items.push(JobConversation { job_id, conversation });
     }
     Ok(items)
@@ -234,13 +250,20 @@ async fn recent_job_ids(state: &AppState, project_id: i64) -> Result<Vec<i64>, A
 }
 
 /// 经 HTTPS 拉取该岗位的会话与历史并落库；平台侧没有会话（或岗位无 `encrypt_job_id`）时为 `None`。
-pub async fn sync_job(state: &AppState, project_id: i64, job_id: i64) -> Result<Option<ConversationDetail>, AppError> {
-    sync_job_with(state, project_id, job_id, HISTORY_LIMIT).await
+/// `read` 决定返回详情前是否标记已读（[`ReadMark`]）：REST 同步按钮用 `MarkRead`，人工核对后的同步用 `KeepUnread`。
+pub async fn sync_job(state: &AppState, project_id: i64, job_id: i64, read: ReadMark) -> Result<Option<ConversationDetail>, AppError> {
+    sync_job_with(state, project_id, job_id, HISTORY_LIMIT, read).await
 }
 
-async fn sync_job_with(state: &AppState, project_id: i64, job_id: i64, limit: usize) -> Result<Option<ConversationDetail>, AppError> {
+async fn sync_job_with(
+    state: &AppState,
+    project_id: i64,
+    job_id: i64,
+    limit: usize,
+    read: ReadMark,
+) -> Result<Option<ConversationDetail>, AppError> {
     match sync_job_row(state, project_id, job_id).await? {
-        Some(row) => Ok(Some(detail(state, row, limit).await?)),
+        Some(row) => Ok(Some(detail(state, row, limit, read).await?)),
         None => Ok(None),
     }
 }
@@ -424,7 +447,7 @@ fn claim_rank(row: &ChatMessageRow, item_ts: Option<i64>) -> Option<i64> {
 }
 
 /// 历史落库（单一事务）：按时间升序 → 去重（同方向 / 同内容 / 同时间）→ 外发行按 `text_sha256` 认领本地行（时间吻合的优先，
-/// 其次尚未确认送达或没有时间的行，最后是内容仍空白的行；补内容与平台时间）或插入平台行 → 更新最近消息。已核验的外发行带
+/// 其次尚未确认送达或没有时间的行，最后是内容仍空白的行；补内容与平台时间）或插入平台行 → 更新最近消息 → 重算未读数。已核验的外发行带
 /// 平台时间（[`crate::messaging::execute`]），所以同一条消息再次同步时直接按时间去重。`greeting_sent_at` 不在这里写（只由发送招呼写）。
 pub async fn store_history(state: &AppState, conversation_id: i64, my_uid: i64, items: &[Value]) -> Result<usize, AppError> {
     let mut parsed: Vec<HistoryItem> = items.iter().filter_map(|item| HistoryItem::parse(item, my_uid)).collect();
@@ -469,6 +492,7 @@ pub async fn store_history(state: &AppState, conversation_id: i64, my_uid: i64, 
             if let Some((outgoing, at)) = latest {
                 ConversationRepo::set_last_message(&tx, conversation_id, if outgoing { OUTGOING } else { INCOMING }, at)?;
             }
+            ConversationRepo::recompute_unread(&tx, conversation_id)?;
             tx.commit()?;
             Ok(inserted)
         })
@@ -497,14 +521,23 @@ pub(crate) fn cookie_header(state: &AppState, project_id: i64) -> Result<(Cookie
     Ok((bucket, header))
 }
 
-async fn detail(state: &AppState, row: ConversationRow, limit: usize) -> Result<ConversationDetail, AppError> {
+/// 组装详情。`read` 为 [`ReadMark::MarkRead`] 时在同一次数据库访问里先标记已读并重读会话行：响应里的 `unread_count` 已是 0，
+/// 不会在界面清掉徽标之后又带着旧值回来。
+async fn detail(state: &AppState, row: ConversationRow, limit: usize, read: ReadMark) -> Result<ConversationDetail, AppError> {
     let (conversation_id, project_id, job_id) = (row.id, row.project_id, row.job_id);
-    let (job, messages) = state
+    let mark_read = read == ReadMark::MarkRead;
+    let (job, row, messages) = state
         .db
         .with_conn(move |c| {
             let job = JobRepo::get(c, job_id)?.filter(|job| job.project_id == project_id);
+            let row = if mark_read && job.is_some() {
+                ConversationRepo::mark_read(c, conversation_id, &now_iso())?;
+                ConversationRepo::get(c, project_id, conversation_id)?.unwrap_or(row)
+            } else {
+                row
+            };
             let messages = ChatMessageRepo::latest(c, conversation_id, limit)?;
-            Ok((job, messages))
+            Ok((job, row, messages))
         })
         .await?;
     let job = job.ok_or_else(|| AppError::not_found("岗位不存在"))?;

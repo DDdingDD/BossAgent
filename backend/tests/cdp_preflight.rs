@@ -42,6 +42,17 @@ async fn free_port() -> u16 {
     port
 }
 
+/// 两个互不相同的回环端口：连续两次 [`free_port`] 可能拿到同一个（刚回收的端口会被立刻再分配），
+/// 而登记按端口索引，同端口的两条登记会互相覆盖。
+async fn two_free_ports() -> (u16, u16) {
+    let first = free_port().await;
+    let mut second = free_port().await;
+    while second == first {
+        second = free_port().await;
+    }
+    (first, second)
+}
+
 /// 假扮 Chrome DevTools 端点的服务：`/json/version` 回 `version(port)`（`hits` 计数），
 /// `/devtools/browser/{id}` 收到 `Browser.close` 后关闭连接（`hang_ws` 为真时不应答，模拟无响应）。
 struct FakeChrome {
@@ -363,7 +374,7 @@ async fn shutdown_closes_registered_instances_via_injected_closer() {
     let (_dir, st) = state();
     let a = project_without_model(&st, "后端").await.id;
     let b = project_without_model(&st, "前端").await.id;
-    let (p1, p2) = (free_port().await, free_port().await);
+    let (p1, p2) = two_free_ports().await;
     let ia = st.browsers.register(BrowserInstance::new(p1, 4242, a, PROFILE));
     let ib = st.browsers.register(BrowserInstance::new(p2, 4243, b, PROFILE));
 
@@ -386,7 +397,7 @@ async fn shutdown_closes_registered_instances_via_injected_closer() {
 async fn real_shutdown_paths_on_free_ports_unregister_without_killing() {
     let (_dir, st) = state();
     let a = project_without_model(&st, "后端").await.id;
-    let (p1, p2) = (free_port().await, free_port().await);
+    let (p1, p2) = two_free_ports().await;
     // 端口无监听：真实 closer 视为已关闭（不会碰 pid 4242 / 4243）
     let ia = st.browsers.register(BrowserInstance::new(p1, 4242, a, PROFILE));
     let ib = st.browsers.register(BrowserInstance::new(p2, 4243, a + 1, PROFILE));

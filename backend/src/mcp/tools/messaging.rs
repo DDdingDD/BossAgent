@@ -130,7 +130,11 @@ impl super::BossAgentMcp {
         let refresh = p.refresh.unwrap_or(false);
         // 岗位不存在 / 不属于当前方向 → 404（refresh 时同步内部同样校验；这里保证只读路径口径一致）
         conversations::require_job(&self.state, project_id, p.job_id).await.map_err(|e| envelope::err(&e))?;
-        let view = conversations::get_by_job(&self.state, project_id, p.job_id, refresh, limit).await.map_err(|e| envelope::err(&e))?;
+        // Agent 读过不等于用户看过：MCP 读取不标记已读（未读徽标只由界面读取清除）
+        let view =
+            conversations::get_by_job(&self.state, project_id, p.job_id, refresh, limit, conversations::ReadMark::KeepUnread)
+                .await
+                .map_err(|e| envelope::err(&e))?;
         if refresh {
             audit_sync(&self.state, project_id, Some(p.job_id), json!({ "found": view.is_some(), "via": "mcp" })).await;
         }
@@ -151,9 +155,10 @@ impl super::BossAgentMcp {
         let project_id = scope.resolve_read(p.project_id).map_err(|e| envelope::err(&e))?;
         self.state.require_project(project_id).await.map_err(|e| envelope::err(&e))?;
         let refresh = p.refresh.unwrap_or(false);
-        let items = conversations::list_by_jobs(&self.state, project_id, p.job_ids.as_deref(), refresh, HISTORY_LIMIT)
-            .await
-            .map_err(|e| envelope::err(&e))?;
+        let items =
+            conversations::list_by_jobs(&self.state, project_id, p.job_ids.as_deref(), refresh, HISTORY_LIMIT, conversations::ReadMark::KeepUnread)
+                .await
+                .map_err(|e| envelope::err(&e))?;
         if refresh {
             let found = items.iter().filter(|item| item.conversation.is_some()).count();
             audit_sync(&self.state, project_id, None, json!({ "jobs": items.len(), "found": found, "via": "mcp" })).await;

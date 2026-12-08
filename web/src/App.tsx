@@ -8,12 +8,15 @@
 // M4：界面发起的平台写票据（抽屉 / 卡片「编辑并重新预览」出票时登记，对话页批准后由界面直接执行，ADR-015）与执行结论横幅。
 // M5：面试页定位目标（岗位抽屉「模拟面试记录」/ 对话页面试横幅「查看报告」→ 面试页选中那场）；
 // 面试页「重新面试」/「转入简历建议」→ 对话页（固定岗位），报告证据 `[P-n]` → 档案页定位，「回到岗位」→ 岗位抽屉。
+// M6：面试恢复（F-08-07）——对话页恢复横幅 / 面试页「回到面试」→ 切回面试绑定的 Pi 会话并回到对话页；
+// 首启引导清单（PRD §2.4 场景 0）——对话页清单「上传简历」→ 简历页「档案」标签。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Briefcase, CalendarDays, FileText, FolderOpen, MessageSquare, Settings as SettingsIcon, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { api, errorMessage } from './api';
+import { pendingConfirmationCount } from './chat/confirmationPreview';
 import type { PinnedJob } from './chat/pinned';
 import { PlatformWriteBanners } from './components/PlatformWriteBanners';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
@@ -25,6 +28,7 @@ import { useProjects } from './hooks/useProjects';
 import { useSettings } from './hooks/useSettings';
 import { useTaskStream } from './hooks/useTaskStream';
 import type { UiWriteArgs } from './messaging/write';
+import { sessionForInterview } from './interviews/resume';
 import { Chat } from './pages/Chat';
 import { Interviews } from './pages/Interviews';
 import { Jobs } from './pages/Jobs';
@@ -33,7 +37,7 @@ import { SettingsPage } from './pages/Settings';
 import { RESUME_MATCH_PROMPT, autoSendBlocker, dispositionAccepted, type PendingParse } from './profile/autoParse';
 import { savedSuggestionFromRun, type ConversationSource, type SavedSuggestion } from './resumes/suggestions';
 import { savedTailoredFromRun } from './resumes/tailored';
-import type { JobBrief, ResumeView, WriteOutcome } from './types';
+import type { InterviewSummary, JobBrief, ResumeView, WriteOutcome } from './types';
 
 type Page = 'chat' | 'settings' | 'jobs' | 'resume' | 'interviews';
 
@@ -120,6 +124,11 @@ export function App() {
     setPage('resume');
   }, []);
   const onFocusHandled = useCallback(() => setFocusItemId(null), []);
+  // 首启引导清单（M6，PRD §2.4 场景 0）：「上传简历」→ 简历页「档案」标签（上传入口在那里）
+  const openProfile = useCallback(() => {
+    setResumeTab('profile');
+    setPage('resume');
+  }, []);
 
   // 建议审阅的选中岗位（M3）：工具卡片「去审阅」、Agent 保存草案成功、定制简历编辑器「查看建议」→ 切到「建议审阅」；审阅页取到后即清空
   const [reviewJobId, setReviewJobId] = useState<number | null>(null);
@@ -157,6 +166,27 @@ export function App() {
     setPage('interviews');
   }, []);
 
+  // 面试恢复（M6，F-08-07）：切回这场面试绑定的 Pi 会话再回到对话页。切到面试自己的会话不会中止它（服务端只中止
+  // 绑定在「当前」会话上的面试）；绑定的会话已不在索引里 / 切换失败时提示并返回 false，放弃仍由用户在原处决定
+  const resumeInterview = useCallback(
+    async (interview: InterviewSummary) => {
+      try {
+        const target = sessionForInterview(await api.sessions.list(), interview);
+        if (!target) {
+          onNotice(t('interviews.resume.sessionMissing'));
+          return false;
+        }
+        if (!target.is_current) await api.sessions.switch(target.id);
+        setPage('chat');
+        return true;
+      } catch (e) {
+        onNotice(t('interviews.resume.failed', { message: errorMessage(e) }));
+        return false;
+      }
+    },
+    [onNotice, t],
+  );
+
   // 岗位页选中的岗位提升到 App：定制简历编辑器「回到岗位」要能从别的页面打开该岗位的抽屉
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const backToJob = useCallback((jobId: number) => {
@@ -185,6 +215,15 @@ export function App() {
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
   }, [confirmations]);
+
+  // 侧栏「对话」徽标（M6）：仍待确认的票据数。过期由 expires_at 派生、不一定伴随新事件，所以有待确认票据时定时重算
+  const [confirmNow, setConfirmNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!Object.values(confirmations).some((ticket) => ticket.status === 'pending')) return undefined;
+    const timer = window.setInterval(() => setConfirmNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [confirmations]);
+  const pendingConfirmations = pendingConfirmationCount(Object.values(confirmations), confirmNow);
 
   // Agent 保存建议草案 / 定制简历：只跟踪实时看到的运行（历史消息重放出来的不算）。
   // 在聊天页 → 直接切到对应标签；在其他页 → 只提示，由工具卡片进入
@@ -304,6 +343,14 @@ export function App() {
             >
               <Icon className="h-4 w-4 shrink-0" />
               {t(`app.nav.${key}`)}
+              {key === 'chat' && page !== 'chat' && pendingConfirmations > 0 ? (
+                <span
+                  className="ml-auto rounded-full bg-warn px-1.5 py-0.5 text-xs font-semibold leading-none text-white"
+                  title={t('chat.card.pendingCount', { n: pendingConfirmations })}
+                >
+                  {pendingConfirmations}
+                </span>
+              ) : null}
             </button>
           ))}
         </nav>
@@ -360,9 +407,13 @@ export function App() {
               onWriteOutcome={setWriteOutcome}
               onFocusBrowser={focusBrowser}
               onOpenInterview={openInterview}
+              onOpenJob={backToJob}
+              onResumeInterview={resumeInterview}
+              tasks={tasks}
+              onOpenProfile={openProfile}
             />
           ) : null}
-          {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
+          {page === 'settings' ? <SettingsPage stream={stream} settings={settings} projects={projects.projects} projectId={projects.projectId} tasks={tasks} onNotice={onNotice} /> : null}
           {page === 'jobs' ? (
             <Jobs
               projects={projects}
@@ -415,6 +466,7 @@ export function App() {
               onDiscuss={pinJob}
               onProfileRef={focusProfileItemId}
               onBackToJob={backToJob}
+              onResumeInterview={resumeInterview}
             />
           ) : null}
         </div>

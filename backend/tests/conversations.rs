@@ -1,6 +1,6 @@
-//! 会话读取与同步（PRD F-10-01 / F-10-05 / F-10-08；AC-10-3 / AC-10-25）：默认只读本地、`refresh` / `sync` 落库、内容脱敏、
+//! 会话读取与同步（PRD F-06 / F-10-01 / F-10-05 / F-10-08；AC-10-3 / AC-10-25）：默认只读本地、`refresh` / `sync` 落库、内容脱敏、
 //! `boss_remote_id` 不出库、Cookie 桶缺失 → `COOKIE_NOT_READY`、岗位详情 `related.conversation`、全量同步报告、
-//! 外发 `pending` 行按 `text_sha256` 被认领。平台侧全部走 `common::boss_mock`，不碰真实 BOSS。
+//! 外发 `pending` 行按 `text_sha256` 被认领、未读数只由 REST 读取清除。平台侧全部走 `common::boss_mock`，不碰真实 BOSS。
 
 mod common;
 
@@ -11,15 +11,18 @@ use bossagent_backend::conversations;
 use bossagent_backend::error::ErrorCode;
 use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::conversations::{ALREADY_SENT, ChatMessageRepo, ConversationRepo, SOURCE_AGENT_DRAFT};
-use bossagent_backend::util::sha256_hex;
+use bossagent_backend::test_support::make_state;
+use bossagent_backend::util::{iso_at, sha256_hex};
 use bossagent_backend::zhipin::cookies::CookieBucket;
 use bossagent_backend::zhipin::history::{FRIEND_LIST_PATH, HISTORY_PATH};
 use bossagent_backend::zhipin::mask::{EXCHANGE_CARD_PLACEHOLDER, NON_TEXT_PLACEHOLDER};
 use common::boss_mock::{BossMock, spawn_boss_with};
 use common::fake_sidecar;
 use common::jobs::seed;
-use common::mcp::{create_project_via_rest, rest, spawn_server, Server};
+use common::mcp::{bind, connect, create_project_via_rest, pi_token, rest, serve, TOKEN, Server};
+use rusqlite::params;
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 /// `encryptBossId`：只在平台响应与库内出现，不得进入任何 REST 响应。
 const BOSS_ID: &str = "B-secret-boss-7";
@@ -39,16 +42,20 @@ struct Fixture {
 }
 
 async fn setup(scripts: Vec<(&str, Vec<Value>)>) -> Fixture {
-    let mut server = spawn_server().await;
-    let project_id = create_project_via_rest(&server.state, "后端").await["id"].as_i64().unwrap();
-    let ids = seed(&server.state, project_id).await;
+    // BOSS mock 必须在 serve 之前装进 state：真实监听的 MCP 读的是服务任务里那份克隆，事后再换 `zhipin` 只对 oneshot 的 `rest()` 可见
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, port) = bind().await;
+    let mut state = make_state(dir.path(), Some(TOKEN), Some(5173), port);
     let (boss, zhipin) = spawn_boss_with(scripts).await;
-    server.state.zhipin = Arc::new(zhipin);
+    state.zhipin = Arc::new(zhipin);
+    let server = serve(dir, state, listener);
+    let state = server.state.clone();
+    let project_id = create_project_via_rest(&state, "后端").await["id"].as_i64().unwrap();
+    let ids = seed(&state, project_id).await;
     // 已绑定账号 42 的方向桶：历史同步据此判方向，不再请求 getUserInfo
     let mut bucket = CookieBucket::from_export(project_id, vec![fake_sidecar::cookie("wt2", WT2, None)], "now").unwrap();
     bucket.account_id = Some(42);
-    server.state.cookies.put(bucket);
-    let state = server.state.clone();
+    state.cookies.put(bucket);
     Fixture { _server: server, state, project_id, job_id: ids["j1"], other_job_id: ids["j5"], boss }
 }
 
@@ -84,6 +91,38 @@ fn item(from: i64, to: i64, fields: Value) -> Value {
 
 async fn call(state: &AppState, method: Method, uri: &str) -> (StatusCode, Value) {
     rest(state, method, uri, None).await
+}
+
+/// 平台时刻 → 本地偏移的 ISO 文本（与历史落库用的格式一致，文本序即时间序）。
+fn iso(ts: i64) -> String {
+    iso_at(OffsetDateTime::from_unix_timestamp(ts).unwrap())
+}
+
+/// `GET /conversations/unread` → `(job_id, unread_count, last_message_at)`。
+async fn unread_list(state: &AppState, project_id: i64) -> Vec<(i64, i64, Option<String>)> {
+    let (status, body) = call(state, Method::GET, &format!("/api/conversations/unread?project_id={project_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]
+        .as_array()
+        .expect("unread array")
+        .iter()
+        .map(|u| (u["job_id"].as_i64().unwrap(), u["unread_count"].as_i64().unwrap(), u["last_message_at"].as_str().map(str::to_owned)))
+        .collect()
+}
+
+/// 把已读水位拨回到 `ts` 并重算未读数（模拟「用户很久没打开过这个会话」）。
+async fn rewind_watermark(state: &AppState, project_id: i64, job_id: i64, ts: &str) {
+    let ts = ts.to_owned();
+    state
+        .db
+        .with_conn(move |c| {
+            let row = ConversationRepo::by_job(c, project_id, job_id)?.expect("conversation row");
+            c.execute("UPDATE conversations SET last_read_at = ?2 WHERE id = ?1", params![row.id, ts])?;
+            ConversationRepo::recompute_unread(c, row.id)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -332,4 +371,94 @@ async fn history_claims_an_already_sent_row_instead_of_inserting_a_duplicate() {
     let claimed = f.state.db.with_conn(move |c| ChatMessageRepo::by_confirmation(c, "conf-already")).await.unwrap().unwrap();
     assert_eq!((claimed.id, claimed.delivery_state.as_str(), claimed.text_sha256.as_deref()), (local_id, "message_verified", Some(hash.as_str())));
     assert!(claimed.sent_at.is_some(), "补回平台时间");
+}
+
+#[tokio::test]
+async fn unread_counts_new_hr_messages_until_only_a_rest_read_clears_them() {
+    // 三段历史：后台同步（3 条 HR 消息 + 本人的回复）、MCP refresh（多一条）、REST 同步按钮（没有新消息，平台仍是那 5 条）；本人的回复不计未读
+    let hr = |extra: Option<i64>| {
+        let mut items = vec![
+            item(1001, 42, json!({ "text": "在吗，看了你的简历很感兴趣", "time": T0 })),
+            item(42, 1001, json!({ "text": "您好，谢谢" })),
+            item(1001, 42, json!({ "text": "方便发下简历吗", "time": T0 + 200 })),
+            item(1001, 42, json!({ "text": "期待你的回复", "time": T0 + 300 })),
+        ];
+        if let Some(at) = extra {
+            items.push(item(1001, 42, json!({ "text": "那先不打扰了", "time": at })));
+        }
+        history(items)
+    };
+    // 三次单岗位同步（后台同步、MCP refresh、REST 同步按钮）各用一页好友列表与一段历史
+    let scripts = vec![
+        (FRIEND_LIST_PATH, vec![friend_page(vec![friend("e-j1", BOSS_ID)], false), friend_page(vec![friend("e-j1", BOSS_ID)], false), friend_page(vec![friend("e-j1", BOSS_ID)], false)]),
+        (HISTORY_PATH, vec![hr(None), hr(Some(T0 + 400)), hr(Some(T0 + 400))]),
+    ];
+    let f = setup(scripts).await;
+    let (pid, job_id) = (f.project_id, f.job_id);
+    let base = format!("project_id={pid}");
+    // 还没有会话：空列表，不触网
+    assert_eq!(unread_list(&f.state, pid).await, vec![]);
+    assert_eq!((f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(HISTORY_PATH)), (0, 0));
+
+    // 本地补建的会话行（发过招呼、当时拿不到平台会话）：已读水位是创建时刻（落在第一条与第二条 HR 消息之间），
+    // 之后同步进来的 HR 消息计未读；后台同步（Agent 的 refresh、平台写前置同步）不标记已读
+    let created_at = iso(T0 + 100);
+    f.state.db.with_conn({ let (p, j, at) = (pid, job_id, created_at.clone()); move |c| ConversationRepo::ensure_local(c, p, j, &at) }).await.unwrap();
+    let detail = conversations::sync_job(&f.state, pid, job_id, conversations::ReadMark::KeepUnread).await.unwrap().expect("conversation");
+    assert_eq!((detail.conversation.unread_count, detail.messages.len()), (2, 4));
+    assert_eq!(unread_list(&f.state, pid).await, vec![(job_id, 2, Some(iso(T0 + 300)))]);
+    assert_eq!((f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(HISTORY_PATH)), (1, 1));
+    // 列表与岗位详情带未读数；两者都不标记；已读水位不出库
+    let (_, body) = call(&f.state, Method::GET, &format!("/api/conversations?{base}")).await;
+    assert_eq!(body["data"]["items"][0]["unread_count"], 2);
+    let (_, body) = call(&f.state, Method::GET, &format!("/api/jobs/{job_id}?{base}")).await;
+    assert_eq!(body["data"]["related"]["conversation"]["unread_count"], 2);
+    assert!(body["data"]["related"]["conversation"].get("last_read_at").is_none());
+
+    // MCP 读取不标记（Agent 读过不等于用户看过）：本地读仍是 2，refresh 同步进一条新消息后是 3
+    let client = connect(f._server.port, &pi_token(&f.state, pid)).await.expect("pi client");
+    let (is_error, env, _) = common::mcp::call(&client, "get_conversation", json!({ "job_id": job_id })).await;
+    assert_eq!((is_error, env["data"]["unread_count"].clone()), (Some(false), json!(2)));
+    let (is_error, env, _) = common::mcp::call(&client, "get_conversation", json!({ "job_id": job_id, "refresh": true })).await;
+    assert_eq!((is_error, env["data"]["unread_count"].clone()), (Some(false), json!(3)), "{env}");
+    assert_eq!(unread_list(&f.state, pid).await, vec![(job_id, 3, Some(iso(T0 + 400)))]);
+    assert_eq!((f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(HISTORY_PATH)), (2, 2), "一次刷新只拉一页好友列表与一段历史");
+
+    // 界面打开会话（REST 单岗位读取）：标记已读——响应里的未读数已是 0，水位不低于最新一条消息
+    let (status, body) = call(&f.state, Method::GET, &format!("/api/jobs/{job_id}/conversation?{base}")).await;
+    assert_eq!((status, body["data"]["unread_count"].clone()), (StatusCode::OK, json!(0)));
+    assert!(body["data"].get("last_read_at").is_none());
+    assert_eq!(unread_list(&f.state, pid).await, vec![]);
+    let row = f.state.db.with_conn({ let (p, j) = (pid, job_id); move |c| ConversationRepo::by_job(c, p, j) }).await.unwrap().expect("row");
+    assert!(row.last_read_at.as_deref().is_some_and(|at| at >= iso(T0 + 300).as_str()), "水位不低于最新消息：{:?}", row.last_read_at);
+
+    // REST 详情按 id 读取同样标记已读
+    rewind_watermark(&f.state, pid, job_id, &created_at).await;
+    assert_eq!(unread_list(&f.state, pid).await.len(), 1);
+    let conversation_id = row.id;
+    let (status, body) = call(&f.state, Method::GET, &format!("/api/conversations/{conversation_id}?{base}")).await;
+    assert_eq!((status, body["data"]["unread_count"].clone()), (StatusCode::OK, json!(0)));
+    assert_eq!(unread_list(&f.state, pid).await, vec![]);
+
+    // 同步按钮在会话里：没有新消息（平台仍是那 5 条）也读到即已读
+    rewind_watermark(&f.state, pid, job_id, &created_at).await;
+    let (status, body) = call(&f.state, Method::POST, &format!("/api/jobs/{job_id}/conversation/sync?{base}")).await;
+    assert_eq!((status, body["data"]["unread_count"].clone(), body["data"]["messages"].as_array().unwrap().len()), (StatusCode::OK, json!(0), 5));
+    assert_eq!(unread_list(&f.state, pid).await, vec![]);
+    assert_eq!((f.boss.hits_for(FRIEND_LIST_PATH), f.boss.hits_for(HISTORY_PATH)), (3, 3));
+
+    // `refresh=true` 的单岗位读取也标记已读
+    rewind_watermark(&f.state, pid, job_id, &created_at).await;
+    f.boss.push(FRIEND_LIST_PATH, friend_page(vec![friend("e-j1", BOSS_ID)], false));
+    f.boss.push(HISTORY_PATH, hr(Some(T0 + 500)));
+    let (status, body) = call(&f.state, Method::GET, &format!("/api/jobs/{job_id}/conversation?{base}&refresh=true")).await;
+    assert_eq!((status, body["data"]["unread_count"].clone(), body["data"]["messages"].as_array().unwrap().len()), (StatusCode::OK, json!(0), 6));
+    assert_eq!(unread_list(&f.state, pid).await, vec![]);
+    // 全量同步不标记：未读保留
+    rewind_watermark(&f.state, pid, job_id, &created_at).await;
+    let before = unread_list(&f.state, pid).await;
+    f.boss.push(FRIEND_LIST_PATH, friend_page(vec![friend("e-j1", BOSS_ID)], false));
+    let (status, body) = call(&f.state, Method::POST, &format!("/api/conversations/sync?{base}")).await;
+    assert_eq!((status, body["data"]["histories"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!(unread_list(&f.state, pid).await, before);
 }

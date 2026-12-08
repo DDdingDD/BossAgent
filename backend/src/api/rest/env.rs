@@ -37,7 +37,8 @@ pub async fn refresh(state: &AppState) -> Result<EnvReport, AppError> {
         .flatten()
         .filter(|s| !s.trim().is_empty());
     let home = state.paths.home.clone();
-    let report = spawn_blocking(move || detect(pi_dir.as_deref(), driver_path.as_deref(), &home))
+    let resource_dir = state.paths.resource_dir.clone();
+    let report = spawn_blocking(move || detect(pi_dir.as_deref(), driver_path.as_deref(), &home, &resource_dir))
         .await
         .map_err(|e| AppError::internal(format!("环境检测任务失败：{e}")))?;
     *state.env_report.write().await = report.clone();

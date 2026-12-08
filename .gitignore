@@ -21,6 +21,10 @@ logs/
 __pycache__/
 *.pyc
 .venv/
+# PyInstaller sidecar 的构建环境与产物（M6 阶段 C：npm --prefix desktop run build:sidecar）
+.venv-sidecar/
+crawler/build/
+crawler/dist/
 
 # Editor / OS
 .vscode/

@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use bossagent_backend::bus::KIND_CONVERSATION_UPDATE;
+use bossagent_backend::conversations::{self, ReadMark};
 use bossagent_backend::messaging::execute::WARNING_UNVERIFIED;
 use bossagent_backend::messaging::WriteAction;
 use bossagent_backend::state::AppState;
 use bossagent_backend::storage::repos::attempts::{COMPLETED, NEEDS_REVIEW, RELEASED, RESULT_REJECTED, RESULT_UNVERIFIED, RESULT_VERIFIED};
-use bossagent_backend::storage::repos::conversations::{ALREADY_SENT, MESSAGE_VERIFIED, OUTGOING, REJECTED, UNVERIFIED};
+use bossagent_backend::storage::repos::conversations::{ALREADY_SENT, ConversationRepo, MESSAGE_VERIFIED, OUTGOING, REJECTED, UNVERIFIED};
 use bossagent_backend::tasks::events::{KIND_ATTEMPT_UPDATE, KIND_BREAKER_TRIPPED};
 use bossagent_backend::util::{iso_at, sha256_hex};
 use bossagent_backend::zhipin::breaker::Scope;
@@ -138,6 +139,46 @@ async fn a_message_publishes_over_mqtt_and_is_verified_through_history() {
         assert!(!writes[0].detail_json.as_deref().unwrap().contains(secret), "审计泄露 {secret}");
         assert!(!body.to_string().contains(secret), "响应泄露 {secret}");
     }
+}
+
+#[tokio::test]
+async fn a_verified_message_marks_the_conversation_read() {
+    // 历史依次是：后台同步（一条用户还没看过的 HR 消息）、预览与前置同步的空历史、两次核验命中
+    let scripts = vec![
+        (FRIEND_LIST_PATH, friend_pages(4, friend_page(vec![friend("e-j1", BOSS_ID)], false))),
+        (
+            HISTORY_PATH,
+            vec![history(vec![item(HR_UID, ACCOUNT_ID, json!({ "text": "在吗，方便聊聊吗", "time": T0 }))]), history(vec![]), history(vec![]), echo(TEXT), echo(TEXT)],
+        ),
+    ];
+    let f = setup(scripts, MqttScript::default()).await;
+    let st = f.state();
+    let (pid, job_id) = (f.project_id, f.job_id);
+    conversations::sync_job(&st, pid, job_id, ReadMark::KeepUnread).await.unwrap().expect("conversation");
+    // 用户很久没打开过这个会话（水位早于这条 HR 消息）→ 未读 1；MCP / 执行器路径的同步本身不标记
+    let conversation_id = conversation(&st, pid, job_id).await.expect("row").id;
+    let hr_message_at = iso_at(OffsetDateTime::from_unix_timestamp(T0).unwrap());
+    let watermark = iso_at(OffsetDateTime::from_unix_timestamp(T0 - 3_600).unwrap());
+    st.db
+        .with_conn(move |c| {
+            c.execute("UPDATE conversations SET last_read_at = ?2 WHERE id = ?1", rusqlite::params![conversation_id, watermark])?;
+            ConversationRepo::recompute_unread(c, conversation_id)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = rest(&st, Method::GET, &format!("/api/conversations/unread?project_id={pid}"), None).await;
+    assert_eq!(body["data"], json!([{ "job_id": job_id, "unread_count": 1, "last_message_at": hr_message_at }]));
+
+    // 发送成功：用户刚在会话里发了消息 → 标记已读；结果里的会话未读数已是 0，水位前移到发送时刻
+    let body = run(&st, pid, job_id, WriteAction::SendMessage, json!({ "text": TEXT })).await;
+    assert_eq!(body["data"]["status"], json!("message_verified"), "{body}");
+    assert_eq!(body["data"]["conversation"]["unread_count"], json!(0));
+    let stored = conversation(&st, pid, job_id).await.expect("row");
+    assert_eq!(stored.unread_count, 0);
+    assert!(stored.last_read_at.as_deref().is_some_and(|at| at > hr_message_at.as_str()), "水位不低于最新消息：{:?}", stored.last_read_at);
+    let (_, body) = rest(&st, Method::GET, &format!("/api/conversations/unread?project_id={pid}"), None).await;
+    assert_eq!(body["data"], json!([]));
 }
 
 #[tokio::test]

@@ -87,6 +87,8 @@ tokio = { version = "1.54", features = ["test-util"] }
 rmcp = { version = "3.12", features = ["transport-streamable-http-client-reqwest"] }
 # 仅测试用：回环自签证书（zhipin::ws 的 wss 路径单测）。默认特性即 ring，与生产依赖同一 CryptoProvider
 rcgen = "0.13"
+# 仅测试用：回读诊断包（zip_store 的 store 格式往返校验），不开任何压缩特性
+zip = { version = "8", default-features = false }
 
 [profile.release]
 opt-level = 3

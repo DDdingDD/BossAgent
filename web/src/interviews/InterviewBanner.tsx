@@ -2,6 +2,7 @@
 // 并给出快捷动作——提示 / 下一题 / 跳过 / 结束面试走 REST `/action`（服务端记行并给 Agent 发一条系统提示），
 // 放弃走 REST `/abort`（问答保留、不出报告）。面试完成后变成「报告已生成 → 查看报告」，关闭或换一场后消失。
 // 摘要一律以 `interview.update` 事件为准，这里不本地改数；创建与完成只走 MCP 两段确认（下方的确认卡片）。
+// 这里只管当前 Pi 会话上的那场（`useInterview` 由对话页调用后传入）；绑定在别的会话上的那场见 ResumeBanner。
 
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -9,7 +10,6 @@ import { CalendarDays, FileText, LoaderCircle, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { jobLabel } from '../chat/pinned';
 import type { useAgentStream } from '../hooks/useAgentStream';
-import { useInterview } from '../hooks/useInterview';
 import type { InterviewActionKind, InterviewSummary } from '../types';
 import { interviewDifficultyLabel, interviewModeLabel } from './config';
 import { actionDisabledReason, ELAPSED_TICK_MS, elapsedSeconds, formatElapsed, pendingFinishTicket, targetText, type ActionDisabledReason } from './progress';
@@ -17,6 +17,9 @@ import { actionDisabledReason, ELAPSED_TICK_MS, elapsedSeconds, formatElapsed, p
 interface InterviewBannerProps {
   stream: ReturnType<typeof useAgentStream>;
   projectId: number | null;
+  /** 当前 Pi 会话上的那场（进行中，或等用户关闭的「报告已生成」）；null = 不显示。 */
+  interview: InterviewSummary | null;
+  onDismiss: () => void;
   /** 「查看报告」：切到面试页并定位这场。 */
   onOpenInterview: (interviewId: number) => void;
 }
@@ -37,8 +40,7 @@ function disabledText(reason: ActionDisabledReason, t: (key: string) => string):
   }
 }
 
-export function InterviewBanner({ stream, projectId, onOpenInterview }: InterviewBannerProps) {
-  const { current, dismiss } = useInterview(stream, projectId);
+export function InterviewBanner({ stream, projectId, interview: current, onDismiss: dismiss, onOpenInterview }: InterviewBannerProps) {
   if (!current) return null;
   if (current.status === 'active') return <ActiveBanner key={current.id} interview={current} stream={stream} projectId={projectId} />;
   if (current.status === 'completed') {

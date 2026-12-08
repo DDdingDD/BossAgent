@@ -5,6 +5,10 @@ import {
   WRITE_ACTION_BY_PATH,
   actionLabelKey,
   attemptResultTone,
+  breakerEffectKey,
+  breakerReasonKey,
+  breakerReasonParam,
+  breakerReasonText,
   attemptStatusLabelKey,
   attemptStatusTone,
   attemptTarget,
@@ -132,6 +136,32 @@ describe('attempt presentation helpers', () => {
     expect(openBreakerScopes({ send: closed, page_write: closed })).toEqual([]);
     expect(openBreakerScopes({ send: { open: true, reason: 'x', tripped_at: null }, page_write: closed })).toEqual(['send']);
     expect(openBreakerScopes({ send: closed, page_write: { open: true, reason: 'y', tripped_at: null } })).toEqual(['page_write']);
+  });
+
+  // 原因词汇来自 backend/src/messaging（execute.rs / mod.rs 的 trip_breaker 调用点）；词汇外回退显示原文
+  it('maps breaker reasons from the backend vocabulary to label keys and falls back for anything else', () => {
+    for (const reason of ['verify_page', 'page_identity_mismatch', 'account_mismatch']) {
+      expect(breakerReasonKey(reason)).toBe(`breaker.reason.${reason}`);
+      expect(breakerReasonParam(reason)).toEqual({});
+    }
+    expect(breakerReasonKey('publish_rejected:7')).toBe('breaker.reason.publish_rejected');
+    expect(breakerReasonParam('publish_rejected:7')).toEqual({ code: '7' });
+    expect(breakerReasonParam('publish_rejected:')).toEqual({});
+    for (const unknown of [null, undefined, '', '上次会话触发（原因未记录）', 'publish_rejected:', 'verify_page ', 'Verify_Page']) {
+      expect(breakerReasonKey(unknown)).toBeNull();
+      expect(breakerReasonParam(unknown)).toEqual({});
+    }
+    expect(breakerEffectKey('send')).toBe('breaker.effect.send');
+    expect(breakerEffectKey('page_write')).toBe('breaker.effect.page_write');
+  });
+
+  it('localizes known breaker reasons and shows the raw text for anything else', () => {
+    const translate = (key: string, options?: Record<string, unknown>) => (options && Object.keys(options).length > 0 ? `${key} ${JSON.stringify(options)}` : key);
+    expect(breakerReasonText(translate, { reason: 'verify_page' })).toBe('breaker.reason.verify_page');
+    expect(breakerReasonText(translate, { reason: 'publish_rejected:7' })).toBe('breaker.reason.publish_rejected {"code":"7"}');
+    expect(breakerReasonText(translate, { reason: '上次会话触发（原因未记录）' })).toBe('上次会话触发（原因未记录）');
+    expect(breakerReasonText(translate, { reason: null })).toBeNull();
+    expect(breakerReasonText(translate, null)).toBeNull();
   });
 
   it('offers the browser view only for writes that run in the visible browser', () => {

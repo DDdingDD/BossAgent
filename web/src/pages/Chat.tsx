@@ -6,20 +6,32 @@
 // 「在浏览器中查看」（M4b）= `POST /api/browser/focus`，处理函数由 App 提供（顶部横幅共用）。
 // 面试横幅（M5，PRD §3.8）：当前会话有进行中的面试时显示进度与快捷动作（提示 / 下一题 / 跳过 / 结束面试 / 放弃），
 // 完成后可跳到面试页看报告；创建 / 提交报告仍只走对话里的确认卡片。
+// 面试恢复（M6，F-08-07）：进行中的面试绑定在别的 Pi 会话上时，在面试横幅之上显示「回到面试」（interviews/ResumeBanner.tsx）。
+// 自动重试（M6，ARCH §16）：Pi 自动重试留下的连续错误消息在渲染时折叠（chat/retryFolding.ts）；重试结束后末尾仍是错误时，
+// 在这里显示归类后的失败横幅（chat/connectionBanner.ts）——「重新发送上一条」只是把最后一条用户消息原文再发一次。
+// 首启引导（M6，PRD §2.4 场景 0）：必做步骤（选择模型 → 登录 BOSS → 上传简历）没做完时，顶部显示引导清单（onboarding/）；
+// 清单可见且「选择模型」未完成时由清单代替 NoModel 横幅，其余情况横幅照常。
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Pin, RefreshCw, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
 import { readyFailureReason, waitForReady, type ReadyWaitFailure, type TranslateFn } from '../agent/ready';
+import { deriveFailure, FAILURE_HINT, FAILURE_TITLE, resendableText } from '../chat/connectionBanner';
 import { isPinnedRejected, jobLabel, withPinnedLine, type PinnedJob } from '../chat/pinned';
+import { foldRetries } from '../chat/retryFolding';
+import { useInterview } from '../hooks/useInterview';
 import type { useAgentStream } from '../hooks/useAgentStream';
 import type { useProjects } from '../hooks/useProjects';
+import type { useTaskStream } from '../hooks/useTaskStream';
 import { InterviewBanner } from '../interviews/InterviewBanner';
+import { ResumeBanner } from '../interviews/ResumeBanner';
 import { isPlatformWriteAction, ticketChannel, ticketOrigin, uiWriteArgsFromPreview, uiWriteArgsFromTicket, writeErrorText, writeExecuteBody, writePathAction, type UiWriteArgs } from '../messaging/write';
+import { OnboardingChecklist } from '../onboarding/OnboardingChecklist';
+import { useOnboarding } from '../onboarding/useOnboarding';
 import type { SavedSuggestion } from '../resumes/suggestions';
-import type { Ticket, WriteOutcome } from '../types';
+import type { InterviewSummary, Ticket, WriteOutcome } from '../types';
 import { ChatInput } from '../components/ChatInput';
 import { ConfirmationCard } from '../components/ConfirmationCard';
 import { MessageList } from '../components/MessageList';
@@ -54,6 +66,14 @@ interface ChatProps {
   onFocusBrowser: () => Promise<void>;
   /** 面试横幅「查看报告」（M5）：切到面试页并定位这场。 */
   onOpenInterview: (interviewId: number) => void;
+  /** 确认卡片上的岗位（M6）：切到岗位页并打开它的抽屉。 */
+  onOpenJob: (jobId: number) => void;
+  /** 面试恢复（M6，F-08-07）：切回这场面试绑定的 Pi 会话（已不存在 / 切换失败时由 App 提示，返回 false）。 */
+  onResumeInterview: (interview: InterviewSummary) => Promise<boolean>;
+  /** 任务流（全局通道，M6）：首启引导清单用其中的实时登录态。 */
+  tasks: ReturnType<typeof useTaskStream>;
+  /** 首启引导清单「上传简历」（M6）：切到「简历 → 档案」标签（上传入口在那里）。 */
+  onOpenProfile: () => void;
 }
 
 export function Chat({
@@ -75,9 +95,13 @@ export function Chat({
   onWriteOutcome,
   onFocusBrowser,
   onOpenInterview,
+  onOpenJob,
+  onResumeInterview,
+  tasks,
+  onOpenProfile,
 }: ChatProps) {
   const { t } = useTranslation();
-  const { snapshot, messages, pendingMessage, toolRuns, confirmations, connection } = stream;
+  const { snapshot, messages, retry, pendingMessage, toolRuns, confirmations, connection } = stream;
   const status = snapshot?.status ?? 'idle';
   const ready = status === 'ready';
   const canSend = ready && connection === 'open';
@@ -85,6 +109,19 @@ export function Chat({
   const [commands, setCommands] = useState<{ name: string; description: string }[]>([]);
   const [busyTicket, setBusyTicket] = useState<string | null>(null);
   const [restarting, setRestarting] = useState(false);
+  /** 用户已关闭的失败横幅（按「消息数 + 错误原文」识别；同一轮失败重发后再次出现会重新提示）。 */
+  const [dismissedFailure, setDismissedFailure] = useState<string | null>(null);
+  // 当前会话的面试横幅与「绑定在别的会话上」的恢复横幅共用同一份水合（切会话即重新水合）
+  const interview = useInterview(stream, projects.projectId);
+  // 首启引导清单：必做步骤没做完时显示；可见且「选择模型」未完成时由它代替 NoModel 横幅
+  const onboarding = useOnboarding(stream, projects.projectId, tasks.loginState);
+  const modelTodo = onboarding.steps.some((item) => item.id === 'model' && item.state === 'todo');
+
+  /** 自动重试折叠只在渲染时做：实时流与重载得到同一结果，`stream.messages` 保持原始。 */
+  const items = useMemo(() => foldRetries(messages), [messages]);
+  const failure = deriveFailure(items, retry, status);
+  const failureKey = failure ? `${items.length}:${failure.message}` : null;
+  const lastUserText = failure ? resendableText(items) : null;
 
   useEffect(() => {
     if (!ready) return;
@@ -270,7 +307,16 @@ export function Chat({
     <div className="flex h-full flex-col">
       <Header projectLabel={projects.current?.name ?? null} stream={stream} />
 
-      {status === 'no_model' ? (
+      <OnboardingChecklist
+        onboarding={onboarding}
+        projectId={projects.projectId}
+        loginState={tasks.loginState}
+        onOpenSettings={onOpenSettings}
+        onOpenProfile={onOpenProfile}
+        onNotice={onNotice}
+      />
+
+      {status === 'no_model' && !(onboarding.visible && modelTodo) ? (
         <div className="mx-6 mt-3 flex items-start gap-3 rounded-lg border border-warn/40 bg-warn-soft px-4 py-3 text-sm">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
           <div className="flex-1">
@@ -280,6 +326,32 @@ export function Chat({
           <button type="button" onClick={onOpenSettings} className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover">
             {t('chat.goToSettings')}
           </button>
+        </div>
+      ) : null}
+
+      {failure && failureKey !== dismissedFailure ? (
+        <div className="mx-6 mt-3 flex items-start gap-3 rounded-lg border border-bad/40 bg-bad-soft px-4 py-3 text-sm">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-bad" />
+          <div className="min-w-0 flex-1">
+            <div className="font-medium text-ink">{t(FAILURE_TITLE[failure.class])}</div>
+            <div className="text-ink-2">{t(FAILURE_HINT[failure.class])}</div>
+            <div className="mt-1 truncate font-mono text-xs text-ink-3" title={failure.message}>
+              {failure.message || t('message.error')}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {lastUserText !== null ? (
+              <button type="button" disabled={!canSend} onClick={() => void send(lastUserText)} className="rounded-md bg-accent px-3 py-1.5 font-medium text-white hover:bg-accent-hover disabled:opacity-50">
+                {t('chat.resendLast')}
+              </button>
+            ) : null}
+            <button type="button" onClick={onOpenSettings} className="rounded-md border border-border bg-panel px-3 py-1.5 text-ink-2 hover:bg-hover">
+              {t('chat.checkModel')}
+            </button>
+            <button type="button" onClick={() => setDismissedFailure(failureKey)} className="p-0.5 text-ink-3 hover:text-ink" title={t('common.close')}>
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       ) : null}
 
@@ -314,11 +386,13 @@ export function Chat({
         </div>
       ) : null}
 
-      <InterviewBanner stream={stream} projectId={projects.projectId} onOpenInterview={onOpenInterview} />
+      {interview.stale ? <ResumeBanner key={interview.stale.id} interview={interview.stale} projectId={projects.projectId} stream={stream} onResume={onResumeInterview} /> : null}
+      <InterviewBanner stream={stream} projectId={projects.projectId} interview={interview.current} onDismiss={interview.dismiss} onOpenInterview={onOpenInterview} />
 
       <div className="min-h-0 flex-1">
         <MessageList
-          messages={messages}
+          items={items}
+          retry={retry}
           pendingMessage={pendingMessage}
           toolRuns={toolRuns}
           emptyText={t('chat.empty')}
@@ -344,6 +418,7 @@ export function Chat({
               writeOrigin={isUiWrite(ticket) ? 'ui' : 'agent'}
               onRepreview={repreview}
               onFocusBrowser={onFocusBrowser}
+              onOpenJob={onOpenJob}
             />
           ))}
         </div>

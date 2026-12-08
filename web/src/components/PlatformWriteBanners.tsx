@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, ExternalLink, LoaderCircle, ShieldOff, X } from 'lucide-react';
 import type { TaskStream } from '../hooks/useTaskStream';
-import { TONE_BADGE, TONE_BANNER, actionLabelKey, attemptTarget, breakerLabelKey, channelLabelKey, isAttemptInFlight, openBreakerScopes, outcomeLabelKey, outcomeTone, runsInBrowser, writeErrorText } from '../messaging/write';
+import { TONE_BADGE, TONE_BANNER, actionLabelKey, attemptTarget, breakerLabelKey, breakerReasonText, channelLabelKey, isAttemptInFlight, openBreakerScopes, outcomeLabelKey, outcomeTone, runsInBrowser, writeErrorText } from '../messaging/write';
 import type { WriteOutcome } from '../types';
 import { formatTime } from '../util';
 
@@ -57,12 +57,13 @@ export function PlatformWriteBanners({ tasks, outcome, onDismissOutcome, onOpenS
     <div className="mx-6 mt-3 space-y-2">
       {openScopes.map((scope) => {
         const state = scope === 'send' ? tasks.breaker?.send : tasks.breaker?.page_write;
+        const reason = breakerReasonText(t, state);
         return (
           <div key={scope} className={`flex items-start gap-3 rounded-lg border px-4 py-3 text-sm ${TONE_BANNER.bad}`}>
             <ShieldOff className="mt-0.5 h-4 w-4 shrink-0 text-bad" />
             <div className="min-w-0 flex-1">
               <div className="font-medium text-ink">{t('breaker.bannerOpen', { scope: t(breakerLabelKey(scope)) })}</div>
-              {state?.reason ? <div className="text-ink-2">{t('breaker.reason', { reason: state.reason, time: formatTime(state.tripped_at) })}</div> : null}
+              {reason ? <div className="text-ink-2">{t('breaker.reason', { reason, time: formatTime(state?.tripped_at) })}</div> : null}
             </div>
             <button type="button" onClick={onOpenSettings} className="shrink-0 rounded-md border border-border bg-panel px-2 py-1 text-xs text-ink-2 hover:bg-hover">
               {t('breaker.goToSettings')}

@@ -1,0 +1,5 @@
+# 构建 PyInstaller sidecar 用的依赖（M6 阶段 C，ADR-023）：desktop/scripts/build-sidecar.mjs 把它们装进仓库根的
+# .venv-sidecar/，再用 PyInstaller 按 crawler/bossagent-worker.spec 冻结 worker.py。运行依赖与 requirements.txt 相同；
+# PyInstaller 自 6.16 起支持 Python 3.14，锁定 <7。
+-r requirements.txt
+pyinstaller>=6.16,<7

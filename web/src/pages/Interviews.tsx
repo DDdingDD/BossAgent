@@ -1,12 +1,13 @@
 // 面试页（M5，PRD §3.8 / F-08；ARCH §17）：左栏历史列表（按状态筛选），右栏详情——基本信息、问答记录（按题号分组，
 // 题号 0 为开场与总评）、已完成时的报告（InterviewReport：总分 / 雷达图 / 维度表 / 逐题点评 / JD 对照 / 建议）。
-// 进行中可放弃（REST /abort）；「重新面试」打开配置弹窗 → 对话页；已完成且有简历建议可「转入简历建议」
+// 进行中可放弃（REST /abort）；「回到面试」（M6，F-08-07）切回这场面试绑定的 Pi 会话并回到对话页——绑定在别的会话上时
+// 条目与详情标出「在别的会话中」；「重新面试」打开配置弹窗 → 对话页；已完成且有简历建议可「转入简历建议」
 // （服务端只发一条 Agent 提示词，草案仍由 Agent 生成并经确认）。创建与完成只走 MCP 两段确认（对话页），这里没有生成动作。
 // 列表与详情在收到 `interview.update`（问答每落库一次发一条）后重读，不本地改数；`outline` 不出 REST，页面也不渲染它。
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Briefcase, CalendarDays, FolderOpen, LoaderCircle, MessageSquare, RefreshCw } from 'lucide-react';
+import { Briefcase, CalendarDays, CornerUpLeft, FolderOpen, LoaderCircle, MessageSquare, RefreshCw } from 'lucide-react';
 import { ApiError, api, errorMessage } from '../api';
 import { PageHeader } from '../components/PageHeader';
 import type { useAgentStream } from '../hooks/useAgentStream';
@@ -17,6 +18,7 @@ import { InterviewConfigModal } from '../interviews/InterviewConfigModal';
 import { InterviewReport } from '../interviews/InterviewReport';
 import { interviewDifficultyLabel, interviewModeLabel, interviewStatusLabel } from '../interviews/config';
 import { interviewSeq, targetText } from '../interviews/progress';
+import { resumeDisabledReason } from '../interviews/resume';
 import { groupMessages, hasAnswer, isSkipped, type QuestionGroup } from '../interviews/report';
 import type { InterviewDetail, InterviewMessage, InterviewStatus, InterviewSummary, JobBrief } from '../types';
 import { formatTime } from '../util';
@@ -34,6 +36,8 @@ interface InterviewsProps {
   onProfileRef: (id: number) => void;
   /** 「回到岗位」：切到岗位页并打开该岗位的抽屉。 */
   onBackToJob: (jobId: number) => void;
+  /** 「回到面试」（M6，F-08-07）：切回这场面试绑定的 Pi 会话并回到对话页（会话已不存在 / 失败时由 App 提示，返回 false）。 */
+  onResumeInterview: (interview: InterviewSummary) => Promise<boolean>;
 }
 
 const STATUS_FILTERS: ('' | InterviewStatus)[] = ['', 'active', 'completed', 'aborted'];
@@ -113,7 +117,7 @@ function Transcript({ groups }: { groups: QuestionGroup[] }) {
   );
 }
 
-export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled, onDiscuss, onProfileRef, onBackToJob }: InterviewsProps) {
+export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled, onDiscuss, onProfileRef, onBackToJob, onResumeInterview }: InterviewsProps) {
   const { t } = useTranslation();
   const projectId = projects.projectId;
   const [status, setStatus] = useState<'' | InterviewStatus>('');
@@ -125,12 +129,15 @@ export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled
   const [detail, setDetail] = useState<InterviewDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<'abort' | 'toSuggestions' | null>(null);
+  const [busy, setBusy] = useState<'resume' | 'abort' | 'toSuggestions' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [restartJob, setRestartJob] = useState<JobBrief | null>(null);
   // 任何一场面试有变化（创建 / 问答落库 / 快捷动作 / 完成 / 中止）→ 列表与详情重读
   const updatedSeq = interviewSeq(stream.interview);
   const dataRevision = stream.dataRevision;
+  // 「回到面试」要切会话（会先打断正在生成的回复）：Agent 正忙 / Pi 未运行时不可点，放弃不受影响
+  const resumeBlocked = resumeDisabledReason(stream.snapshot?.status ?? null);
+  const resumeTitle = resumeBlocked === 'busy' ? t('interviews.resume.disabledBusy') : resumeBlocked === 'offline' ? t('interviews.resume.disabledOffline') : t('interviews.page.resumeHint');
 
   const bumpList = useCallback(() => setListNonce((n) => n + 1), []);
 
@@ -228,6 +235,20 @@ export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled
     };
   }, [selectedId, projectId, updatedSeq, dataRevision]);
 
+  const resume = async () => {
+    if (!detail || busy || resumeBlocked) return;
+    setBusy('resume');
+    setActionError(null);
+    try {
+      // 成功后 App 已切到对话页（那场面试绑定的会话成为当前会话）；会话已不存在时 App 提示，留在本页仍可放弃
+      await onResumeInterview(detail);
+    } catch (e) {
+      setActionError(t('interviews.resume.failed', { message: errorMessage(e) }));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const abort = async () => {
     if (!detail || busy) return;
     if (!window.confirm(t('interviews.banner.abortConfirm'))) return;
@@ -277,6 +298,9 @@ export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled
   const groups = detail ? groupMessages(detail.messages) : [];
   const canSuggest = detail !== null && detail.status === 'completed' && detail.report !== null && detail.report.resume_suggestions.length > 0;
   const reportFolder = detail?.report?.file_path ? folderOf(detail.report.file_path) : null;
+  // 进行中的面试绑定在别的 Pi 会话上（重启后没回到原会话 / 用户切走了）：标出来，「回到面试」把它切回来
+  const currentSessionId = stream.snapshot?.session?.id ?? null;
+  const inOtherSession = (item: InterviewSummary) => item.status === 'active' && item.pi_session_id !== currentSessionId;
 
   return (
     <div className="flex h-full flex-col">
@@ -319,6 +343,7 @@ export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled
                       <div className="mt-0.5 truncate text-xs text-ink-2">{summary.job.company}</div>
                     </div>
                     <span className={`shrink-0 ${BADGE} ${STATUS_TONE[summary.status] ?? STATUS_TONE.aborted}`}>{interviewStatusLabel(summary.status, t)}</span>
+                    {inOtherSession(summary) ? <span className={`shrink-0 ${BADGE} bg-warn-soft text-warn`}>{t('interviews.page.inOtherSession')}</span> : null}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-3">
                     <span>{interviewModeLabel(summary.mode, t)}</span>
@@ -346,6 +371,7 @@ export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled
                     <div className="text-xs text-ink-3">{[detail.job.company, detail.job.city, detail.job.salary_text].filter(Boolean).join(' · ')}</div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-3">
                       <span className={`${BADGE} ${STATUS_TONE[detail.status] ?? STATUS_TONE.aborted}`}>{interviewStatusLabel(detail.status, t)}</span>
+                      {inOtherSession(detail) ? <span className={`${BADGE} bg-warn-soft text-warn`}>{t('interviews.page.inOtherSession')}</span> : null}
                       <span>
                         {interviewModeLabel(detail.mode, t)} · {interviewDifficultyLabel(detail.difficulty ?? 'auto', t)} ·{' '}
                         {t(detail.plan.based_on_resume ? 'interviews.page.basedOnResumeYes' : 'interviews.page.basedOnResumeNo')}
@@ -360,10 +386,16 @@ export function Interviews({ projects, stream, onNotice, focusId, onFocusHandled
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
                     {detail.status === 'active' ? (
-                      <button type="button" disabled={busy !== null} onClick={() => void abort()} className={ABORT_BUTTON}>
-                        {busy === 'abort' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
-                        {t('interviews.page.abort')}
-                      </button>
+                      <>
+                        <button type="button" disabled={busy !== null || resumeBlocked !== null} onClick={() => void resume()} className={`${BUTTON} border-accent/60 text-accent`} title={resumeTitle}>
+                          {busy === 'resume' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <CornerUpLeft className="h-3.5 w-3.5" />}
+                          {t('interviews.resume.resume')}
+                        </button>
+                        <button type="button" disabled={busy !== null} onClick={() => void abort()} className={ABORT_BUTTON}>
+                          {busy === 'abort' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
+                          {t('interviews.page.abort')}
+                        </button>
+                      </>
                     ) : null}
                     {canSuggest ? (
                       <button type="button" disabled={busy !== null} onClick={() => void toSuggestions()} className={PRIMARY} title={t('interviews.page.toSuggestionsHint')}>

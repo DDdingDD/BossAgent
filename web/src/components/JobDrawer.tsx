@@ -54,6 +54,10 @@ interface JobDrawerProps {
   onShowTickets: () => void;
   /** 熔断 / 登录态 / ChromeDriver 类错误 → 设置页。 */
   onOpenSettings: () => void;
+  /** 当前岗位的 HR 未读消息数（M6，PRD F-06）：沟通小节读到详情（REST 读在服务端标记已读）后清零。 */
+  unreadCount: number;
+  /** 沟通小节成功读到会话详情后通知列表清掉该岗位的未读。 */
+  onConversationRead: (id: number) => void;
 }
 
 const GATE_TONE = {
@@ -90,7 +94,7 @@ const SELECT = 'rounded-md border border-border bg-canvas px-2 py-1 text-xs text
 const INPUT = 'w-full rounded-md border border-border bg-canvas px-2 py-1.5 text-sm text-ink placeholder:text-ink-3';
 const REFRESH_THROTTLE_MS = 1000;
 
-export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, conversationSeq, interviewSeq, onClose, onViewed, onNotice, onProfileRef, onDiscuss, onOpenInterview, onOpenReview, onOpenTailored, onWriteTicket, onShowTickets, onOpenSettings }: JobDrawerProps) {
+export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailoredSaveKey, conversationSeq, interviewSeq, unreadCount, onClose, onViewed, onConversationRead, onNotice, onProfileRef, onDiscuss, onOpenInterview, onOpenReview, onOpenTailored, onWriteTicket, onShowTickets, onOpenSettings }: JobDrawerProps) {
   const { t } = useTranslation();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -213,7 +217,7 @@ export function JobDrawer({ jobId, projectId, jobsUpdated, dataRevision, tailore
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {error ? <div className="rounded-lg border border-bad/40 bg-bad-soft px-3 py-2 text-sm text-bad">{t('jobs.drawer.loadFailed', { message: error })}</div> : null}
-        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenInterview={onOpenInterview} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} conversationSeq={conversationSeq} onWriteTicket={onWriteTicket} onShowTickets={onShowTickets} onOpenSettings={onOpenSettings} /> : null}
+        {job ? <DrawerBody job={job} projectId={projectId} onChanged={refresh} onNotice={onNotice} onProfileRef={onProfileRef} onDiscuss={onDiscuss} onOpenInterview={onOpenInterview} onOpenReview={onOpenReview} onOpenTailored={onOpenTailored} conversationSeq={conversationSeq} unreadCount={unreadCount} onConversationRead={() => onConversationRead(jobId)} onWriteTicket={onWriteTicket} onShowTickets={onShowTickets} onOpenSettings={onOpenSettings} /> : null}
       </div>
     </aside>
   );
@@ -236,17 +240,21 @@ interface DrawerBodyProps {
   onOpenTailored: (resumeId: number) => void;
   /** 当前岗位最近一次 `conversation.update` 的 seq；变化时重拉会话。 */
   conversationSeq: number;
+  /** 当前岗位的 HR 未读消息数（M6）：沟通小节读到详情后清零。 */
+  unreadCount: number;
+  /** 沟通小节成功读到会话详情（服务端已标记已读）。 */
+  onConversationRead: () => void;
   onWriteTicket: (ticketId: string, args: UiWriteArgs) => void;
   onShowTickets: () => void;
   onOpenSettings: () => void;
 }
 
-function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenInterview, onOpenReview, onOpenTailored, conversationSeq, onWriteTicket, onShowTickets, onOpenSettings }: DrawerBodyProps) {
+function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscuss, onOpenInterview, onOpenReview, onOpenTailored, conversationSeq, unreadCount, onConversationRead, onWriteTicket, onShowTickets, onOpenSettings }: DrawerBodyProps) {
   const { t } = useTranslation();
   const reasons = job.coarse_reasons;
   const brand = brandText(job.brand);
   const external = job.url.startsWith('https://') ? job.url : null;
-  // 换岗位时候选 / 评估区的本地状态（忙碌、备注草稿）随之重置
+  // 换岗位时候选区 / 沟通区的本地状态随之重置；两处是同级兄弟节点，key 要互不相同
   const bodyKey = job.id;
 
   return (
@@ -292,15 +300,17 @@ function DrawerBody({ job, projectId, onChanged, onNotice, onProfileRef, onDiscu
         )}
       </section>
 
-      <CandidateSection key={bodyKey} job={job} projectId={projectId} onChanged={onChanged} onNotice={onNotice} />
+      <CandidateSection key={`candidate-${bodyKey}`} job={job} projectId={projectId} onChanged={onChanged} onNotice={onNotice} />
 
       <AgentSection job={job} onDiscuss={onDiscuss} onOpenReview={onOpenReview} />
 
       <ConversationSection
-        key={bodyKey}
+        key={`conversation-${bodyKey}`}
         job={job}
         projectId={projectId}
         conversationSeq={conversationSeq}
+        unreadCount={unreadCount}
+        onConversationRead={onConversationRead}
         onNotice={onNotice}
         onDiscuss={onDiscuss}
         onWriteTicket={onWriteTicket}
@@ -649,8 +659,9 @@ function writeFailure(error: unknown, t: (key: string, options?: Record<string, 
 }
 
 /** 「与 HR 沟通」（M4，PRD F-10-01…08）：该岗位的脱敏会话（时间 · 方向 · 送达状态）+ 发送默认招呼 / 换微信 / 让 Agent 起草 / 刷新对话。
- * 平台写经 REST 预览出票 → 对话页确认卡片批准 → 界面执行（ADR-015）；预览阶段就判定目标已达成（已打过招呼等）时不出票，只提示并重拉。 */
-function ConversationSection({ job, projectId, conversationSeq, onNotice, onDiscuss, onWriteTicket, onShowTickets, onOpenSettings }: Pick<DrawerBodyProps, 'job' | 'projectId' | 'conversationSeq' | 'onNotice' | 'onDiscuss' | 'onWriteTicket' | 'onShowTickets' | 'onOpenSettings'>) {
+ * 平台写经 REST 预览出票 → 对话页确认卡片批准 → 界面执行（ADR-015）；预览阶段就判定目标已达成（已打过招呼等）时不出票，只提示并重拉。
+ * 未读（M6，PRD F-06）：标题旁显示列表给的未读数；这里的读取 / 刷新都是 REST 读，服务端随之标记已读，成功后通知列表清零。 */
+function ConversationSection({ job, projectId, conversationSeq, unreadCount, onConversationRead, onNotice, onDiscuss, onWriteTicket, onShowTickets, onOpenSettings }: Pick<DrawerBodyProps, 'job' | 'projectId' | 'conversationSeq' | 'unreadCount' | 'onConversationRead' | 'onNotice' | 'onDiscuss' | 'onWriteTicket' | 'onShowTickets' | 'onOpenSettings'>) {
   const { t } = useTranslation();
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -660,6 +671,9 @@ function ConversationSection({ job, projectId, conversationSeq, onNotice, onDisc
   const [channel, setChannel] = useState<'' | 'page' | 'mqtt'>('');
   const requestGenerationRef = useRef(0);
   const seenSeqRef = useRef(conversationSeq);
+  // 回调每次渲染都是新函数：经 ref 调用，load 的依赖保持稳定
+  const onReadRef = useRef(onConversationRead);
+  onReadRef.current = onConversationRead;
 
   const load = useCallback(
     async (initial: boolean) => {
@@ -675,6 +689,7 @@ function ConversationSection({ job, projectId, conversationSeq, onNotice, onDisc
         setConversation(detail);
         setError(null);
         setLoaded(true);
+        onReadRef.current();
       } catch (e) {
         if (generation !== requestGenerationRef.current) return;
         setError(writeFailure(e, t));
@@ -708,6 +723,7 @@ function ConversationSection({ job, projectId, conversationSeq, onNotice, onDisc
       const detail = await api.conversations.syncJob(job.id, projectId ?? undefined);
       setConversation(detail);
       setLoaded(true);
+      onReadRef.current();
       onNotice(t('jobs.drawer.conversationSynced'));
     } catch (e) {
       setError(writeFailure(e, t));
@@ -746,7 +762,14 @@ function ConversationSection({ job, projectId, conversationSeq, onNotice, onDisc
 
   return (
     <section>
-      <h3 className={SECTION}>{t('jobs.drawer.conversation')}</h3>
+      <h3 className={`${SECTION} flex items-center gap-2`}>
+        {t('jobs.drawer.conversation')}
+        {unreadCount > 0 ? (
+          <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${TONE_BADGE.warn}`} title={t('jobs.unreadHint')}>
+            {t('jobs.unreadBadge', { n: unreadCount })}
+          </span>
+        ) : null}
+      </h3>
       {error ? (
         <div className="mt-2 rounded-md border border-bad/40 bg-bad-soft px-3 py-2 text-xs text-bad">
           {t('jobs.drawer.conversationFailed', { message: error.text })}

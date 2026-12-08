@@ -1,4 +1,4 @@
-//! BossAgent 后端入口：env → 迁移 → AppState → 监听 127.0.0.1 → 优雅关闭（ARCH §7.1）。
+//! BossAgent 后端入口：env → 迁移 → AppState → 监听 127.0.0.1 → 运行到关闭信号并有序退出（ARCH §7.1；收尾见 `shutdown`）。
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -63,13 +63,12 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .flatten();
     let detect_home = paths.home.clone();
-    let env_report = spawn_blocking(move || detect(pi_package_dir.as_deref(), chromedriver_path.as_deref(), &detect_home))
+    let detect_resources = paths.resource_dir.clone();
+    let env_report = spawn_blocking(move || detect(pi_package_dir.as_deref(), chromedriver_path.as_deref(), &detect_home, &detect_resources))
         .await
         .context("环境检测任务失败")?;
-    for tool in [&env_report.node, &env_report.pi, &env_report.python, &env_report.chrome, &env_report.chromedriver] {
-        if let Some(hint) = &tool.hint {
-            tracing::warn!(target: "bossagent_backend::env", "{hint}");
-        }
+    for hint in env_report.hints() {
+        tracing::warn!(target: "bossagent_backend::env", "{hint}");
     }
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], cfg.port)))
@@ -79,8 +78,8 @@ async fn main() -> anyhow::Result<()> {
         .local_addr()
         .context("读取监听端口")?
         .port();
-    let (shutdown, mut shutdown_rx) = Shutdown::channel();
-    // Python sidecar 常驻（M0 仅 ping 验证链路）；缺失不阻断服务，health 报 sidecar.running=false
+    let (shutdown, shutdown_rx) = Shutdown::channel();
+    // 采集 sidecar 常驻（安装包里是随包 worker.exe，开发态是 python worker.py）；缺失不阻断服务，health 报 sidecar.running=false
     let sidecar = match SidecarClient::start_for(&paths, &env_report.python).await {
         Ok(c) => c,
         Err(e) => {
@@ -150,60 +149,9 @@ async fn main() -> anyhow::Result<()> {
         state.clone(),
         shutdown_rx.clone(),
     ));
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    let stop = async move {
-        let _ = shutdown_rx.changed().await;
-    };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            tokio::select! {
-                _ = ctrl_c => tracing::info!("ctrl-c received"),
-                _ = stop => tracing::info!("stop requested by API"),
-            }
-        })
-        .await
-        .context("HTTP server error")?;
-
-    state.shutdown.trigger();
+    // 运行到关闭信号，再按顺序收尾（先停 Pi / sidecar，再等服务器排空：`shutdown` 模块说明）
+    let stopped = bossagent_backend::shutdown::run(listener, app, state, &pid_file).await;
     sweep.abort();
-    // 先让活动任务保存已入库岗位 / partial 并落终态，再停 Pi、sidecar 与 Chrome；超时后仍按既有策略强杀。
-    bossagent_backend::tasks::service::stop_for_shutdown(&state).await;
-    // 关停前仍处在去抖窗口内的档案变更：立即补做岗位重评（尽力而为，失败只记日志）
-    if let Err(e) = state.rescore.flush(&state).await {
-        tracing::warn!(error = %e, "rescore flush failed during shutdown");
-    }
-    // 有序停止 Pi（关 stdin → 等 ≤ 5 s → kill）与 sidecar（关 stdin → 等 ≤ 3 s → kill），关闭已登记 Chrome，再记录审计与刷日志
-    if let Err(e) = state.pi.stop(&state).await {
-        tracing::warn!(error = %e, "pi stop failed during shutdown");
-    }
-    // 写锁：退出期间不再允许 ensure_sidecar 重新拉起
-    if let Err(e) = state.sidecar.write().await.shutdown().await {
-        tracing::warn!(error = %e, "sidecar stop failed during shutdown");
-    }
-    // 关闭本应用启动的 Chrome（只结束已登记的 pid，ARCH §4.4）
-    let closed = bossagent_backend::browser::cdp::shutdown_all(&state).await;
-    if !closed.is_empty() {
-        tracing::info!(pids = ?closed.iter().map(|c| c.pid).collect::<Vec<_>>(), "chrome instances closed");
-    }
-    // 结束本应用拉起的 chromedriver（沿用的外部实例不动，ARCH §9.7）
-    if let Some(pid) = state.driver.shutdown().await {
-        tracing::info!(pid, "chromedriver stopped");
-    }
-    pid_file.release();
-    flush_and_exit(state, log_guard).await
-}
-
-/// 退出前的收尾：停 Pi / sidecar 已在各模块完成，此处记录审计并刷日志。
-async fn flush_and_exit(state: AppState, log_guard: tracing_appender::non_blocking::WorkerGuard) -> anyhow::Result<()> {
-    if let Err(e) = state
-        .audit
-        .record("app.stop", None, None, None, "ok", serde_json::json!({}))
-        .await
-    {
-        tracing::warn!(error = %e, "audit stop record failed");
-    }
     drop(log_guard); // 刷出非阻塞日志缓冲
-    Ok(())
+    stopped
 }

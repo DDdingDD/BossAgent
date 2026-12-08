@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, api, upload } from './api';
+import { ApiError, api, downloadAttachment, upload } from './api';
 
 interface Call {
   url: string;
@@ -121,5 +121,122 @@ describe('api.browser.focus', () => {
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).code).toBe('BROWSER_BUSY');
     expect((error as ApiError).details).toEqual({ holder: { kind: 'collection', task_id: 9 } });
+  });
+});
+
+describe('api.workspace.paths', () => {
+  it('reads the data locations without any parameter', async () => {
+    const calls = stubFetch(200, { ok: true, data: { home: 'C:/Users/me/BossAgent', db: 'C:/Users/me/BossAgent/bossagent.db' } });
+
+    const paths = await api.workspace.paths();
+
+    expect(paths).toEqual({ home: 'C:/Users/me/BossAgent', db: 'C:/Users/me/BossAgent/bossagent.db' });
+    expect(calls[0].url).toBe('/api/workspace/paths');
+    expect(calls[0].init.method).toBeUndefined();
+    expect(calls[0].init.cache).toBe('no-store');
+  });
+});
+
+describe('api.agent config import (ADR-031)', () => {
+  it('previews the default source without a source_dir and posts the trimmed directory with the picks on apply', async () => {
+    const preview = {
+      source_dir: '/home/me/.pi/agent',
+      source_kind: 'default',
+      candidates: [{ id: 'anthropic', builtin: true, models: [], credential: 'literal', api_key_masked: '••••wxyz', exists_here: false, importable: true, missing_env: [] }],
+    };
+    const calls = stubFetch(200, { ok: true, data: preview });
+
+    const view = await api.agent.importPreview();
+
+    expect(view).toEqual(preview);
+    expect(calls[0].url).toBe('/api/agent/config-import/preview');
+    expect(calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({});
+
+    const outcome = { imported: ['anthropic'], overwritten: [], skipped: ['openai'] };
+    const applyCalls = stubFetch(200, { ok: true, data: outcome });
+    const result = await api.agent.importApply([{ id: 'anthropic' }, { id: 'openai', overwrite: false }], '  /home/me/pi-config ');
+
+    expect(result).toEqual(outcome);
+    expect(applyCalls[0].url).toBe('/api/agent/config-import/apply');
+    expect(applyCalls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(applyCalls[0].init.body))).toEqual({ source_dir: '/home/me/pi-config', picks: [{ id: 'anthropic' }, { id: 'openai', overwrite: false }] });
+  });
+
+  it('maps a refused pick to the backend VALIDATION message', async () => {
+    stubFetch(400, { ok: false, code: 'VALIDATION', message: 'provider google 不可导入：oauth_login' });
+
+    await expect(api.agent.importApply([{ id: 'google' }])).rejects.toMatchObject({ code: 'VALIDATION', message: 'provider google 不可导入：oauth_login' });
+  });
+});
+
+describe('downloadAttachment (diagnostics bundle)', () => {
+  function stubZipFetch(status: number, body: string | Blob, headers: Record<string, string> = {}) {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        return new Response(body, { status, headers: { 'Content-Type': 'application/zip', ...headers } });
+      }),
+    );
+    return calls;
+  }
+
+  it('hands the blob to the saver with the file name from Content-Disposition', async () => {
+    const calls = stubZipFetch(200, new Blob(['PK\u0005\u0006'], { type: 'application/zip' }), {
+      'Content-Disposition': 'attachment; filename="bossagent-diagnostics-20261207-093000.zip"',
+      'Cache-Control': 'no-store',
+    });
+    const saved: { size: number; name: string }[] = [];
+
+    const name = await downloadAttachment('/api/diagnostics', 'bossagent-diagnostics', async (blob, fileName) => {
+      saved.push({ size: blob.size, name: fileName });
+    });
+
+    expect(name).toBe('bossagent-diagnostics-20261207-093000.zip');
+    expect(saved).toEqual([{ size: 4, name: 'bossagent-diagnostics-20261207-093000.zip' }]);
+    expect(calls[0].url).toBe('/api/diagnostics');
+    expect(calls[0].init.cache).toBe('no-store');
+    expect(new Headers(calls[0].init.headers).has('Content-Type')).toBe(false);
+  });
+
+  it('builds a local-stamp fallback name when the header is missing', async () => {
+    stubZipFetch(200, new Blob(['x']));
+    const saved: string[] = [];
+
+    const name = await downloadAttachment('/api/diagnostics', 'bossagent-diagnostics', async (_blob, fileName) => {
+      saved.push(fileName);
+    });
+
+    expect(name).toMatch(/^bossagent-diagnostics-\d{8}-\d{6}\.zip$/);
+    expect(saved).toEqual([name]);
+  });
+
+  it('maps the JSON error envelope to ApiError and saves nothing', async () => {
+    stubZipFetch(503, JSON.stringify({ ok: false, code: 'INTERNAL', message: '诊断包生成任务失败' }), { 'Content-Type': 'application/json' });
+    const save = vi.fn();
+
+    const error = await downloadAttachment('/api/diagnostics', 'bossagent-diagnostics', save).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(503);
+    expect((error as ApiError).code).toBe('INTERNAL');
+    expect((error as ApiError).message).toBe('诊断包生成任务失败');
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('turns a non-JSON failure into a generic HTTP error', async () => {
+    stubZipFetch(500, 'boom', { 'Content-Type': 'text/plain' });
+
+    const error = await downloadAttachment('/api/diagnostics', 'bossagent-diagnostics', vi.fn()).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe('HTTP_ERROR');
+    expect((error as ApiError).message).toBe('请求失败（HTTP 500）');
+  });
+
+  it('exposes the bundle download under api.diagnostics.download', () => {
+    expect(typeof api.diagnostics.download).toBe('function');
   });
 });

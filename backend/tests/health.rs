@@ -1,6 +1,6 @@
-//! `GET /api/health` / `GET /api/env` 的真实字段（ARCH §9.2、§12.2）：`chromedriver` 段来自 `DriverManager` 的实际状态
-//! （未启动 / 启动失败 / 沿用端口上已有的外部 chromedriver），`env.chromedriver` 来自环境检测，`breaker` 是与
-//! `task.snapshot` 同一份快照。测试里的 ChromeDriver 操作集绝不拉起进程；外部 chromedriver 用进程内 WebDriver mock。
+//! `GET /api/health` / `GET /api/env` / `POST /api/env/recheck` 的真实字段（ARCH §9.2、§12.2）：`chromedriver` 段来自
+//! `DriverManager` 的实际状态（未启动 / 启动失败 / 沿用端口上已有的外部 chromedriver），`env.chromedriver` 与 `env.worker`
+//! 来自环境检测，`breaker` 是与 `task.snapshot` 同一份快照。测试里的 ChromeDriver 操作集绝不拉起进程；外部 chromedriver 用进程内 WebDriver mock。
 
 mod common;
 
@@ -79,14 +79,46 @@ async fn health_reports_an_external_chromedriver_with_its_version_after_probing(
 }
 
 #[tokio::test]
-async fn env_report_includes_chromedriver() {
+async fn env_report_includes_chromedriver_and_sidecar() {
     let dir = tempfile::tempdir().unwrap();
     let st = make_state(dir.path(), Some(TOKEN), Some(5173), 43127);
     let (status, body) = rest(&st, Method::GET, "/api/env", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["chromedriver"], json!({ "found": true, "version": "130.0.6723.70-test" }));
+    assert_eq!(body["data"]["worker"], json!({ "found": true, "kind": "script" }));
     assert_eq!(body["data"]["all_ok"], json!(true));
     let mut keys: Vec<&str> = body["data"].as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["all_ok", "checked_at", "chrome", "chromedriver", "node", "pi", "python"]);
+    assert_eq!(keys, ["all_ok", "checked_at", "chrome", "chromedriver", "node", "pi", "python", "worker"]);
+}
+
+/// `POST /api/env/recheck` 按资源目录定位采集 sidecar（M6 阶段 C）：测试目录里没有任何 sidecar → 未找到 + 指引、`all_ok=false`；
+/// 指向仓库 `resources/` → 开发态回退到 `../crawler/worker.py`。只断言 `worker` 与 health 摘要，其余各项取决于本机装了什么。
+#[tokio::test]
+async fn env_recheck_locates_the_sidecar_from_the_resource_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = make_state(dir.path(), Some(TOKEN), Some(5173), 43127);
+    let (status, body) = rest(&st, Method::POST, "/api/env/recheck", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["worker"]["found"], json!(false));
+    assert_eq!(body["data"]["worker"]["kind"], json!(null));
+    assert!(body["data"]["worker"]["hint"].as_str().is_some_and(|h| h.contains("sidecar")), "{body}");
+    assert_eq!(body["data"]["all_ok"], json!(false));
+    // health 的 env 摘要取自同一份报告
+    assert_eq!(health(&st).await["env"]["worker"], json!(null));
+
+    let cfg = bossagent_backend::config::EnvConfig {
+        home: dir.path().join("home2"),
+        port: 43127,
+        runtime_token: Some(TOKEN.to_owned()),
+        resource_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("resources"),
+        web_dir: None,
+        dev: Some(5173),
+    };
+    let st = bossagent_backend::test_support::make_state_with_config(cfg, 43127);
+    let (status, body) = rest(&st, Method::POST, "/api/env/recheck", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["worker"]["kind"], json!("script"));
+    assert!(body["data"]["worker"]["path"].as_str().is_some_and(|p| p.ends_with("worker.py")), "{body}");
+    assert_eq!(health(&st).await["env"]["worker"], json!("script"));
 }
