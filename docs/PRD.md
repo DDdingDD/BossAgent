@@ -1,6 +1,6 @@
 # BossAgent 需求文档（PRD）
 
-> **版本** v0.15（草案） · **日期** 2026-12-07 · **状态** 待评审 · **作者** dxy
+> **版本** v0.18（草案） · **日期** 2026-12-08 · **状态** 待评审 · **作者** dxy
 > **参考项目** BossFlow（`../BossFlow/BossFlow-main`）· BossKit（`../BossKit/BossKit-main`）· mcp-boss-zp（`../mcp-boss-zp/mcp-boss-zp-main`） · **Agent 平台** Pi（`@earendil-works/pi-coding-agent` 1.6.x）
 
 ---
@@ -28,12 +28,12 @@
 | 项目 | 内容 |
 |---|---|
 | 产品名称 | BossAgent |
-| 文档版本 | v0.15（草案） |
-| 日期 | 2026-12-07 |
+| 文档版本 | v0.18（草案） |
+| 日期 | 2026-12-08 |
 | 状态 | 待评审 |
 | 作者 | dxy |
 | 参考资料 | BossFlow 源码与 `README.md`、`BOSSFLOW_MCP_SKILLS_SPEC.md`；BossKit 源码与 `README.md`、`docs/PARITY.md`；mcp-boss-zp 源码与 `readme.md`；Pi 随包文档 `docs/sdk.md`、`docs/rpc.md`、`docs/rpc-commands.md`、`docs/json.md`、`docs/extensions.md`、`docs/mcp.md`、`docs/skills.md`、`docs/sessions.md`、`docs/session-format.md`、`docs/models.md`、`docs/configuration.md`、`docs/windows.md` |
-| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示；v0.10 登录体验修订：桌面端默认在隔离的应用内窗口完成 BOSS 官方扫码，主进程直传白名单 Cookie，临时 headless Chrome 播种方向 profile 以保留重启免登录；外部 Chrome 与 MCP 登录保留为备用，补充 Cookie 边界、取消 / 超时与临时实例清理验收口径；v0.11 M2 实现回写（实现细节见架构文档 v0.10 与 ADR-026 / ADR-027）：新增独立写工具 `save_job_assessments`（匹配分析持久化，F-05-04），工具总数 31 → 32 = 16 读 + 16 写；`upsert_profile_items` 只接受简历来源，入参改为 `resume_id` + `items[]{kind,label,detail,proficiency?,source_quote}`，`source_ref`（简历版本 + 原文字节区间）由服务端按 `source_quote` 在原文定位生成，定位不到的项逐条拒绝、其余照常写入；`get_profile` 只返回已确认项并给每项 `ref`（`[P-<id>]`），评估引用由服务端校验；`confirm_profile_items` 入参改为 `ids`；`set_candidate_status` 改为一次一个岗位（`job_id` + `status` + `note?`）；新增 `GET /api/candidates` 与 `GET /api/profile/summary`；上传成功且 Agent 就绪时由界面自动发起 `resume-match` 解析；加密 / 损坏文件 422 且不入库，扫描件标记 `needs_ocr`；解析库定为 `pdf-extract` + `docx-rs` + `encoding_rs`（§6.6）；档案变更后的全库重评由去抖调度器执行；关闭开放问题 4、5（评估已持久化、不影响排序）；AC-07-x 随 M3；v0.12 M3 实现回写（实现细节见架构文档 v0.11 与 ADR-028）：MCP 新增 5 个工具（读 `get_resume_suggestions` / `list_tailored_resumes` / `get_tailored_resume`，写 `save_resume_suggestions` / `save_tailored_resume`），当期共注册 23 个；`get_resume_suggestions` 可按 `suggestion_id` 或 `job_id` 读取（该岗位没有草案时返回 `null`）；`save_resume_suggestions` 增加可选 `jd_requirements`（硬性 / 优先 / 加分，每条 `text` + 可选逐字 `quote`），JD 引用非空时须逐字出现在岗位 JD 中；每个岗位只保留一份建议草案，重新保存即 `revision + 1` 并清空审阅层；`save_tailored_resume` 在该岗位已有定制简历时必须带 `expected_revision`，所依据的建议必须已 `reviewed`；审阅决定整单原子写入，编辑建议文本后该条必须重新绑定档案项（rebind）才能接受，`avoid` 不可批准；界面编辑保存时与上一版完全相同的内容块豁免校验（证据已冻结），其余块严格校验；新增 REST `GET /api/suggestions`、`GET /api/suggestions/:id`、`PUT /api/suggestions/:id/decisions`、`POST /api/suggestions/:id/items/:item_id/rebind`、`GET /api/jobs/:id/suggestions`、`GET /api/tailored`、`GET /api/tailored/:id`、`PUT /api/tailored/:id`；岗位详情 `related.resumes` 带出定制简历摘要；F-04-08 固定岗位随 M3 实现（消息末尾追加 `[岗位 #id] 公司 · 职位 · 城市 · 薪资`，同时传 `pinned_job_id`，岗位不属于 Agent 当前方向 → 404 且不下发）；对话确认项的「我确认这段经历属实」入口随 M3；PDF / DOCX 导出与 F-07-06 仍为 P1；AC-03-2 / AC-03-3 / AC-07-1 ~ AC-07-8 已有自动化覆盖，真实模型端到端待人工验收；v0.13 M4 实现回写（实现细节见架构文档 v0.12 与 ADR-029）：MCP 新增 5 个工具（读 `get_conversation` / `list_conversations`，平台写 `send_greeting` / `send_message` / `exchange_wechat`），当期共注册 28 个 = 14 读 + 14 写；MQTT 与页面输入框成为并列的正式消息通道，由 `channel` 参数显式选择（默认仍为招呼 `page`、消息 `mqtt`），不自动降级、不相互回退，页面输入框通道不再属于 P1；`wss` 握手采用手写 WebSocket 客户端（不依赖服务端回显子协议）；预览时由本地会话行即可判定的 `already_greeted` / `already_sent` / `already_exchanged` 直接返回结果、不发票据，需读平台好友列表或页面按钮 / 交换卡片才能判定的在执行的尝试点之前判定，落一张 `released` 尝试行并补齐会话行（零平台写、不扣额度）；`rejected` 仅来自 MQTT PUBLISH 被平台以非零业务码拒绝、或点击后落在安全验证页，身份核对只在尝试点之前（预检与页面上下文探针）；执行器互斥等待上限定为 110 s（小于 Pi 调用 MCP 工具的 120 s 超时）；节流键（`throttle.last_send_ts` / 每日招呼计数）在尝试点与 `attempted` 同一事务写入，消息的 `pending` 行同时在本地创建；平台读接口的风控码按本地错误处理、不熔断；页面动作不单独做 CDP 端口预检（只附加本应用登记的实例，登记实例连不上按 `CHROMEDRIVER_UNAVAILABLE` 处理）；新增 REST `GET /api/conversations`、`GET /api/conversations/:id`、`POST /api/conversations/sync`、`GET /api/jobs/:id/conversation`、`POST /api/jobs/:id/conversation/sync`、`POST /api/jobs/:id/{greeting,message,wechat}/{preview,execute}`、`GET /api/attempts`、`POST /api/attempts/:id/resolve`、`POST /api/browser/focus`、`POST /api/settings/breaker/reset`，以及仅开发模式注册的只读探针 `POST /api/dev/page-probe`；`throttle.min_interval_s` / `throttle.daily_greetings` / `cdp.port` / `chromedriver.port` / `chromedriver.path` / `pi.package_dir` 可经 REST 写入（设置页输入框随 M6）；F-07-06 与 Selenium Manager 自动下载仍为 P1；AC-10-1 ~ AC-10-25 中可自动化的部分已有覆盖（只连进程内 mock），真实页面选择器、MQTT 握手变体与真实链路待人工验收（只读探针先行）；v0.14 M5 实现回写（实现细节见架构文档 v0.13 与 ADR-030）：MCP 新增 4 个工具（读 `list_interviews` / `get_interview`，写 `create_interview` / `finish_interview`），当期共注册 32 个 = 16 读 + 16 写，随包技能增至五个（`mock-interview`）；面试只能经 MCP 两段确认创建与完成，`get_interview` 的入参是 `interview_id`（不是 `session_id`），`outline` 只经它回给 Agent，REST / 界面不展示；问答由扩展把面试官消息按 `【第N题】` / `【追问】` / `【点评】` / `【提示】` 标记拆段后经 Pi 事件流自动落库，首题之前的用户消息不记为回答，回答末尾的岗位引用行不计入正文；快捷动作经 REST `POST /api/interviews/:id/action`：「提示」「跳过」各写一行 `role = system` 的消息，「下一题」「结束面试」只向 Agent 发系统提示、不写行，结束仍需 Agent 调用 `finish_interview` 并经用户确认；报告在预览与重放两处对照库内事实校验，总分由服务端按方案权重计算（Agent 传入的 `total_score` 不生效），Markdown 写入工作区 `interviews/`，`report_path` 以相对 `<HOME>` 的路径入库（迁移 V3）；新增 REST `GET /api/interviews`、`GET /api/interviews/:id`、`POST /api/interviews/:id/action`、`POST /api/interviews/:id/abort`、`POST /api/interviews/:id/to-suggestions`（后者只校验并下发一条固定岗位的 Agent 提示词，服务端不写建议草案），岗位详情与 `get_job` 的 `related.interviews` 带出面试摘要，新增方向级事件 `interview.update`；Pi 重启 / 关闭应用 / 进程崩溃不中止 active 面试（P1 恢复的基础），新建 / 切换 / 删除 Pi 会话与跨方向切换时自动中止；`extension_ui` 桥顺延出 M5；AC-08-1 ~ 08-5、08-7、08-8 已有自动化覆盖（mock Pi），真实模型的 8 题端到端待人工验收；v0.15 M5 缺陷复核回写：创建面试时核对当前方向并在会话 / 方向切换后再次中止切换窗口内创建的旧绑定面试，避免遗留永远无法捕获的 active 行；`finish_interview` 的预览与重放都要求面试绑定的 Pi 会话仍是当前会话；当前会话存在其他 active 面试时禁止「转入简历建议」，防止不带系统前缀的提示词被记成候选人回答；`aborted` / `error` 的半截助手消息不进入问答，多个文本块以换行连接；已完成面试横幅的关闭状态跨页面重挂保留，历史列表移除多余时间占位 |
+| 变更记录 | v0.1 初版；v0.2 新增「单目标沟通」与「换微信」（参考 BossKit），同步调整非目标、安全边界、工具清单与数据模型；v0.3 打招呼改为页面原生通道优先（借鉴 mcp-boss-zp），新增页面交互规范 F-10-11；v0.4 评审修订：跨方向切换重启 Pi、平台岗位按 `boss_job_id` 唯一识别、定制简历采用结构化证据绑定、建议审阅状态流闭环、Chrome 操作全局互斥、熔断提升为 P0，并统一隐私、来源定位、优先级与验收口径；v0.5 配合《软件架构文档》核对 Pi 1.6.0 随包文档与参考项目源码后修订：Pi 启动命令改为 `node <包目录>/dist/bundle/cli.js --mode rpc …`（Windows 不经 `pi.cmd` 垫片）、MCP 工具全部 `direct` 并修正 `--tools "mcp__bossagent__*"` 写法（该参数会注销 `tool_search`）、项目信任改为 `--approve`（`project_trust` / `resources_discover` 为扩展钩子而非 RPC 事件）、会话列表由后端扫描 `--session-dir` 维护；平台写通道更正为 Rust 移植 BossKit 报文构造 + HTTPS 历史核验，BossKit 求职者侧实为 Python helper，BossAgent 不内置挑战求解、code 37 按熔断处理，Cookie 由 sidecar 从已登录 Chrome 导出；页面动作按 `boss_job_id` 定位；采集不再随机化 UA / 窗口；新增 UI 发起平台写操作共用确认层的说明；v0.6 评审修订：写确认改为服务端强制 `pending / approved / rejected / consumed` 状态机并新增 REST approve / reject，未经批准的 Agent 重放与拒绝后执行均失败；全方向绑定同一 BOSS 账号、Cookie 按方向分桶且发送前核验账号，平台写统一经全局执行器保守预占，新增 `platform_write_attempts`（共 16 表）及崩溃对账；浏览器锁全面改为非阻塞 `try_acquire`；新增 `get_resume_suggestions`（共 31 工具 = 16 读 + 15 写）并以稳定建议项 ID 闭环审阅与正文证据；新增全局任务事件、停止接口与孤儿任务对账，面试创建即 active 且每个 Pi 会话最多一个 active；同步 Pi 实际完成信号、分 scope 熔断元数据、sidecar / Rust 清洗职责、逐岗位重新预览确认及验收口径；v0.7 开发就绪评审修订（逐条核对 Pi 随包文档与 BossFlow / BossKit / mcp-boss-zp 源码）：模型配置改为 BossAgent 自管 Pi 目录（`PI_CODING_AGENT_DIR`）并增加模型就绪门控与首启「配置模型」步骤；开发模式 Origin 白名单取代查询参数 ticket；运行时令牌永不传给子进程；`send_greeting` 增加 `channel` 并进入票据指纹，尝试点补 `greeting_publish`；编辑文本使旧票据服务端 `rejected(superseded)`；消息 `attempted` 时点改为 CONNACK 之后、PUBLISH 之前；`already_sent` 限定 5 分钟窗口；`already_greeted` 与会话刷新 upsert `conversations`；人工核对补 `POST /api/attempts/:id/resolve` 与 `not_sent` 结果；补熔断 scope 矩阵，`unverified` 不熔断、未登录不熔断；页面动作前在页面上下文核验账号；`rejected` 仅指平台明确拒绝；`get_conversation` 默认读本地、`refresh` 才拉取；ChromeDriver 由 Rust 启动且页面动作始终附加已登录实例（关闭开放问题 8）；补招呼卡片导航策略与 CDP 端口冲突处置；MQTT 可行性 spike 提前到 M1 末；事实修正：BossFlow CDP 端口为 9222 起扫描、MCP 工具 38 个、`normalize_message` 不含电话规则（BossAgent 新增）、Pi 会话按 cwd 分子目录、`tool_execution_end.result` 为 ToolResult 包装、health 改用 `getActiveTools()`；表结构与架构文档 §10.2 列级对齐；v0.8 M0 审核回写：明确只有用户显式选择并持久化的方向默认模型可进入 Ready；补 open 确认票据恢复、生成中切换/重启提示、批准通知失败重试与数据范围文案；jobs 补 `encrypt_job_id`，`boss_job_id` 与 `encryptJobId` 描述解耦；清理打包版 `file://` 残留，保存模型配置明确为自动重启 Pi、无需重启应用；可选“从我的 Pi 配置导入”调整至 M6；v0.9 M1 实现回写：`similarity_key` 哈希由 md5 改为 sha256（实现细节，不改变分组语义；ARCH ADR-024）；§4.3 注明 Pi 仅在启用 `read` / `bash` 时自行展示技能，否则随包 SKILL.md 由扩展内联进系统提示；v0.10 登录体验修订：桌面端默认在隔离的应用内窗口完成 BOSS 官方扫码，主进程直传白名单 Cookie，临时 headless Chrome 播种方向 profile 以保留重启免登录；外部 Chrome 与 MCP 登录保留为备用，补充 Cookie 边界、取消 / 超时与临时实例清理验收口径；v0.11 M2 实现回写（实现细节见架构文档 v0.10 与 ADR-026 / ADR-027）：新增独立写工具 `save_job_assessments`（匹配分析持久化，F-05-04），工具总数 31 → 32 = 16 读 + 16 写；`upsert_profile_items` 只接受简历来源，入参改为 `resume_id` + `items[]{kind,label,detail,proficiency?,source_quote}`，`source_ref`（简历版本 + 原文字节区间）由服务端按 `source_quote` 在原文定位生成，定位不到的项逐条拒绝、其余照常写入；`get_profile` 只返回已确认项并给每项 `ref`（`[P-<id>]`），评估引用由服务端校验；`confirm_profile_items` 入参改为 `ids`；`set_candidate_status` 改为一次一个岗位（`job_id` + `status` + `note?`）；新增 `GET /api/candidates` 与 `GET /api/profile/summary`；上传成功且 Agent 就绪时由界面自动发起 `resume-match` 解析；加密 / 损坏文件 422 且不入库，扫描件标记 `needs_ocr`；解析库定为 `pdf-extract` + `docx-rs` + `encoding_rs`（§6.6）；档案变更后的全库重评由去抖调度器执行；关闭开放问题 4、5（评估已持久化、不影响排序）；AC-07-x 随 M3；v0.12 M3 实现回写（实现细节见架构文档 v0.11 与 ADR-028）：MCP 新增 5 个工具（读 `get_resume_suggestions` / `list_tailored_resumes` / `get_tailored_resume`，写 `save_resume_suggestions` / `save_tailored_resume`），当期共注册 23 个；`get_resume_suggestions` 可按 `suggestion_id` 或 `job_id` 读取（该岗位没有草案时返回 `null`）；`save_resume_suggestions` 增加可选 `jd_requirements`（硬性 / 优先 / 加分，每条 `text` + 可选逐字 `quote`），JD 引用非空时须逐字出现在岗位 JD 中；每个岗位只保留一份建议草案，重新保存即 `revision + 1` 并清空审阅层；`save_tailored_resume` 在该岗位已有定制简历时必须带 `expected_revision`，所依据的建议必须已 `reviewed`；审阅决定整单原子写入，编辑建议文本后该条必须重新绑定档案项（rebind）才能接受，`avoid` 不可批准；界面编辑保存时与上一版完全相同的内容块豁免校验（证据已冻结），其余块严格校验；新增 REST `GET /api/suggestions`、`GET /api/suggestions/:id`、`PUT /api/suggestions/:id/decisions`、`POST /api/suggestions/:id/items/:item_id/rebind`、`GET /api/jobs/:id/suggestions`、`GET /api/tailored`、`GET /api/tailored/:id`、`PUT /api/tailored/:id`；岗位详情 `related.resumes` 带出定制简历摘要；F-04-08 固定岗位随 M3 实现（消息末尾追加 `[岗位 #id] 公司 · 职位 · 城市 · 薪资`，同时传 `pinned_job_id`，岗位不属于 Agent 当前方向 → 404 且不下发）；对话确认项的「我确认这段经历属实」入口随 M3；PDF / DOCX 导出与 F-07-06 仍为 P1；AC-03-2 / AC-03-3 / AC-07-1 ~ AC-07-8 已有自动化覆盖，真实模型端到端待人工验收；v0.13 M4 实现回写（实现细节见架构文档 v0.12 与 ADR-029）：MCP 新增 5 个工具（读 `get_conversation` / `list_conversations`，平台写 `send_greeting` / `send_message` / `exchange_wechat`），当期共注册 28 个 = 14 读 + 14 写；MQTT 与页面输入框成为并列的正式消息通道，由 `channel` 参数显式选择（默认仍为招呼 `page`、消息 `mqtt`），不自动降级、不相互回退，页面输入框通道不再属于 P1；`wss` 握手采用手写 WebSocket 客户端（不依赖服务端回显子协议）；预览时由本地会话行即可判定的 `already_greeted` / `already_sent` / `already_exchanged` 直接返回结果、不发票据，需读平台好友列表或页面按钮 / 交换卡片才能判定的在执行的尝试点之前判定，落一张 `released` 尝试行并补齐会话行（零平台写、不扣额度）；`rejected` 仅来自 MQTT PUBLISH 被平台以非零业务码拒绝、或点击后落在安全验证页，身份核对只在尝试点之前（预检与页面上下文探针）；执行器互斥等待上限定为 110 s（小于 Pi 调用 MCP 工具的 120 s 超时）；节流键（`throttle.last_send_ts` / 每日招呼计数）在尝试点与 `attempted` 同一事务写入，消息的 `pending` 行同时在本地创建；平台读接口的风控码按本地错误处理、不熔断；页面动作不单独做 CDP 端口预检（只附加本应用登记的实例，登记实例连不上按 `CHROMEDRIVER_UNAVAILABLE` 处理）；新增 REST `GET /api/conversations`、`GET /api/conversations/:id`、`POST /api/conversations/sync`、`GET /api/jobs/:id/conversation`、`POST /api/jobs/:id/conversation/sync`、`POST /api/jobs/:id/{greeting,message,wechat}/{preview,execute}`、`GET /api/attempts`、`POST /api/attempts/:id/resolve`、`POST /api/browser/focus`、`POST /api/settings/breaker/reset`，以及仅开发模式注册的只读探针 `POST /api/dev/page-probe`；`throttle.min_interval_s` / `throttle.daily_greetings` / `cdp.port` / `chromedriver.port` / `chromedriver.path` / `pi.package_dir` 可经 REST 写入（设置页输入框随 M6）；F-07-06 与 Selenium Manager 自动下载仍为 P1；AC-10-1 ~ AC-10-25 中可自动化的部分已有覆盖（只连进程内 mock），真实页面选择器、MQTT 握手变体与真实链路待人工验收（只读探针先行）；v0.14 M5 实现回写（实现细节见架构文档 v0.13 与 ADR-030）：MCP 新增 4 个工具（读 `list_interviews` / `get_interview`，写 `create_interview` / `finish_interview`），当期共注册 32 个 = 16 读 + 16 写，随包技能增至五个（`mock-interview`）；面试只能经 MCP 两段确认创建与完成，`get_interview` 的入参是 `interview_id`（不是 `session_id`），`outline` 只经它回给 Agent，REST / 界面不展示；问答由扩展把面试官消息按 `【第N题】` / `【追问】` / `【点评】` / `【提示】` 标记拆段后经 Pi 事件流自动落库，首题之前的用户消息不记为回答，回答末尾的岗位引用行不计入正文；快捷动作经 REST `POST /api/interviews/:id/action`：「提示」「跳过」各写一行 `role = system` 的消息，「下一题」「结束面试」只向 Agent 发系统提示、不写行，结束仍需 Agent 调用 `finish_interview` 并经用户确认；报告在预览与重放两处对照库内事实校验，总分由服务端按方案权重计算（Agent 传入的 `total_score` 不生效），Markdown 写入工作区 `interviews/`，`report_path` 以相对 `<HOME>` 的路径入库（迁移 V3）；新增 REST `GET /api/interviews`、`GET /api/interviews/:id`、`POST /api/interviews/:id/action`、`POST /api/interviews/:id/abort`、`POST /api/interviews/:id/to-suggestions`（后者只校验并下发一条固定岗位的 Agent 提示词，服务端不写建议草案），岗位详情与 `get_job` 的 `related.interviews` 带出面试摘要，新增方向级事件 `interview.update`；Pi 重启 / 关闭应用 / 进程崩溃不中止 active 面试（P1 恢复的基础），新建 / 切换 / 删除 Pi 会话与跨方向切换时自动中止；`extension_ui` 桥顺延出 M5；AC-08-1 ~ 08-5、08-7、08-8 已有自动化覆盖（mock Pi），真实模型的 8 题端到端待人工验收；v0.15 M5 缺陷复核回写：创建面试时核对当前方向并在会话 / 方向切换后再次中止切换窗口内创建的旧绑定面试，避免遗留永远无法捕获的 active 行；`finish_interview` 的预览与重放都要求面试绑定的 Pi 会话仍是当前会话；当前会话存在其他 active 面试时禁止「转入简历建议」，防止不带系统前缀的提示词被记成候选人回答；`aborted` / `error` 的半截助手消息不进入问答，多个文本块以换行连接；已完成面试横幅的关闭状态跨页面重挂保留，历史列表移除多余时间占位；v0.16 M6 阶段 A 实现回写（实现细节见架构文档 v0.15 与 ADR-031）：设置页新增「沟通与浏览器」分区（最小发送间隔、每日新招呼上限、Chrome 调试端口、ChromeDriver 路径与调试端口的输入框，按 BOSS 账号共享、对所有方向生效）和分方向登录状态表；审计日志查看器支持按方向 / 动作前缀 / 结果筛选并以游标翻页；熔断面板并列展示 `send` 与 `page_write` 两个 scope、按原因码说明影响并在解除前二次确认；新增 `GET /api/workspace/paths`（数据目录只读展示）和 `GET /api/diagnostics`（白名单诊断包，日志逐行打码，审计只记文件名与字节数，不含 API Key、Cookie、消息明文与运行时令牌）；新增可选的「从我的 Pi 配置导入」（`POST /api/agent/config-import/preview` 与 `apply`）：只读取用户 Pi 目录的 `models.json` 与 `auth.json`，只把所选 provider 复制进自管 `models.json`，从不写自管 `auth.json` 和用户目录，预览不写任何文件、导入只审计 provider id 与计数。工具数保持 32 = 16 读 + 16 写。v0.17 M6 阶段 B 实现回写（实现细节见架构文档 v0.16）：确认卡片按动作给一句本地化摘要 → 目标行（岗位可点击回到抽屉）→ 关键字段 → 逐项列表，其余参数折叠；批准后显示「已批准，等待 Agent 执行…」，过期与用户拒绝各有说明；不在对话页时导航「对话」显示待确认数量；写工具预览的目标 / 参数键由服务端在出票前核对。Pi 自动重试的三个事件原样到达界面，界面在渲染时把连续出错折叠成一条（「已自动重试 N 次」），结束后仍失败给出按原因分类的横幅与「重新发送上一条」「检查模型配置」。面试绑定在别的 Pi 会话上时对话页出现恢复横幅（「回到面试」只切会话，「放弃这场面试」中止；所在会话已删除时只能放弃），面试页标「在别的会话中」。会话未读数由迁移 V4 的已读水位 `last_read_at` 推导，新增只读 `GET /api/conversations/unread`：只有界面经 REST 读会话详情与本人发送成功推进水位（Agent 经 MCP 读取不推进），岗位列表行与抽屉显示「HR 新消息 ×N」，读到详情即清零。首启引导清单按方向列出 创建求职方向 → 选择模型 → 登录 BOSS 直聘 → 上传简历（ChromeDriver 可选、不计入完成），必做步骤全部完成后自动隐藏，「不再提示」按方向记在本地存储。以上五项已用合成数据经脚本走查核对，不新增 MCP 工具与技能（工具数仍为 32 = 16 读 + 16 写）。v0.18 M6 阶段 C 实现回写（实现细节见架构文档 v0.17 与 ADR-032）：安装包随带采集 sidecar（`worker.exe`，PyInstaller one-dir），使用安装包不再要求本机 Python（仅以源码方式运行 sidecar 时才需要）；环境检测相应增加「采集 sidecar」一项；应用图标由脚本生成；修正应用退出时后端被 Pi 的 `/mcp` 长连接卡住、从不自行退出的问题（先停 Pi 再等 HTTP 服务器排空）；修正打包版漏带主进程模块导致启动报错的问题。打包验收已在开发机完成（安装包约 112 MiB，安装目录约 343 MB），全量冒烟以真实 Pi 断言 32 个工具通过；干净机器上的安装、打包版的真实登录与采集仍待人工验收。M6 三个阶段均已交付 |
 
 ### 0.1 目的与范围
 
@@ -171,17 +171,17 @@ flowchart LR
 
 | 页面 | 内容 | 入口 |
 |---|---|---|
-| **对话**（默认页） | Pi 会话：消息流、工具调用卡片、确认卡片、面试模式横幅、输入框（支持 `/` 命令菜单） | 左侧导航 |
+| **对话**（默认页） | Pi 会话：消息流、工具调用卡片、确认卡片、面试模式横幅与「回到面试」恢复横幅、连接 / 模型失败横幅、输入框（支持 `/` 命令菜单） | 左侧导航 |
 | 岗位库 | 列表 + 筛选 + 详情抽屉；"分析新增""启动采集""与 HR 沟通""换微信"快捷按钮 | 左侧导航 |
 | 简历 | 上传、档案确认（分组列表）、求职画像、定制简历列表与编辑器 | 左侧导航 |
-| 面试 | 历史列表、报告页 | 左侧导航 |
-| 设置 | 环境检测、模型、登录状态、MCP 状态、数据目录、审计日志、待核对 | 顶部齿轮 |
+| 面试 | 历史列表、报告页；进行中的面试在别的对话会话上时标出并可「回到面试」 | 左侧导航 |
+| 设置 | 环境检测、模型（含可选的「从我的 Pi 配置导入」）、登录状态（分方向）、MCP 状态、沟通与浏览器、分 scope 熔断、待核对、数据目录 / 备份 / 诊断导出、审计日志 | 顶部齿轮 |
 
 ### 2.4 典型场景走查
 
 **场景 0 · 首次启动**
-1. 用户安装后首次打开，应用自动进入设置页「环境检测」：Node、Pi、Python（sidecar）、Chrome 逐项检测，缺失项给出安装指引；ChromeDriver 由应用自行启动与检测。
-2. 用户创建第一个方向"AI 算法"，引导进入「模型」配置：填写 provider 名称、`baseUrl`、API 类型、API Key 与模型 ID。页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商"；API Key 只保存在 BossAgent 自管的 Pi 目录（`<BOSSAGENT_HOME>/agent/pi/models.json`），不进数据库与日志。M6 可提供"从我的 Pi 配置导入"（只读复制、需确认），M0–M5 默认不读取用户已有的 `~/.pi/agent/models.json`。
+1. 用户安装后首次打开，应用进入对话页：顶部显示**首启引导清单**（M6）「开始使用 · 还差 N 步」，按顺序列出 创建求职方向 → 选择模型 → 登录 BOSS 直聘 → 上传简历，每步的「去处理」直达对应位置（设置页模型区 / 登录对话框 / 简历页「档案」）；安装 ChromeDriver 列为可选项（仅页面通道的招呼 / 消息需要，不计入完成）。必做步骤全部完成后清单自动隐藏，也可「不再提示」（按方向记住）。环境检测在设置页：Node、Pi、Python（sidecar）、Chrome 逐项检测，缺失项给出安装指引；ChromeDriver 由应用自行启动与检测，找不到、读不到版本或大版本与 Chrome 不一致时清单把它标为未完成并显示指引。
+2. 用户创建第一个方向"AI 算法"，引导进入「模型」配置：填写 provider 名称、`baseUrl`、API 类型、API Key 与模型 ID。页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商"；API Key 只保存在 BossAgent 自管的 Pi 目录（`<BOSSAGENT_HOME>/agent/pi/models.json`），不进数据库与日志。M6 起提供可选的「从我的 Pi 配置导入」（只读复制、需确认，见 F-09-02）；除此之外，BossAgent 不读取用户已有的 `~/.pi/agent/` 配置。
 3. 保存后 `get_available_models` 列出所配模型，用户选择默认模型 → 对话页可用；在此之前对话页阻断并显示"配置模型"入口，不自动替用户选模型。
 4. 用户登录 BOSS → 上传简历 → 进入场景 A。
 
@@ -351,18 +351,20 @@ flowchart LR
 | F-04-03 | 确认卡片 | 写入类工具首次调用创建服务端 `pending` 票据并返回预览 → 渲染为卡片（动作、目标、关键参数、影响）+ "同意 / 拒绝"；同意由 UI 调 `POST /api/confirmations/:id/approve` 后通知 Agent，Agent 才能以相同参数和 `confirmation_id` 重放；拒绝调 `/reject` 使票据立即失效。服务端强制 `pending → approved → consumed`、`pending → rejected`，未经 approve 的 replay 必须失败 | P0 |
 | F-04-04 | 斜杠命令 | 输入 `/` 弹出命令菜单（来自 Pi `get_commands`，含 `/skill:*`） | P0 |
 | F-04-05 | 会话管理 | 新建 / 切换 / 重命名 / 删除会话；每个方向独立会话列表；Pi 会话文件持久化 | P0 |
-| F-04-06 | 模型选择 | 从 Pi 可用模型（`get_available_models`）中选择，选择即 `set_model` 并持久化为该方向默认；模型提供商与 API Key 在设置页「模型」配置，写入 BossAgent 自管的 Pi 目录（见 3.10 F-09-02），不读写用户 `~/.pi/agent/`；未配置模型时对话页阻断并引导配置 | P0 |
-| F-04-07 | 停止 / 重试 | 停止生成（`abort`）；重试上一条 | P0 |
+| F-04-06 | 模型选择 | 从 Pi 可用模型（`get_available_models`）中选择，选择即 `set_model` 并持久化为该方向默认；模型提供商与 API Key 在设置页「模型」配置，写入 BossAgent 自管的 Pi 目录（见 3.10 F-09-02），除该节的配置导入外不读写用户 `~/.pi/agent/`；未配置模型时对话页阻断并引导配置 | P0 |
+| F-04-07 | 停止 / 重试 | 停止生成（`abort`）；重试上一条。Pi 自动重试留下的连续错误消息在渲染时折叠成一条（"已自动重试 N 次"），数据里不删除；自动重试结束后仍失败的，横幅按原因分类说明并给出"重新发送上一条"与"检查模型配置"（M6 已实现） | P0 |
 | F-04-08 | 上下文固定 | 岗位详情"与 Agent 讨论 / 生成定制简历"→ 对话页固定该岗位；新消息自动附带岗位引用（id · 公司 · 职位 · 城市 · 薪资）；固定的岗位必须属于 Agent 当前方向，否则该消息不下发并提示。建议审阅页的「继续：让 Agent 生成定制简历」直接发送带岗位 id 的流程 B 提示，不经固定条 | P0（M3 已实现） |
 | F-04-09 | 富内容渲染 | Markdown、表格、代码块；岗位卡片可点击跳转 | P1 |
 | F-04-10 | 对话内快捷动作 | 面试中：提示 / 下一题 / 跳过 / 结束；匹配结果：加入候选 | P0（面试动作见 3.8） |
-| F-04-11 | 运行诊断 | 显示 Pi 版本 / 当前模型；Pi 进程异常退出提示并可一键重启 | P0 |
+| F-04-11 | 运行诊断 | 显示 Pi 版本 / 当前模型；Pi 进程异常退出提示并可一键重启；自动重试进度与连接 / 模型失败横幅（M6 已实现） | P0 |
 | F-04-12 | 对话导出 | 导出当前会话为 Markdown | P2 |
 
 **交互细节**
 - 输入框占位："问我岗位、简历或面试…（输入 / 查看命令）"；Enter 发送，Shift+Enter 换行。
 - 工具卡片默认一行摘要，展开显示参数与结果（超过 20 KB 截断并提示）。
 - 确认卡片 10 分钟超时 → 显示"已过期，请重新发起"；过期由 `expires_at` 派生，不另存 `expired` 状态。approve / reject 均使用运行时令牌鉴权；拒绝后 Agent 只收到"用户已拒绝"的通知，不得再次 replay 同一票据。
+- 确认卡片内容（M6）：一句本地化摘要（创建求职方向「X」· 启动岗位采集 · 更新采集配置 · 登录 BOSS 直聘 · 保存岗位评估 × N · 确认档案 × N · 开始面试 · N 题；覆盖 / 重新生成、实际写入条数、总分这类只有服务端掌握的事实保留服务端标题）→ 目标行（所在方向、来源简历、岗位"公司 · 职位 · 薪资"，点岗位回到岗位抽屉）→ 关键字段（采集配置：关键词 / 城市 / 筛选项数 / 最低薪资 / 上限 / 黑名单；候选状态与备注；面试模式 / 难度 / 题量 / 是否基于简历追问；报告总分、已答 / 已问与各类条数）→ 逐项列表（岗位评估、档案项、建议、内容块、评分维度，带类型 / 结论 / 风险标签与 `[P-n]` / `S<n>` 引用）→ 影响与警告（服务端文案原样）。没被摘要消费的参数折叠在"其余参数"里；未登记的动作显示动作名与原始 target / params，用户仍能核对后决定。平台写卡片（3.9）沿用 M4 形态，另加"查看岗位"。
+- 确认卡片状态（M6）：批准后显示"已批准，等待 Agent 执行…"；用户不在对话页时，左侧导航"对话"显示待确认数量徽标（pending 且未过期）。各动作预览的 target / params 键由服务端在出票前核对，新增写工具或预览键必须同步卡片。
 - 上下文固定后，输入框上方显示固定条"已固定岗位 字节跳动 · 后端开发 · 上海 · 25-40K ×"（可移除；M3 实现）；发送时引用行追加在用户消息末尾，气泡里显示为消息下方的小标签。
 
 **验收标准**
@@ -373,6 +375,7 @@ flowchart LR
 - AC-04-5：Pi 进程被杀后 5 秒内 UI 提示并可重启，重启后可继续最近会话。
 - AC-04-6：过期票据、跨方向票据、参数指纹不符的重放均失败且不产生业务写入；UI approve / reject 与 Agent replay / UI execute 共用同一 `ConfirmationStore`，状态与审计可对应同一 `confirmation_id`。
 - AC-04-7：未配置模型（`get_available_models` 为空或无当前模型）时，对话页输入被阻断并显示"配置模型"入口与数据范围说明；系统不自动替用户选择模型；在设置页完成配置后无需重启应用即可对话。
+- AC-04-8（M6）：Pi 自动重试产生多条错误消息时，对话里只出现一个错误条目，或一条带"已自动重试 N 次"的正常回复，实时流与重新加载的结果一致（重新加载后不显示"已自动重试 N 次"：历史接口返回的是 Pi 的上下文投影，被重试替代的失败尝试不在其中）；自动重试结束后仍失败 → 横幅出现，"重新发送上一条"发出的是用户最后一条消息的正文（不含岗位引用行）。确认卡片的摘要、字段与逐项列表不出现未本地化的键名，岗位可点击回到岗位抽屉，批准后显示"已批准，等待 Agent 执行…"，不在对话页时导航"对话"显示待确认数量。
 
 ### 3.5 岗位匹配分析
 
@@ -404,7 +407,7 @@ flowchart LR
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
 | F-06-01 | 列表与筛选 | 关键词、城市、薪资区间、经验、学历、分数下限、仅新岗位、在招状态、仅候选；排序（分数 / 薪资 / 最新）；候选岗位另有专用列表 `GET /api/candidates`（M2，按状态筛选） | P0 |
-| F-06-02 | 详情抽屉 | 完整 JD、公司信息、粗评分与理由、Agent 评估、关联定制简历 / 面试 / 沟通记录；操作：加入候选、与 Agent 讨论、生成定制简历、模拟面试、与 HR 沟通、换微信（见 3.9）。M2 已实现：候选状态与 Agent 评估；M3 已实现：「与 Agent 讨论」「生成定制简历」「建议审阅」入口与「定制简历」小节（列出该岗位的定制简历，点击进入编辑器）；M4 已实现：「与 HR 沟通」小节（脱敏对话视图、通道选择、「发送默认招呼」「换微信」「让 Agent 起草」「刷新对话」入口）；模拟面试随 M5 | P0 |
+| F-06-02 | 详情抽屉 | 完整 JD、公司信息、粗评分与理由、Agent 评估、关联定制简历 / 面试 / 沟通记录；操作：加入候选、与 Agent 讨论、生成定制简历、模拟面试、与 HR 沟通、换微信（见 3.9）。M2 已实现：候选状态与 Agent 评估；M3 已实现：「与 Agent 讨论」「生成定制简历」「建议审阅」入口与「定制简历」小节（列出该岗位的定制简历，点击进入编辑器）；M4 已实现：「与 HR 沟通」小节（脱敏对话视图、通道选择、「发送默认招呼」「换微信」「让 Agent 起草」「刷新对话」入口）；模拟面试随 M5；M6 已实现：岗位列表行「HR 新消息 ×N」徽标与「与 HR 沟通」小节标题旁的未读数，读到详情即清零（F-10-01） | P0 |
 | F-06-03 | 自然语言搜索 | 对话 → `search_jobs` 工具（支持城市 / 薪资 / 关键词 / 经验等条件的自然语言解析） | P0 |
 | F-06-04 | 导出 | CSV / Excel 导出筛选结果 | P2 |
 
@@ -457,7 +460,7 @@ flowchart LR
 | F-08-04 | 问答持久化 | 捕获器仅处理 `(project_id, pi_session_id)` 匹配且状态为 active 的面试，Rust 从 Pi 事件流自动记录 interviewer / candidate / system 消息（题目序号、类型 question / answer / followup / hint / skip / summary）；数据库以部分唯一索引保证每个 Pi 会话最多一个 active。M5：首题提出之前的用户消息不记为回答（开场对话归题号 0 的总评），回答末尾的岗位引用行不计入正文；`aborted` / `error` 的半截助手消息不写入问答；Pi 重启、关闭应用、进程崩溃都**不**中止 active 面试，重启后回到同一会话即继续记录（P1 恢复的基础） | P0 |
 | F-08-05 | 面试报告 | 结束后 Agent 生成报告：总分、各维度评分（1–5）、逐题点评（亮点 / 不足 / 参考要点，不足可附证据）、相对 JD 的缺口、改进建议、可转入简历建议；`finish_interview` 保存（需确认）；同时输出 Markdown。M5：`finish_interview` 的预览与重放都只能由面试绑定的当前 Pi 会话发起，否则会返回 409 `ACTION_DISABLED`；服务端在预览与重放两处对照库内事实校验——维度与方案一一对应、逐题点评覆盖全部已问题目、`answer` 证据逐字来自本场回答、`profile` 证据是同方向已确认档案项、`jd_quote` 逐字来自岗位 JD、`not_applicable` 必须给原因；**总分由服务端按方案权重计算**（`round(Σ 权重 × 评分 × 20 / 100)`），Agent 传入的 `total_score` 不生效；Markdown 写入 `<工作区>/interviews/<id>-<公司>-<职位>-report.md`，路径以相对 `<HOME>` 的形式存入 `report_path`（迁移 V3） | P0 |
 | F-08-06 | 报告面板与历史 | 报告页（总分、维度表 / 雷达图、逐题点评与证据标签、JD 缺口、改进建议、简历建议）；历史列表（按状态筛选）；可重新面试。M5：「转入简历建议」只校验面试已完成且报告含建议，然后向 Agent 发一条固定岗位的提示词，由 Agent 读 `get_interview` 并调用 `save_resume_suggestions`（需确认）生成草案——服务端不写草案，M3 的审阅流程不变；当前 Pi 会话若还有任何 active 面试则返回 409 `ACTION_DISABLED`，须先结束或放弃该面试，避免这条普通提示词被记成另一场面试的回答 | P0 |
-| F-08-07 | 中断恢复 | 面试中关闭应用后可恢复（会话状态 active，继续提问）。M5 已具备基础（重启不中止、回到同一会话即继续捕获）；恢复界面仍为 P1 | P1 |
+| F-08-07 | 中断恢复 | 面试中关闭应用后可恢复（会话状态 active，继续提问）。M5 已具备基础（重启不中止、回到同一会话即继续捕获）。M6 补齐恢复界面：当前方向有进行中的面试、但它绑定在别的 Pi 会话上时，对话页在面试横幅之上提示「另一场模拟面试还在进行」——「回到面试」切回它绑定的会话（不中止它），「放弃这场面试」中止它；它所在的会话已被删除时不提供「回到面试」，只能放弃。面试页的进行中条目标出「在别的会话中」，并提供同一个「回到面试」 | P1 |
 | F-08-08 | 语音面试 | 后续 | P2 |
 
 **交互细节**
@@ -469,6 +472,7 @@ flowchart LR
 - 结束 → 界面只向 Agent 发「面试到此结束」的系统提示 → Agent 用 `get_interview` 重读问答、生成报告并调用 `finish_interview(report)`（需确认）→ 报告卡片 → 面试页查看报告；预览和重放都核对面试绑定的 Pi 会话仍是当前会话；预览到重放之间又问了题，重放按 `REV_CONFLICT` 拒绝并要求重读。
 - 放弃 → 用户在横幅或面试页放弃，面试置 `aborted`（保留已记录问答，不生成报告，审计带原因 `user`）；已获批但尚未重放的报告票据随之失效（`ACTION_DISABLED`）。
 - 自动中止 → 用户新建、切换或删除 Pi 会话、或跨方向切换时，绑定的 active 面试自动置 `aborted`（保留已记录问答，不生成报告），避免面试被挂到其他会话上；会话 / 方向切换在离开前中止并在切换后复核，切换窗口内创建的旧绑定面试也必须中止，不得遗留 active；切到当前同一会话不误中止；重启 Pi 与关闭应用不中止。
+- 回到面试（M6）→ 进行中的面试绑定在别的 Pi 会话上（重启后 Pi 没回到原会话，或用户自己切走了）时，对话页顶部显示恢复横幅：岗位 · 第 n/N 题 · 已答 · 开始时间。「回到面试」= 切回它绑定的会话并留在对话页，面试横幅随后照常出现（切回面试自己的会话不属于自动中止）；「放弃这场面试」= 现有的「放弃」。Agent 正在回复或 Pi 未运行时「回到面试」不可点并说明原因；绑定的会话已不存在时只提示放弃。恢复只做「切会话」，不重新绑定面试，也不向 Agent 发任何指令。
 - 面试中 Agent 不得编造用户经历；评估中引用的用户陈述须来自本会话回答或 confirmed 档案；两者之外的标注"待确认"（`to_confirm` 证据，服务端不要求引用）。
 
 **验收标准**
@@ -477,12 +481,12 @@ flowchart LR
 - AC-08-3：报告中的"缺口"逐条对应 JD 要求。
 - AC-08-4：结束面试需确认；未确认时会话仍为 active；预览或重放时面试绑定的 Pi 会话已不是当前会话则拒绝完成，状态与问答不变。
 - AC-08-5：点击"跳过"后进入下一题并记录 `skip`。
-- AC-08-6（P1）：重启应用后 active 会话可恢复继续；不作为 M5 的 P0 退出条件。
+- AC-08-6（P1）：重启应用后 active 会话可恢复继续；M6：面试绑定在别的 Pi 会话上时对话页出现恢复横幅，「回到面试」后回到该会话、面试仍是 active 且问答接着记；绑定的会话已不存在时不提供「回到面试」。不作为 M5 的 P0 退出条件。
 - AC-08-7：`create_interview` 成功后立即为 active 且已写 `started_at / pi_session_id`；同一 Pi 会话重复创建 active 面试失败，其他方向或其他 Pi 会话消息不会被捕获到该面试。
-- AC-08-8：面试中切换或删除当前 Pi 会话、或跨方向切换后，该面试为 `aborted` 且不再捕获消息；切换 RPC 窗口内创建的旧绑定面试在切换返回前也为 `aborted`，切到当前同一会话不受影响；"下一题"不增加 skip 计数且立即进入下一题。
+- AC-08-8：面试中切换或删除当前 Pi 会话、或跨方向切换后，该面试为 `aborted` 且不再捕获消息；切换 RPC 窗口内创建的旧绑定面试在切换返回前也为 `aborted`，切到当前同一会话不受影响，「回到面试」切回的就是面试绑定的会话、同样不中止；"下一题"不增加 skip 计数且立即进入下一题。
 - AC-08-9：当前 Pi 会话有 active 面试时，从另一场已完成面试「转入简历建议」返回 409，不发送提示词、不改变 active 面试问答；结束或放弃 active 面试后可正常下发。
 
-（M5：AC-08-1 ~ 08-5、08-7 ~ 08-9 已有自动化覆盖——`backend/tests/interviews.rs` 以 mock Pi 走完创建、8 题问答、报告确认的闭环；真实模型的 8 题端到端待人工验收。）
+（M5：AC-08-1 ~ 08-5、08-7 ~ 08-9 已有自动化覆盖——`backend/tests/interviews.rs` 以 mock Pi 走完创建、8 题问答、报告确认的闭环；真实模型的 8 题端到端待人工验收。M6：AC-08-6 的恢复界面由 Vitest `interviews/resume.test.ts` 覆盖纯逻辑——哪场面试需要恢复、会话查找、何时不可点；横幅与面试页的「回到面试」已由 `BOSSAGENT_DEV_VERIFY=chat` 脚本走查核对（合成一场绑定在别的 Pi 会话上的进行中面试：对话页出现恢复横幅与「回到面试 / 放弃这场面试」，面试页标「在别的会话中」并给出「回到面试」；两处都只看不点）。真实模型下面试中途重启 Pi、再回到原会话继续问答的端到端仍待人工。）
 
 ### 3.9 单目标沟通与换微信
 
@@ -497,7 +501,7 @@ flowchart LR
 
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
-| F-10-01 | 会话读取 | `get_conversation` 必须指定单个 `job_id`，**默认只读本地**（`conversations` / `chat_messages`）；`refresh: true` 时才经 HTTPS 拉取平台最近历史并落库（需本方向 Cookie 桶，未就绪返回 `COOKIE_NOT_READY`），读取最近 ≤ 20 条纯文本并脱敏。`list_conversations` 无参数时检查最近 3 个已缓存岗位，显式查询最多 5 个，`refresh` 语义相同。两者在 `refresh` 时均 upsert `conversations`（`boss_remote_id`、`greeting_sent_at` 等），使平台侧已存在但本地缺失的会话可见 | P0 |
+| F-10-01 | 会话读取 | `get_conversation` 必须指定单个 `job_id`，**默认只读本地**（`conversations` / `chat_messages`）；`refresh: true` 时才经 HTTPS 拉取平台最近历史并落库（需本方向 Cookie 桶，未就绪返回 `COOKIE_NOT_READY`），读取最近 ≤ 20 条纯文本并脱敏。`list_conversations` 无参数时检查最近 3 个已缓存岗位，显式查询最多 5 个，`refresh` 语义相同。两者在 `refresh` 时均 upsert `conversations`（`boss_remote_id`、`greeting_sent_at` 等），使平台侧已存在但本地缺失的会话可见。**未读数**（M6）：`conversations.unread_count` 是对方消息中晚于该会话已读水位（`last_read_at`，随会话创建写入；迁移回填存量行为最近同步时间）的条数，每次同步落库后重算；只有界面经 REST 读取会话详情（含「刷新对话」）与本人打招呼 / 发消息成功会推进水位，`get_conversation` / `list_conversations` 即使 `refresh` 也不标记——Agent 读过不等于用户看过；界面经 `GET /api/conversations/unread` 取未读 > 0 的岗位（只读） | P0 |
 | F-10-02 | 发送默认招呼 | **页面原生通道优先**（借鉴 mcp-boss-zp）：`channel` 参数 `page \| mqtt`（默认 `page`），两条通道都是正式通道、由调用方显式选择，不自动降级到另一条；`channel` 进入票据指纹与预览展示。页面通道：预览即非阻塞 `try_acquire` 浏览器锁，忙即 409 且不创建可执行票据；执行时重新获取。点击前本方向 CookieBucket 必须已就绪、未过期，并经权威用户信息核对为全应用统一账号；随后在页面上下文（WebDriver 异步脚本在页面内请求 `getUserInfo`）核验**将要点击的浏览器会话**身份与 `boss.account_id` 一致，不一致 → `BOSS_ACCOUNT_MISMATCH`，不点击。**卡片上屏**：打开列表页 `https://www.zhipin.com/web/geek/jobs/?query=<岗位标题>&city=<城市码>` → 等待列表渲染 → 以 `encrypt_job_id` 定位卡片（仅凭标题 + 公司文本命中时拒绝点击）→ 真实点击卡片 → 等待右侧详情面板加载完成 → 校验面板展示的是目标岗位（面板内有同一 `encrypt_job_id` 的链接或带目标 `boss_job_id` 的属性；标题 + 公司只是旁证，对不上拒绝点击）→ 按钮文案为"继续沟通 / 已沟通 / 聊过 / 继续聊"则跳过并返回 `already_greeted`（同时 upsert `conversations` 与 `greeting_sent_at`）→ 真实指针点击"立即沟通"（尝试点 `greeting_click`）→ 若弹出招呼语弹窗则点击其中的「发送」（平台默认招呼文本）→ 通过平台好友列表核验会话已创建并 upsert `conversations`。MQTT 通道（`channel: mqtt`）：经与 BossKit 同构的无浏览器 `greet` 发送（CONNECT → CONNACK → `greeting_publish` 尝试点；招呼文本为服务端常量并在预览中展示）；发送前读平台好友列表，该岗位已有会话则返回 `already_greeted`、不发报文；列表读满 5 页仍有更多且未找到该岗位时状态未知，必须 `released + PLATFORM_UNAVAILABLE`，不得当作未沟通而发送；越过后不得换通道或自动重试；需确认 | P0 |
 | F-10-03 | 发送单条消息 | 仅限已存在会话的岗位（以平台好友列表为准，见 F-10-06）；前置好友列表读满 5 页仍有更多且未找到该岗位时状态未知，必须 `released + PLATFORM_UNAVAILABLE`，不得报 `CONVERSATION_NOT_FOUND` 或产生平台写入；纯文本 1–200 字、单行；本地拒绝 URL、裸域名、Markdown 链接（移植 BossKit `normalize_message`）与手机号样例文本（BossAgent 新增规则）；需确认 | P0 |
 | F-10-04 | Agent 起草 | Agent 基于 JD、已确认档案、对话历史起草消息，**先展示全文供用户编辑**，用户确认后才发送；一条消息只问一个具体问题 | P0 |
@@ -559,22 +563,23 @@ flowchart LR
 
 | 编号 | 功能 | 描述 | 优先级 |
 |---|---|---|---|
-| F-09-01 | 环境检测 | Node ≥ 22.19、Pi 版本（随 M0 的 `env_detect` 检测）、Python ≥ 3.10（sidecar）、Chrome、ChromeDriver（由 Rust 启动并自动检测，大版本需与 Chrome 一致）；缺失项给出安装指引（Pi：`pi.dev/install.ps1`） | P0 |
-| F-09-02 | 模型 | **模型配置**：表单（provider 名称、`baseUrl`、API 类型、API Key、模型 ID 列表）写入 BossAgent 自管的 Pi 目录 `<BOSSAGENT_HOME>/agent/pi/models.json`（Pi 以 `PI_CODING_AGENT_DIR` 指向该目录启动；BossAgent 不读写用户 `~/.pi/agent/`；见架构文档 ADR-021）；API Key 只存该文件，不进数据库 / 日志 / 审计；页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商。本地存储不等于本地推理"。可用模型列表来自 `get_available_models`，选择即 `set_model` 并持久化为该方向默认。**配置导入（P2，M6）**：可提供"从我的 Pi 配置导入"（只读复制、需用户确认，默认不读取） | 模型配置 P0 / 配置导入 P2 |
-| F-09-03 | 登录状态 | 全应用统一 BOSS 账号 ID、各方向独立 Cookie 时间与建议刷新时间、重新登录按钮；`login.cookie_expires_at` 使用带 `<project_id>` 的方向键，不跨方向读取 | P0 |
+| F-09-01 | 环境检测 | Node ≥ 22.19、Pi 版本（随 M0 的 `env_detect` 检测）、采集 sidecar（安装包随带 `worker.exe`，不需要本机 Python；仅以源码方式运行时要求 Python ≥ 3.10，M6 阶段 C）、Chrome、ChromeDriver（由 Rust 启动并自动检测，大版本需与 Chrome 一致）；缺失项给出安装指引（Pi：`pi.dev/install.ps1`）。首启引导清单（M6 已实现，见 §2.4 场景 0）：对话页顶部按方向列出 创建方向 → 选择模型 → 登录 BOSS → 上传简历，ChromeDriver 为可选项、不计入完成；必做步骤全部完成后自动隐藏，「不再提示」按方向记在本地存储，清单本身不写任何业务数据 | P0 |
+| F-09-02 | 模型 | **模型配置**：表单（provider 名称、`baseUrl`、API 类型、API Key、模型 ID 列表）写入 BossAgent 自管的 Pi 目录 `<BOSSAGENT_HOME>/agent/pi/models.json`（Pi 以 `PI_CODING_AGENT_DIR` 指向该目录启动；BossAgent 除下述配置导入外不读写用户 `~/.pi/agent/`；见架构文档 ADR-021）；API Key 只存该文件，不进数据库 / 日志 / 审计；页面明示数据范围："档案、JD 与对话内容将发送给所选模型提供商。本地存储不等于本地推理"。可用模型列表来自 `get_available_models`，选择即 `set_model` 并持久化为该方向默认。**配置导入（P2，M6 已实现）**：「从我的 Pi 配置导入」只在用户主动打开时读取用户 Pi 目录（默认 `~/.pi/agent`，可另选目录）的 `models.json` 与 `auth.json`：预览列出每个 provider 的凭据类型与打码后的 Key，OAuth 登录、引用未设置环境变量的 Key 和非法 provider id 不可导入并说明原因；用户勾选并确认后把所选 provider 复制进自管 `models.json`（环境变量模板写成当前值，`!command` 原样复制、从不执行，已存在的 provider 可跳过或覆盖），从不写自管 `auth.json`，也不改动用户目录；预览不写任何文件，见架构文档 ADR-031 | 模型配置 P0 / 配置导入 P2（M6 已实现） |
+| F-09-03 | 登录状态 | 全应用统一 BOSS 账号 ID、各方向独立 Cookie 时间与建议刷新时间、重新登录按钮；`login.cookie_expires_at` 使用带 `<project_id>` 的方向键，不跨方向读取。设置页以表格列出每个方向的登录状态、Cookie 到期时间、建议刷新时间与专用 Chrome 实例，并提供该方向的「登录」入口（当前方向取实时状态，其余方向各自查询，M6 已实现） | P0 |
 | F-09-04 | MCP / Agent 状态 | MCP 服务状态、连接地址；可复制的客户端配置（供 Claude Code / Codex 等复用）；工具数由 `/api/health` 的自定义条目校验与展示 | P1 |
-| F-09-05 | 数据目录 | 显示 / 打开工作区目录；备份 / 导出 | P1 |
-| F-09-06 | 审计日志 | 查看 Agent 写入记录 | P1 |
+| F-09-05 | 数据目录 | 显示 / 打开数据目录（数据根目录、数据库、方向工作区、日志、自管 Pi 配置与随包资源的位置）；备份 = 关闭应用后整体复制数据根目录；「导出诊断包」生成 zip（`GET /api/diagnostics`：白名单文件 + 逐行打码的日志与审计尾部，不含 API Key、Cookie、消息明文与运行时令牌，可能含岗位名称与文件路径；保存位置由系统的「另存为」对话框决定；导出写审计）。M6 已实现 | P1 |
+| F-09-06 | 审计日志 | 查看 Agent 与界面的写入记录：按方向 / 动作前缀 / 结果筛选，按时间倒序以游标翻页（每页默认 100 条、最多 500 条），每条可展开 detail；与平台写一样只记元数据，不记消息明文与密钥。M6 已实现 | P1 |
 | F-09-07 | 外观 / 语言 | 主题；中文为主，预留 i18n | P2 |
-| F-09-08 | 沟通克制设置 | 全账号共享的最小发送间隔、每日新招呼上限、ChromeDriver 路径 / 调试端口：M4 起可经 REST 写入（`throttle.min_interval_s` / `throttle.daily_greetings` / `chromedriver.path` / `chromedriver.port` / `cdp.port`），设置页输入框随 M6 的完整设置 UI 交付；`breaker.send.*` 与 `breaker.page_write.*` 分 scope 状态展示与手动解除为 P0（最小面板随 M4 交付），解除前展示该 scope 触发原因并记录审计日志 | 熔断解除 P0 / 设置项写入 P0（REST）· 设置页输入框 P1 |
+| F-09-08 | 沟通克制设置 | 全账号共享的最小发送间隔、每日新招呼上限、ChromeDriver 路径 / 调试端口：M4 起可经 REST 写入（`throttle.min_interval_s` / `throttle.daily_greetings` / `chromedriver.path` / `chromedriver.port` / `cdp.port`），设置页「沟通与浏览器」分区提供这些键的输入框（M6 已实现；按 BOSS 账号共享、对所有方向生效）；`breaker.send.*` 与 `breaker.page_write.*` 分 scope 状态展示与手动解除为 P0（M4 交付最小面板，M6 起并列展示两个 scope、按原因码说明影响并在解除前二次确认），解除前展示该 scope 触发原因并记录审计日志 | 熔断解除 P0 / 设置项写入 P0（REST）· 设置页输入框 P1（M6 已实现） |
 | F-09-09 | 待核对列表 | 列出 `needs_manual_review` 的平台写尝试（动作、目标岗位、时间、未核验原因）；用户确认"已发送"→ `POST /api/attempts/:id/resolve {result: verified}`（attempt → `completed`），"未发送"→ `{result: not_sent}`（释放预占、不熔断） | P0 |
 
 **验收标准**
-- AC-09-1：缺少 Node / Pi / Python / Chrome 任一项时，环境检测准确标红并给出对应安装指引。
+- AC-09-1：缺少 Node / Pi / 采集 sidecar / Chrome 任一项时，环境检测准确标红并给出对应安装指引；Python 只在以源码方式运行 sidecar 时才是必检项（安装包随带 sidecar，M6 阶段 C）。
 - AC-09-2：切换模型后对话使用新模型，重启应用后仍保持。
 - AC-09-3：Cookie 过期后登录状态显示"已失效"，且启动采集前提示重新登录。
-- AC-09-4：设置页保存模型配置后自动重启 Pi，无需重启应用；Pi Ready / NoModel 后 `get_available_models` 可列出所配模型，用户显式 `set_model` 成功且对话可用；API Key 不出现在数据库、日志与审计中；除 M6 可选且经用户确认的"从我的 Pi 配置导入"外，`~/.pi/agent/` 下文件未被读写。
+- AC-09-4：设置页保存模型配置后自动重启 Pi，无需重启应用；Pi Ready / NoModel 后 `get_available_models` 可列出所配模型，用户显式 `set_model` 成功且对话可用；API Key 不出现在数据库、日志与审计中；仅当用户主动使用「从我的 Pi 配置导入」时读取用户 Pi 目录的 `models.json` / `auth.json`（只读，导入的 Key 同样只进自管 `models.json`），其余情况下 `~/.pi/agent/` 下文件未被读写。
 - AC-09-5：`needs_manual_review` 的尝试出现在「待核对」列表；resolve 后列表移除该条目，审计日志记录核对结果。
+- AC-09-6（M6）：新方向还没有选择模型 / 登录 BOSS / 上传简历时，对话页顶部的首启引导清单列出剩余步骤，「去处理」直达对应位置；三项都完成后清单自动隐藏；点「不再提示」后同一方向不再显示，其它方向不受影响。
 
 ### 3.11 后续版本候选
 
@@ -600,7 +605,7 @@ flowchart LR
 | 组件 | 说明 |
 |---|---|
 | 启动命令 | `node <Pi 包目录>/dist/bundle/cli.js --mode rpc --session-dir <工作区>/agent/sessions --session <最近会话文件路径> -e <资源目录>/pi-extensions/bossagent.ts --tools "mcp__bossagent__*" --approve --model <provider>/<modelId>`，cwd = 当前方向工作区。Windows 下 npm 全局安装只提供 `pi.cmd` / `pi.ps1` 垫片，后端不经垫片、直接以 `node` 运行包内入口；Pi 包目录默认定位 `%APPDATA%\npm\node_modules\@earendil-works\pi-coding-agent`（可在设置页覆盖），`npm root -g` 仅作经 `cmd /c` 调用的兜底（`npm` 本身也是 `.cmd` 垫片），并读取包目录 `package.json` 的版本用于环境检测 |
-| 环境变量 | Electron 仅以 `BOSSAGENT_PORT`、`BOSSAGENT_RUNTIME_TOKEN`（REST 运行时令牌）、`BOSSAGENT_HOME`、`BOSSAGENT_RESOURCE_DIR`（随包扩展与 Skills 资源目录）启动 Rust；Rust 每次启动 Pi 时生成方向级 `BOSSAGENT_AGENT_TOKEN`（MCP Bearer）并注入 `BOSSAGENT_PROJECT_ID` 与 `PI_CODING_AGENT_DIR=<HOME>/agent/pi`（BossAgent 自管的 Pi agent 目录，见 F-09-02），Electron 不向 Rust 传静态 Agent 令牌。Rust 启动所有子进程（Pi、sidecar、ChromeDriver、Chrome）一律 `env_clear()` 后按白名单注入：`PATH`、`SystemRoot`、`TEMP`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` 与各子进程专属变量；`BOSSAGENT_RUNTIME_TOKEN` **永不**传给任何子进程——Pi 扩展是进程内 Node 代码，一旦继承该令牌就能绕过"Agent 无 approve 能力" |
+| 环境变量 | Electron 仅以 `BOSSAGENT_PORT`、`BOSSAGENT_RUNTIME_TOKEN`（REST 运行时令牌）、`BOSSAGENT_HOME`、`BOSSAGENT_RESOURCE_DIR`（随包扩展、Skills 与采集 sidecar 的资源目录）启动 Rust；Rust 每次启动 Pi 时生成方向级 `BOSSAGENT_AGENT_TOKEN`（MCP Bearer）并注入 `BOSSAGENT_PROJECT_ID` 与 `PI_CODING_AGENT_DIR=<HOME>/agent/pi`（BossAgent 自管的 Pi agent 目录，见 F-09-02），Electron 不向 Rust 传静态 Agent 令牌。Rust 启动所有子进程（Pi、sidecar、ChromeDriver、Chrome）一律 `env_clear()` 后按白名单注入：`PATH`、`SystemRoot`、`TEMP`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` 与各子进程专属变量；`BOSSAGENT_RUNTIME_TOKEN` **永不**传给任何子进程——Pi 扩展是进程内 Node 代码，一旦继承该令牌就能绕过"Agent 无 approve 能力" |
 | 项目 MCP 配置 | 工作区 `.pi/mcp.json`（由 Rust 创建方向时生成、每次启动 Pi 前校验），`url` 由 Rust 写入实际数字端口，如 `http://127.0.0.1:43127/mcp`（Pi 文档只为 `headers` / `env`（及 oauth `clientSecret`）记载 `${ENV}` 展开，`url` 无记载，因此端口必须渲染为字面量）；仅 `headers.Authorization` 保留 `Bearer ${BOSSAGENT_AGENT_TOKEN}`（Pi 支持在 headers 中引用环境变量，磁盘文件不含令牌明文），`exposure: "direct"` |
 | 工具暴露 | 全部 32 个工具均为 `direct`。原因：`--tools "mcp__bossagent__*"` 会同时注销内置的 `tool_search`，而 `deferred` 工具必须经 `tool_search` 才可达，二者组合会使 `deferred` 工具永远不可调用；工具数量有限，全量 `direct` 的上下文开销可接受 |
 | 项目信任 | RPC 模式下 Pi 默认对项目"询问"信任（RPC 下无法弹出询问），会跳过未受信任工作区的 `.pi/mcp.json`；BossAgent 以启动参数 `--approve` 授予**进程级**信任（Pi 文档措辞为 "for this process"；Pi 以 `PI_CODING_AGENT_DIR` 指向自管目录后，`trust.json` 也落在该目录而非用户 `~/.pi/agent/`，M0 验证启动前后该文件无变化）。`project_trust` 与 `resources_discover` 均为**扩展钩子**而非 RPC 事件，随包扩展不处理 `project_trust`；启动后 Rust 通过 `bossagent.health` 自定义条目校验工具数，并由 `/api/health` 在 UI 展示 |
@@ -903,7 +908,8 @@ flowchart LR
 | greeting_sent_at | TEXT | 默认招呼发送时间 |
 | last_direction | TEXT | incoming / outgoing |
 | last_message_at, last_synced_at | TEXT | |
-| unread_count | INTEGER | |
+| last_read_at | TEXT NULL | 已读水位（M6）：会话创建时写入创建时刻（迁移回填存量行为最近同步时间），只有界面经 REST 读取会话详情与本人打招呼 / 发消息成功推进，Agent 经 MCP 读取不推进 |
+| unread_count | INTEGER | 未读 HR 消息数（M6）：对方消息中 `sent_at` 晚于 `last_read_at` 的条数，每次会话同步落库后重算 |
 | wechat_exchange_state | TEXT | none / exchange_verified / already_exchanged / unverified / failed；unverified 对应待人工核对，rejected 归 failed |
 | wechat_exchanged_at | TEXT | |
 
@@ -1059,7 +1065,7 @@ flowchart TB
 | 平台消息通道 | Rust：手写 WebSocket 客户端（`tokio-rustls` + `webpki-roots`，`zhipin::ws`；不依赖服务端回显子协议，见架构文档 ADR-029）承载 MQTT，报文构造移植 BossKit，发送后以 HTTPS 权威历史核验；页面输入框通道（`channel: page`）为并列的正式通道（M4 已实现） | 不引入 BossKit Python helper；`tokio-tungstenite` 只留给 CDP 与测试服务端；通道由调用方显式选择、不自动切换，PUBLISH 后不得切换或自动重试；MQTT 握手变体与拒绝报文形态待实机验证，无法识别的下行报文按 `unverified` 处理 |
 | 页面原生动作 | Rust：`reqwest` 调本机 ChromeDriver（WebDriver HTTP，Actions 真实指针） | 复用 BossKit `zhipin_browser.rs` 流程与 mcp-boss-zp 的对齐校验 / 事件驱动等待；仅允许 127.0.0.1；ChromeDriver 由 Rust 启动并始终附加已登录实例 |
 | 序列化 / 校验 | serde / serde_json | JSONL 协议与 API |
-| 爬虫 | Python 3.10+：DrissionPage | 复用 BossFlow；仅采集与登录 |
+| 爬虫 | Python 3.10+：DrissionPage（安装包内为 PyInstaller one-dir 的 `worker.exe`，M6 阶段 C） | 复用 BossFlow；仅采集与登录 |
 | OCR（P1） | Python：PyMuPDF + RapidOCR(ONNX) | 复用 BossFlow 流水线，随 sidecar 打包 |
 | 文档解析 | Rust：`pdf-extract`（PDF 文本层）、`lopdf`（仅识别加密）、`docx-rs`（DOCX）、`encoding_rs`（MD / TXT 解码） | M2 已用真实中文简历样本验证（架构文档 ADR-026）；扫描件回退 sidecar OCR（P1） |
 | Agent | Node ≥ 22.19 + `@earendil-works/pi-coding-agent` | 用户安装或随包引导；版本锁定在 `package.json`；以 `PI_CODING_AGENT_DIR=<HOME>/agent/pi` 自管目录启动，模型配置由设置页写入该目录（见 F-09-02） |
@@ -1124,20 +1130,20 @@ Python → Rust：
 
 ### 6.7 打包与分发
 
-| 产物 | 方式 | 预期体积 |
+| 产物 | 方式 | 体积（PRD 预估；v0.18 实测） |
 |---|---|---|
-| `bossagent-backend.exe` | `cargo build --release` | 10–20 MB |
-| crawler sidecar | PyInstaller one-dir（仅 DrissionPage、RapidOCR、onnxruntime、pymupdf） | 150–300 MB |
-| 安装包 | electron-builder NSIS，`extraResources` 放后端与 sidecar | 200 MB+ |
+| `bossagent-backend.exe` | `cargo build --release` | 预估 10–20 MB；实测 30.65 MB |
+| crawler sidecar | PyInstaller one-dir（M6 阶段 C 已实现：只带 DrissionPage 及其依赖；RapidOCR、onnxruntime、pymupdf 仍是 P1，未进包） | 预估 150–300 MB（含 OCR 依赖）；不含 OCR 依赖时实测 35.49 MB |
+| 安装包 | electron-builder NSIS（非一键安装、可改安装目录、按当前用户安装）；`extraResources` 放后端、随包 sidecar、随包扩展与技能、应用图标和 Web 产物 | 预估 200 MB+；实测约 112 MiB（安装目录约 343 MB，其中 Electron 运行时约 195 MB） |
 
-说明：体积主要由 Python sidecar 决定；v0 开发阶段可要求用户自装 Python 并 `pip install -r crawler/requirements.txt`，正式版再随包。Node/Pi 不随包，启动时检测并引导安装（`pi.dev/install.ps1`）。ChromeDriver 不随包，由 Rust 自动检测（ChromeForTesting 版本匹配）并在缺失时引导指定路径 / 下载（P1 接 Selenium Manager），大版本是否与 Chrome 一致由环境检测报告（运行时不拦截）。
+说明：安装包随带采集 sidecar，使用安装包不需要本机 Python；只有以源码方式运行 sidecar（开发期）才需要自装 Python 并 `pip install -r crawler/requirements.txt`。安装包未做代码签名（没有证书），Windows SmartScreen 的「未知发布者」提示属预期。Node/Pi 不随包，启动时检测并引导安装（`pi.dev/install.ps1`）。ChromeDriver 不随包，由 Rust 自动检测（ChromeForTesting 版本匹配）并在缺失时引导指定路径 / 下载（P1 接 Selenium Manager），大版本是否与 Chrome 一致由环境检测报告（运行时不拦截）。
 
 ### 6.8 启动 / 关闭时序
 
 1. Electron 主进程：单实例锁 → 生成 `BOSSAGENT_RUNTIME_TOKEN` → 选空闲端口 → spawn Rust（env：`BOSSAGENT_HOME`、`BOSSAGENT_PORT`、`BOSSAGENT_RUNTIME_TOKEN`、`BOSSAGENT_RESOURCE_DIR`），不传静态 Agent 令牌；方向级 MCP token 由 Rust 每次启动 Pi 时自行生成。
-2. Rust：迁移数据库 → 将遗留 `queued / running / stopping` 任务对账为 `failed(TASK_ORPHANED)` → 释放未越过尝试点的 reserved（`released`），保留 attempted 未终结者适用的预占、置 `needs_manual_review` 并进入「待核对」列表 → 监听 `127.0.0.1:<port>` → 挂载 `/api`、`/ws/agent`、`/ws/tasks`、`/mcp` → 环境检测（`env_detect`：Node / Pi / Python / Chrome）→ 若已有当前方向则以 `PI_CODING_AGENT_DIR=<HOME>/agent/pi` 拉起对应 Pi 并做模型就绪检查（`NoModel` 时对话阻断），否则进入首次引导并等待方向创建 → `/api/health` 就绪。
+2. Rust：迁移数据库 → 将遗留 `queued / running / stopping` 任务对账为 `failed(TASK_ORPHANED)` → 释放未越过尝试点的 reserved（`released`），保留 attempted 未终结者适用的预占、置 `needs_manual_review` 并进入「待核对」列表 → 监听 `127.0.0.1:<port>` → 挂载 `/api`、`/ws/agent`、`/ws/tasks`、`/mcp` → 环境检测（`env_detect`：Node / Pi / Python / 采集 sidecar / Chrome / ChromeDriver）→ 若已有当前方向则以 `PI_CODING_AGENT_DIR=<HOME>/agent/pi` 拉起对应 Pi 并做模型就绪检查（`NoModel` 时对话阻断），否则进入首次引导并等待方向创建 → `/api/health` 就绪。
 3. Electron：健康轮询（≤ 20s）→ 加载渲染进程 → 主进程为所有请求（含 WebSocket 升级）注入 `X-BossAgent-Token`。首次无方向时仅开放环境检测、设置（含模型配置）与创建方向引导，创建成功并启动 Pi 后开放对话。
-4. 关闭：停止任务 → 关闭 Pi stdin → 等待 → `taskkill /pid <rust> /t /f`（Rust 负责先结束 Python 子进程）。
+4. 关闭：Electron 请求 `POST /api/system/shutdown` → Rust 自行有序退出（停止任务 → 关闭 Pi stdin 并等待 → 结束 sidecar 与本应用的 Chrome / ChromeDriver → 等 HTTP 请求排空（≤ 2 s））→ 后端超过 12 s 仍存活才 `taskkill /pid <rust> /t /f` 兜底（Rust 负责先结束 Pi 与 Python 子进程；M6 阶段 C 修正为「先停 Pi 再等排空」，见架构文档 ADR-032）。
 
 ---
 
@@ -1150,7 +1156,7 @@ Python → Rust：
 | 安全与隐私 | 仅监听 127.0.0.1；令牌不入日志、不入 URL；简历 / Cookie / 模型 API Key 仅存本机（API Key 只在自管 Pi 目录的 `models.json`）；全方向统一 BOSS 账号、Cookie 按方向分桶且禁止跨方向回退；外部通信仅限 BOSS 必要通信与用户选择的模型提供商，首次配置模型时明示可能发送的档案、JD 与对话范围；渲染进程不接触令牌；运行时令牌永不传给 Pi / sidecar / ChromeDriver / Chrome 子进程（env 白名单），即使 Pi 扩展被注入也无法 approve；ChromeDriver 仅接受本机地址；对话内容脱敏后展示 |
 | 合规 | 仅使用用户本人登录态；遵守 BOSS 平台规则；采集限频；不绕过验证；不自动投递 / 发送简历；平台消息仅单目标、逐条确认并受 greeting / message 共享最小间隔限制，每日上限仅约束新招呼；不批量、不自动回复；不分发数据 |
 | 可观测性 | 方向任务日志（环形缓冲 + `logs/tasks/<task_id>.log`）；全局审计 `logs/agent-audit.log`；`/ws/tasks` 全局 seq 与重连补偿；Pi stderr 尾部诊断；`/api/health` 含各组件状态、已注册工具数及分 scope 熔断状态 |
-| 兼容性 | Windows 10/11；Node ≥ 22.19；Pi 1.6.x（锁定）；Python ≥ 3.10；Chrome 最新两个大版本 |
+| 兼容性 | Windows 10/11；Node ≥ 22.19；Pi 1.6.x（锁定）；Python ≥ 3.10（仅开发与以源码方式运行 sidecar 时需要，安装包随带 sidecar）；Chrome 最新两个大版本 |
 | 国际化 | 中文为主；前端 i18n 预留（复用 BossFlow i18next 结构） |
 | 可用性 | 首次启动引导（环境检测 → 创建方向 → 配置模型（含数据范围明示）→ 登录 → 上传简历）；空状态可操作；长任务有进度与停止 |
 
@@ -1166,9 +1172,9 @@ Python → Rust：
 | **M3 定制简历** | JD 拆解；带稳定 `suggestion_item_id` 的建议清单与按 ID 审阅 / rebind；`get_resume_suggestions` 重读闭环；内容块建议来源与服务端 `approved + safe` 校验；生成 / 编辑 / 保存定制简历；`tailor-resume` skill；F-04-08 固定岗位与对话确认项入口（v0.12：已实现 P0 核心与 F-04-08，当期 23 个工具；PDF / DOCX 导出与 F-07-06 仍为 P1） | 对一个岗位生成可追溯的定制简历；数组重排、旧 decisions、未知 / 跨版本 / 非 safe 来源均被正确处理或拒绝，证据快照含建议来源与文本哈希 |
 | **M4 单目标沟通与换微信** | 内部拆为两段，各自可演示：**M4a**——会话读取与脱敏；默认招呼（页面 / MQTT 通道）与单条消息（MQTT / 页面输入框）及 Agent 起草；沟通面板；`hr-communication` skill；平台写专属全局 `PlatformWriteExecutor`、保守预占 / `platform_write_attempts`、按已尝试节流、崩溃对账、`breaker.send.*` / `breaker.page_write.*` 熔断及**最小熔断状态 / 解除面板**与**「待核对」列表**（`resolve` 接口）；**M4b**——ChromeDriver 换微信（Rust 启动 ChromeDriver、附加已登录实例）与环境检测（v0.13：已实现，当期 28 个工具 = 14 读 + 14 写；真实页面选择器、MQTT 握手变体与真实链路待人工验收，F-07-06 仍为 P1） | 在用户逐条 approve 下完成"默认招呼 → 一条消息 → 核验通过"；完成换微信；验证预览 / 执行锁冲突、closed 禁写、尝试点前后故障注入、崩溃对账、待核对 resolve 与分 scope 熔断恢复 |
 | **M5 模拟面试** | 面试配置 / 方案 / 多轮问答 / 自动持久化 / 报告 / 历史；创建即 active、`started_at / pi_session_id` 绑定、每 Pi 会话最多一个 active 的唯一约束与匹配捕获；对话页快捷动作（提示 / 下一题 / 跳过 / 结束 / 放弃）；`mock-interview` skill；应用重启后的面试中断恢复为 P1，不作为本里程碑退出条件（v0.14：已实现，当期 32 个工具 = 16 读 + 16 写、五个技能；重启不中止 active 面试，恢复界面仍为 P1；真实模型的 8 题端到端待人工验收） | 完成 8 题技术面并得到报告；重复 active 创建失败，其他方向 / Pi 会话消息不串写 |
-| **M6 打磨与发布** | 设置页完善；可选"从我的 Pi 配置导入"（只读复制、需确认）；审计日志查看 UI 与分 scope 熔断 / 方向 Cookie 设置 UI；确认卡片体验；PyInstaller / electron-builder 打包；安装引导（含 ChromeDriver 检测） | Windows 安装包可在干净机器上完成 M0–M5 流程；最终全量冒烟断言 32 工具 |
+| **M6 打磨与发布** | 设置页完善；可选「从我的 Pi 配置导入」（只读复制、需确认）；审计日志查看 UI 与分 scope 熔断 / 方向 Cookie 设置 UI；确认卡片体验；PyInstaller / electron-builder 打包；安装引导（含 ChromeDriver 检测）。v0.16：阶段 A 已实现——「沟通与浏览器」输入框、分方向登录状态表、审计查看器、分 scope 熔断面板、数据目录 / 诊断导出、可选「从我的 Pi 配置导入」；v0.17：阶段 B 已实现——确认卡片体验、重试折叠与失败横幅、面试中断恢复界面、会话未读数、首启引导清单（合成数据的脚本走查已通过）；工具数保持 32 = 16 读 + 16 写；v0.18：阶段 C 已实现——随包采集 sidecar（PyInstaller one-dir，安装包不再要求本机 Python）、随包模式的环境检测、脚本生成的应用图标、退出次序修正，打包验收已在开发机完成 | Windows 安装包可在干净机器上完成 M0–M5 流程（⏳ 待人工）；最终全量冒烟断言 32 工具（✅ 已以真实 Pi 实跑通过） |
 
-各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 32 个（M1 为 11 个、M2 为 18 个、M3 为 23 个、M4 为 28 个、M5 为 32 个）；M6 全量冒烟再断言 **32 = 16 读 + 16 写**，工具数取 health 自定义条目。
+各里程碑的协议冒烟按当期已注册工具子集断言，不提前要求 32 个（M1 为 11 个、M2 为 18 个、M3 为 23 个、M4 为 28 个、M5 为 32 个）；M6 全量冒烟再断言 **32 = 16 读 + 16 写**，工具数取 health 自定义条目（v0.18 已实跑通过）。
 
 ---
 
@@ -1187,7 +1193,7 @@ Python → Rust：
 | Node / Pi 未安装或版本过低 | 无法使用 | 启动检测 + 引导安装；Pi 扩展与协议按最低版本开发 |
 | Electron 与 Rust sidecar 的进程 / 端口 / 令牌管理 | 启动失败、残留进程 | 复用 BossFlow 已验证的 main.mjs 模式（其 `webRequest` 令牌注入只覆盖 REST；`ws://` 升级请求的注入是 BossAgent 自己的 M0 验证点，若 `webRequest` 不拦截 WS 握手则改为渲染进程 ↔ 主进程 IPC 中继，令牌仍只在主进程）；健康检查超时明确报错 |
 | 固定 CDP 调试端口（默认 9333）被其他应用占用 | sidecar 附加到错误实例 | 下发前探测 `/json/version`；外部占用返回 `CDP_PORT_IN_USE` 并提示改端口；本应用其他方向的已登记实例先经 CDP 关闭再下发 |
-| 模型未配置 / provider 配置错误 | 对话不可用 | `NoModel` 就绪门控阻断并给指引；M0 核对 `models.json` 对内置 provider 的 `apiKey` 写法（必要时改写 `auth.json`）；M6 可提供可选"从我的 Pi 配置导入" |
+| 模型未配置 / provider 配置错误 | 对话不可用 | `NoModel` 就绪门控阻断并给指引；M0 核对 `models.json` 对内置 provider 的 `apiKey` 写法（必要时改写 `auth.json`）；M6 已提供可选「从我的 Pi 配置导入」（ADR-031） |
 | 简历隐私 | 用户顾虑 | 本地存储；首次配置模型时明示档案、JD、对话可能发送给所选模型提供商，以及 BOSS 必要通信范围；不声称本地存储等于本地推理；审计日志不含敏感内容 |
 | 项目信任 / MCP 配置未被 Pi 读取 | 工具不可用 | 以 `--approve` 启动 Pi 授予进程级信任；`.pi/mcp.json` 由 Rust 写入实际数字端口并在每次启动前校验；已注册工具数由 `/api/health` 自定义条目校验并在 UI 显示 |
 | Windows Chrome Cookie 加密（DPAPI + AES-GCM） | Rust 无法直接读取登录态供 MQTT 使用 | 由 sidecar 从已登录 Chrome 实例导出所需 Cookie，按 `project_id → CookieBucket` 驻留后端内存、不落盘明文，禁止跨方向回退；导出失败按本地登录态未就绪处理并引导重新登录，不记平台 rejected、不触发平台熔断 |
@@ -1236,7 +1242,7 @@ Python → Rust：
 | 能力归一化目录 / 覆盖矩阵 / 证据任务 | `capability_service.py`、`evidence_service.py` | **不复用（v1）** | 简化为档案项确认 |
 | Markdown pipeline 文件 | `pipeline_service.py` | **不复用** | 改 SQLite `candidates` |
 | 打招呼话术自动填入浏览器 | `greeting_prepare_service.py` | **不复用** | BossAgent 的默认招呼走页面原生"立即沟通"并按平台默认文本发送（见 3.9 F-10-02），不把话术自动填入页面；自定义招呼语留 P1（F-07-06） |
-| 打包脚本（PyInstaller spec、electron-builder） | `packaging/`、`desktop/scripts/` | **改造复用** | sidecar 裁剪为仅采集 / OCR |
+| 打包脚本（PyInstaller spec、electron-builder） | `crawler/bossagent-worker.spec`、`desktop/scripts/`（M6 阶段 C） | **改造复用** | sidecar 只带采集能力（仅登录 / 采集，OCR 依赖仍是 P1，未进包） |
 
 ---
 
