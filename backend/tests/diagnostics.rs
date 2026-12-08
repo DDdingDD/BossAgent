@@ -70,7 +70,17 @@ async fn export_whitelists_scrubs_and_audits() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     };
-    write("logs/app.2026-12-07.log", "{\"apiKey\":\"sk-123\"}\nBearer abc\nAuthorization: Basic dXNlckBleGFtcGxlOnB3\nplain line\n");
+    write(
+        "logs/app.2026-12-07.log",
+        concat!(
+            "{\"apiKey\":\"sk-123\"}\n",
+            "Bearer abc\n",
+            "Authorization: Basic dXNlckBleGFtcGxlOnB3\n",
+            "{\"type\":\"cookies\",\"items\":[{\"name\":\"wt2\",\"value\":\"SYNTHETIC-COOKIE-SECRET\"}]}\n",
+            "{\n\"password\":\n\"SYNTHETIC-SPLIT-SECRET\"\n}\n",
+            "plain line\n",
+        ),
+    );
     write("logs/agent-audit.log", "{\"action\":\"pi.prompt\",\"detail\":{\"token\":\"t0k\"}}\n");
     write("logs/chromedriver.log", "chromedriver started\n");
     write("projects/p_1/logs/tasks/1.log", "task token=secret-1\n");
@@ -109,12 +119,16 @@ async fn export_whitelists_scrubs_and_audits() {
     // 逐行打码；白名单外与敏感值一个都不出现
     let everything = list.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join("\n");
     for secret in [
-        "sk-123", "Bearer abc", "dXNlckBleGFtcGxl", "secret-1", "t0k", "SECRET-", "RESUME-CONTENT", "TAILORED-CONTENT", "NOT-IN-BUNDLE",
+        "sk-123", "Bearer abc", "dXNlckBleGFtcGxl", "secret-1", "t0k", "SECRET-", "SYNTHETIC-COOKIE-SECRET", "SYNTHETIC-SPLIT-SECRET", "RESUME-CONTENT", "TAILORED-CONTENT", "NOT-IN-BUNDLE",
         "mcp.external_token_hash", "boss.account_id",
     ] {
         assert!(!everything.contains(secret), "bundle must not contain {secret:?}");
     }
-    assert!(entry(&list, "logs/app.2026-12-07.log").contains("{\"apiKey\":\"***\"}\nBearer ***\nAuthorization: ***\nplain line\n"));
+    let app_log = entry(&list, "logs/app.2026-12-07.log");
+    assert!(app_log.contains("{\"apiKey\":\"***\"}\nBearer ***\nAuthorization: ***\n"), "{app_log}");
+    assert!(app_log.contains(r#""value":"***""#), "{app_log}");
+    assert!(app_log.contains("\"***\"\n"), "{app_log}");
+    assert!(app_log.ends_with("plain line\n"), "{app_log}");
     assert!(entry(&list, "logs/agent-audit.log").contains("\"token\":\"***\""));
     assert!(entry(&list, "projects/p_1/logs/tasks/1.log").contains("token=***"));
     assert_eq!(entry(&list, "logs/chromedriver.log"), "chromedriver started\n");

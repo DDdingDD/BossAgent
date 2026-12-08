@@ -229,7 +229,7 @@ export function breakerReasonKind(reason: string | null | undefined): BreakerRea
 /** 原因文案键；词汇外返回 null（调用方显示原文）。 */
 export function breakerReasonKey(reason: string | null | undefined): string | null {
   const kind = breakerReasonKind(reason);
-  return kind ? `breaker.reason.${kind}` : null;
+  return kind ? `breaker.reasonKind.${kind}` : null;
 }
 
 /** 原因文案的占位参数：`publish_rejected:<code>` 带平台业务码，其余为空。 */

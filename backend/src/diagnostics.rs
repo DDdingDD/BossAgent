@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use crate::audit::{SENSITIVE, sanitize};
+use crate::audit::SENSITIVE;
 use crate::error::AppError;
 use crate::zip_store::ZipWriter;
 
@@ -79,16 +79,16 @@ pub fn build(home: &Path, inputs: &Inputs) -> Result<Bundle, AppError> {
     }
     let mut audit = String::new();
     for row in &inputs.audit_tail {
-        audit.push_str(&sanitize(row).to_string());
+        audit.push_str(&sanitize_sensitive(row).to_string());
         audit.push('\n');
     }
 
     // 每个快照都再过一遍 sanitize：即使调用方日后往里加了带敏感键名的字段也不会漏出去
     let mut files: Vec<(String, Vec<u8>)> = vec![
-        ("health.json".into(), pretty(&sanitize(&inputs.health))?),
-        ("env.json".into(), pretty(&sanitize(&inputs.env))?),
-        ("settings.json".into(), pretty(&sanitize(&settings))?),
-        ("projects.json".into(), pretty(&sanitize(&json!(projects)))?),
+        ("health.json".into(), pretty(&sanitize_sensitive(&inputs.health))?),
+        ("env.json".into(), pretty(&sanitize_sensitive(&inputs.env))?),
+        ("settings.json".into(), pretty(&sanitize_sensitive(&settings))?),
+        ("projects.json".into(), pretty(&sanitize_sensitive(&json!(projects)))?),
         ("audit-tail.jsonl".into(), audit.into_bytes()),
     ];
     let mut entries: Vec<FileEntry> = files.iter().map(|(name, data)| FileEntry { name: name.clone(), bytes: data.len(), truncated: false }).collect();
@@ -190,21 +190,108 @@ fn read_log(path: &Path, max_bytes: u64) -> Result<LogText, AppError> {
         out.push_str(TRUNCATED_MARK);
         out.push('\n');
     }
+    let mut scrubber = LogScrubber::default();
     for line in String::from_utf8_lossy(&raw).lines() {
-        out.push_str(&scrub_line(line));
+        out.push_str(&scrubber.scrub_line(line));
         out.push('\n');
     }
     Ok(LogText { data: out.into_bytes(), truncated })
 }
 
-/// 日志行打码：能解析为 JSON 对象 / 数组的行按敏感键脱敏（与审计 `detail` 同一规则），再对文本打码
+fn normalized_key(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
+}
+
+fn is_sensitive(text: &str) -> bool {
+    let key = normalized_key(text);
+    SENSITIVE.iter().any(|s| key.contains(s))
+}
+
+/// 比审计的按键名打码多一层事件上下文：`type=cookies` 的秘密通常位于通用 `items[].value`。
+fn sanitize_sensitive(value: &Value) -> Value {
+    sanitize_nested(value, false)
+}
+
+fn sanitize_nested(value: &Value, sensitive_context: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sensitive_context = sensitive_context || map.get("type").and_then(Value::as_str).is_some_and(is_sensitive);
+            Value::Object(
+                map.iter()
+                    .map(|(key, value)| {
+                        let generic_secret = sensitive_context && normalized_key(key) == "value";
+                        if (is_sensitive(key) || generic_secret) && !(value.is_boolean() || value.is_null()) {
+                            (key.clone(), Value::String("***".into()))
+                        } else {
+                            (key.clone(), sanitize_nested(value, sensitive_context))
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|item| sanitize_nested(item, sensitive_context)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 日志行打码：能解析为 JSON 对象 / 数组的行按敏感键与敏感事件上下文脱敏，再对文本打码
 /// `Bearer <取值>` 与敏感键名（API Key / token / Cookie / password / secret / authorization）后的 `=` / `:` 取值。
 pub fn scrub_line(line: &str) -> String {
     let masked = match serde_json::from_str::<Value>(line.trim()) {
-        Ok(v @ (Value::Object(_) | Value::Array(_))) => sanitize(&v).to_string(),
+        Ok(v @ (Value::Object(_) | Value::Array(_))) => sanitize_sensitive(&v).to_string(),
         _ => line.to_owned(),
     };
     mask_text(&masked)
+}
+
+/// 文件级打码状态：处理 pretty JSON 中敏感键和值分居两行的情况。
+#[derive(Default)]
+struct LogScrubber {
+    split_value: Option<bool>,
+}
+
+impl LogScrubber {
+    fn scrub_line(&mut self, line: &str) -> String {
+        if let Some(to_eol) = self.split_value.take() {
+            if line.trim().is_empty() {
+                self.split_value = Some(to_eol);
+                return line.to_owned();
+            }
+            return mask_standalone_value(line, to_eol);
+        }
+        let masked = scrub_line(line);
+        self.split_value = split_sensitive_key(&masked).map(|key| {
+            let key = normalized_key(key);
+            key.contains("cookie") || key.contains("authorization")
+        });
+        masked
+    }
+}
+
+/// 敏感键后只有 `=` / `:`，其值在下一行。返回键名供调用方决定无引号值是否遮蔽到行尾。
+fn split_sensitive_key(line: &str) -> Option<&str> {
+    let before_separator = line.trim_end().strip_suffix([':', '='])?.trim_end();
+    let before_key = before_separator.strip_suffix(['"', '\'']).unwrap_or(before_separator);
+    let bytes = before_key.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_word_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let key = &before_key[start..];
+    (!key.is_empty() && is_sensitive(key)).then_some(key)
+}
+
+/// 单独一行的敏感值只保留缩进、引号和尾部分隔符；对象 / 数组等复杂值整体遮蔽。
+fn mask_standalone_value(line: &str, to_eol: bool) -> String {
+    let bytes = line.as_bytes();
+    let value = skip_ws(bytes, 0);
+    let quote = bytes.get(value).copied().filter(|b| *b == b'"' || *b == b'\'');
+    let body = if quote.is_some() { value + 1 } else { value };
+    let end = value_end(bytes, body, quote, to_eol && quote.is_none());
+    if end == body || is_json_literal(bytes, body, end) {
+        return line.to_owned();
+    }
+    format!("{}***{}", &line[..body], &line[end..])
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -282,7 +369,7 @@ fn mask_text(text: &str) -> String {
         let key: String = word.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
         if SENSITIVE.iter().any(|s| key.contains(s)) {
             let mut after = skip_ws(bytes, i);
-            if bytes.get(after) == Some(&b'"') {
+            if matches!(bytes.get(after), Some(b'"') | Some(b'\'')) {
                 after = skip_ws(bytes, after + 1);
             }
             if matches!(bytes.get(after), Some(b'=') | Some(b':')) {
@@ -352,6 +439,12 @@ mod tests {
         assert_eq!(scrub_line("x-bossagent-token: 1234abcd, next=ok"), "x-bossagent-token: ***, next=ok");
         assert_eq!(scrub_line(r#"body={"apiKey":"sk-123","n":1}"#), r#"body={"apiKey":"***","n":1}"#);
         assert_eq!(scrub_line("password = 'p@ss w0rd' user=u"), "password = '***' user=u");
+        assert_eq!(scrub_line("body={'apiKey':'sk-single','n':1}"), "body={'apiKey':'***','n':1}");
+        // cookies 事件的秘密在通用 items[].value；普通 value 不受影响
+        let cookies = scrub_line(r#"{"type":"cookies","items":[{"name":"wt2","value":"COOKIE-SECRET"}],"value":"outer"}"#);
+        assert!(!cookies.contains("COOKIE-SECRET"), "{cookies}");
+        assert!(cookies.contains(r#""value":"***""#), "{cookies}");
+        assert_eq!(scrub_line(r#"{"type":"progress","value":"ordinary"}"#), r#"{"type":"progress","value":"ordinary"}"#);
         // Cookie / authorization 头：取值到行尾
         assert_eq!(scrub_line("Cookie: wp_pt=abc; tfstk=xyz"), "Cookie: ***");
         assert_eq!(scrub_line("Set-Cookie: a=1; Path=/; HttpOnly"), "Set-Cookie: ***");
@@ -366,6 +459,28 @@ mod tests {
     }
 
     #[test]
+    fn scrub_log_masks_sensitive_values_on_the_following_line() {
+        let input = concat!(
+            "{\n",
+            "  \"apiKey\":\n",
+            "  \"SPLIT-DOUBLE-SECRET\",\n",
+            "  'password':\n",
+            "  'SPLIT-SINGLE-SECRET',\n",
+            "  \"value\": \"ordinary\"\n",
+            "}\n",
+            "plain line\n",
+        );
+        let mut scrubber = LogScrubber::default();
+        let output = input.lines().map(|line| scrubber.scrub_line(line)).collect::<Vec<_>>().join("\n");
+        assert!(!output.contains("SPLIT-DOUBLE-SECRET"), "{output}");
+        assert!(!output.contains("SPLIT-SINGLE-SECRET"), "{output}");
+        assert!(output.contains("\"***\","), "{output}");
+        assert!(output.contains("'***',"), "{output}");
+        assert!(output.contains("\"value\": \"ordinary\""), "{output}");
+        assert!(output.ends_with("plain line"), "{output}");
+    }
+
+    #[test]
     fn build_whitelists_files_scrubs_logs_and_excludes_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -375,7 +490,17 @@ mod tests {
             fs::write(path, content).unwrap();
         };
         write("logs/app.2026-12-06.log", "day1 line\n");
-        write("logs/app.2026-12-07.log", "{\"apiKey\":\"sk-123\"}\nBearer abc\nplain\n");
+        write(
+            "logs/app.2026-12-07.log",
+            concat!(
+                "{\"apiKey\":\"sk-123\"}\n",
+                "Bearer abc\n",
+                "{\"type\":\"cookies\",\"items\":[{\"name\":\"wt2\",\"value\":\"SYNTHETIC-COOKIE-SECRET\"}]}\n",
+                "{\n\"password\":\n\"SYNTHETIC-SPLIT-SECRET\",\n\"value\":\"ordinary\"\n}\n",
+                "body={'apiKey':'SYNTHETIC-SINGLE-SECRET'}\n",
+                "plain\n",
+            ),
+        );
         write("logs/app.2026-12-07.log.1", "NOT-COLLECTED-1\n");
         write("logs/agent-audit.log", "{\"action\":\"pi.prompt\",\"detail\":{\"token\":\"t\"}}\n");
         write("logs/chromedriver.log", "chromedriver started\n");
@@ -405,6 +530,7 @@ mod tests {
         let text = String::from_utf8_lossy(&bundle.bytes).into_owned();
         for secret in [
             "sk-123", "Bearer abc", "secret1", "sk-should-not-appear", "SECRET-HASH", "SECRET-ACCOUNT", "SECRET-T", "SECRET-MODELS-CONTENT",
+            "SYNTHETIC-COOKIE-SECRET", "SYNTHETIC-SPLIT-SECRET", "SYNTHETIC-SINGLE-SECRET",
             "SECRET-AUTH-CONTENT", "RESUME-CONTENT", "TAILORED-CONTENT", "INTERVIEW-CONTENT", "SESSION-CONTENT", "NOT-COLLECTED",
             "mcp.external_token_hash", "boss.account_id",
         ] {
@@ -414,6 +540,8 @@ mod tests {
         assert!(text.contains("task token=***"));
         assert!(text.contains("Bearer ***"));
         assert!(text.contains("{\"apiKey\":\"***\"}"));
+        assert!(text.contains(r#""value":"ordinary""#));
+        assert!(text.contains("'apiKey':'***'"));
         assert!(text.contains("\"apiKey\": \"***\""));
         assert!(text.contains("\"token\":\"***\""));
         // 设置快照剔除令牌哈希与账号绑定，其余保留；manifest 带版本与计数

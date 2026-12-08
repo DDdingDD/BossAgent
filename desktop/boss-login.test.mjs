@@ -54,10 +54,12 @@ test('仅转换白名单 Cookie 字段并丢弃未知项、空值和非法域', 
 });
 
 function loginHarness(fetchImpl, loadURL) {
+  const listeners = new Map();
   const loginSession = {
     cookies: { get: async () => [] },
     setPermissionRequestHandler() {},
     setPermissionCheckHandler() {},
+    on(name, callback) { listeners.set(name, callback); },
     clearData: async () => {},
   };
   class FakeWindow {
@@ -86,7 +88,7 @@ function loginHarness(fetchImpl, loadURL) {
     loadTimeoutMs: 30,
     shutdownTimeoutMs: 30,
   });
-  return login;
+  return { login, listeners };
 }
 
 function jsonResponse(data) {
@@ -95,7 +97,7 @@ function jsonResponse(data) {
 
 test('启动请求不使用普通 10 秒中止信号，避免丢失已接受任务 ID', async () => {
   let startSignal;
-  const login = loginHarness(async (url, options) => {
+  const { login } = loginHarness(async (url, options) => {
     if (url.endsWith('/api/tasks/login/in-app')) {
       startSignal = options.signal;
       return jsonResponse({ data: { id: 1, status: 'running' } });
@@ -109,9 +111,24 @@ test('启动请求不使用普通 10 秒中止信号，避免丢失已接受任�
   await login.shutdown();
 });
 
+test('登录临时 session 注册并取消所有下载', async () => {
+  const { login, listeners } = loginHarness(async (url) => {
+    if (url.endsWith('/api/tasks/login/in-app')) return jsonResponse({ data: { id: 3, status: 'running' } });
+    if (url.endsWith('/api/tasks/3')) return jsonResponse({ data: { id: 3, status: 'done' } });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {});
+  await login.start(1);
+  const onDownload = listeners.get('will-download');
+  assert.equal(typeof onDownload, 'function');
+  let prevented = false;
+  onDownload({ preventDefault() { prevented = true; } }, { getURL: () => 'https://www.zhipin.com/file' });
+  assert.equal(prevented, true);
+  await login.shutdown();
+});
+
 test('BOSS 导航卡死仍轮询任务，超时会停止任务且退出不被阻塞', async () => {
   const requests = [];
-  const login = loginHarness(async (url) => {
+  const { login } = loginHarness(async (url) => {
     requests.push(url);
     if (url.endsWith('/api/tasks/login/in-app')) return jsonResponse({ data: { id: 7, status: 'running' } });
     if (url.endsWith('/api/tasks/7')) return jsonResponse({ data: { id: 7, status: 'running' } });

@@ -8,7 +8,7 @@
 // 完成后可跳到面试页看报告；创建 / 提交报告仍只走对话里的确认卡片。
 // 面试恢复（M6，F-08-07）：进行中的面试绑定在别的 Pi 会话上时，在面试横幅之上显示「回到面试」（interviews/ResumeBanner.tsx）。
 // 自动重试（M6，ARCH §16）：Pi 自动重试留下的连续错误消息在渲染时折叠（chat/retryFolding.ts）；重试结束后末尾仍是错误时，
-// 在这里显示归类后的失败横幅（chat/connectionBanner.ts）——「重新发送上一条」只是把最后一条用户消息原文再发一次。
+// 在这里显示归类后的失败横幅（chat/connectionBanner.ts）——「重新发送上一条」重放原消息及原岗位绑定，不改用当前固定岗位。
 // 首启引导（M6，PRD §2.4 场景 0）：必做步骤（选择模型 → 登录 BOSS → 上传简历）没做完时，顶部显示引导清单（onboarding/）；
 // 清单可见且「选择模型」未完成时由清单代替 NoModel 横幅，其余情况横幅照常。
 
@@ -18,7 +18,7 @@ import { AlertTriangle, Pin, RefreshCw, X } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { confirmAndAbortStreaming } from '../agentGuard';
 import { readyFailureReason, waitForReady, type ReadyWaitFailure, type TranslateFn } from '../agent/ready';
-import { deriveFailure, FAILURE_HINT, FAILURE_TITLE, resendableText } from '../chat/connectionBanner';
+import { deriveFailure, FAILURE_HINT, FAILURE_TITLE, resendablePrompt, type ResendablePrompt } from '../chat/connectionBanner';
 import { isPinnedRejected, jobLabel, withPinnedLine, type PinnedJob } from '../chat/pinned';
 import { foldRetries } from '../chat/retryFolding';
 import { useInterview } from '../hooks/useInterview';
@@ -121,7 +121,7 @@ export function Chat({
   const items = useMemo(() => foldRetries(messages), [messages]);
   const failure = deriveFailure(items, retry, status);
   const failureKey = failure ? `${items.length}:${failure.message}` : null;
-  const lastUserText = failure ? resendableText(items) : null;
+  const resendable = failure ? resendablePrompt(items) : null;
 
   useEffect(() => {
     if (!ready) return;
@@ -166,6 +166,17 @@ export function Chat({
     },
     [canSend, pinnedJob, onUnpin, t],
   );
+
+  /** 失败重发绕过普通 send：原样重放请求，即使当前固定了另一个岗位也不能改投或取消它。 */
+  const resend = async (request: ResendablePrompt) => {
+    if (!canSend) return;
+    setError(null);
+    try {
+      await api.agent.prompt(request.text, request.pinnedJobId ?? undefined);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
 
   const restart = async () => {
     if (restarting) return;
@@ -340,8 +351,8 @@ export function Chat({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {lastUserText !== null ? (
-              <button type="button" disabled={!canSend} onClick={() => void send(lastUserText)} className="rounded-md bg-accent px-3 py-1.5 font-medium text-white hover:bg-accent-hover disabled:opacity-50">
+            {resendable !== null ? (
+              <button type="button" disabled={!canSend} onClick={() => void resend(resendable)} className="rounded-md bg-accent px-3 py-1.5 font-medium text-white hover:bg-accent-hover disabled:opacity-50">
                 {t('chat.resendLast')}
               </button>
             ) : null}

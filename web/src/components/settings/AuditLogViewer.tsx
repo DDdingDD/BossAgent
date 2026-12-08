@@ -1,6 +1,6 @@
 // 审计日志查看器（M6，PRD F-09-06；ARCH §9.2）：按方向 / 动作分组 / 结果筛选，键集翻页「加载更早」，每行可展开 detail。
 // 筛选由服务端执行（GET /api/audit?project_id=&action=&result=&cursor=）；detail 在写入前已脱敏，这里只做展示。
-// 待确认票据数量变化（新的待确认 / 批准 / 拒绝）时刷新第一页。
+// 票据 id + 状态版本变化（新建 / 批准 / 拒绝 / 消费）时刷新第一页。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -10,6 +10,7 @@ import { TONE_BADGE } from '../../messaging/write';
 import type { AuditItem, Project } from '../../types';
 import { formatTime, prettyJson } from '../../util';
 import { AUDIT_GROUPS, RESULT_FILTERS, actionGroup, actionLabelKey, detailEntries, groupLabelKey, resultFilterParam, resultTone, targetText, type ResultFilter } from './auditView';
+import { createLatestRequestGate } from './auditRefresh';
 
 const PAGE_SIZE = 50;
 const SELECT = 'rounded-md border border-border bg-panel px-2 py-1 text-xs text-ink-2 hover:bg-hover';
@@ -18,8 +19,8 @@ const TH = 'px-2 py-1.5 text-left text-xs font-medium text-ink-3';
 
 interface AuditLogViewerProps {
   projects: Project[];
-  /** 待确认票据数量：变化时刷新第一页。 */
-  confirmationCount: number;
+  /** 排序后的票据 id + 状态版本：变化时刷新第一页。 */
+  confirmationVersion: string;
 }
 
 interface Page {
@@ -27,7 +28,7 @@ interface Page {
   nextCursor: number | null;
 }
 
-export function AuditLogViewer({ projects, confirmationCount }: AuditLogViewerProps) {
+export function AuditLogViewer({ projects, confirmationVersion }: AuditLogViewerProps) {
   const { t } = useTranslation();
   const [projectId, setProjectId] = useState<number | ''>('');
   const [group, setGroup] = useState('');
@@ -35,43 +36,50 @@ export function AuditLogViewer({ projects, confirmationCount }: AuditLogViewerPr
   const [page, setPage] = useState<Page | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestGate = useRef(createLatestRequestGate());
 
   const params = useCallback(
     () => ({ limit: PAGE_SIZE, project_id: projectId === '' ? undefined : projectId, action: group === '' ? undefined : `${group}.`, result: resultFilterParam(result) }),
     [projectId, group, result],
   );
 
-  /** `cursor` 为空取第一页（替换），否则追加更早的记录。 */
+  /** `cursor` 为空取第一页（替换），否则追加更早的记录；只有最新请求可以提交状态。 */
   const load = useCallback(
     async (cursor?: number) => {
+      const generation = requestGate.current.next();
       setLoading(true);
       try {
         const response = await api.audit.list({ ...params(), cursor });
+        if (!requestGate.current.isCurrent(generation)) return;
         const next = { items: response.items, nextCursor: response.next_cursor };
         setError(null);
-        setPage((previous) => (cursor !== undefined && previous ? { items: [...previous.items, ...next.items], nextCursor: next.nextCursor } : next));
+        setPage((previous) => {
+          if (!requestGate.current.isCurrent(generation)) return previous;
+          return cursor !== undefined && previous ? { items: [...previous.items, ...next.items], nextCursor: next.nextCursor } : next;
+        });
       } catch (e) {
-        setError(errorMessage(e));
+        if (requestGate.current.isCurrent(generation)) setError(errorMessage(e));
       } finally {
-        setLoading(false);
+        if (requestGate.current.isCurrent(generation)) setLoading(false);
       }
     },
     [params],
   );
 
-  // 筛选变化 → 回到第一页
+  // 筛选变化 → 回到第一页；旧请求（包括卸载前发出的）全部失效
   useEffect(() => {
     setPage(null);
     void load();
+    return () => requestGate.current.invalidate();
   }, [load]);
 
-  // 待确认票据变化 → 刷新第一页（保留当前筛选）
-  const previousCount = useRef(confirmationCount);
+  // 票据状态变化 → 刷新第一页（保留当前筛选）
+  const previousVersion = useRef(confirmationVersion);
   useEffect(() => {
-    if (previousCount.current === confirmationCount) return;
-    previousCount.current = confirmationCount;
+    if (previousVersion.current === confirmationVersion) return;
+    previousVersion.current = confirmationVersion;
     void load();
-  }, [confirmationCount, load]);
+  }, [confirmationVersion, load]);
 
   const items = page?.items ?? [];
   const projectName = new Map(projects.map((p) => [p.id, p.name]));

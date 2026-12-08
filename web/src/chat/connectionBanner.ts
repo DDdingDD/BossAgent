@@ -48,14 +48,22 @@ export function deriveFailure(items: FoldedMessage[], retry: AutoRetry | null, s
   return { class: classifyModelError(message), message, retries: last.foldedErrors };
 }
 
-/** 失败之前用户最后一条消息的正文（去掉岗位引用行）；那是界面发出的系统提示、或没有对应用户消息时为 null。 */
-export function resendableText(items: FoldedMessage[]): string | null {
+export interface ResendablePrompt {
+  /** 原请求的完整消息，包括末尾的岗位引用行。 */
+  text: string;
+  /** 原请求的结构化岗位绑定；没有则为 null。 */
+  pinnedJobId: number | null;
+}
+
+/** 失败之前最后一条普通用户消息；重发必须重放原文和原岗位绑定，不能使用点击重发时的当前固定岗位。 */
+export function resendablePrompt(items: FoldedMessage[]): ResendablePrompt | null {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const message = items[i].message;
     if (message.role !== 'user') continue;
-    const text = messageText(message.content).trim();
-    if (!text || text.startsWith('[BossAgent')) return null;
-    return splitTrailingPinned(text)?.body ?? text;
+    const text = messageText(message.content);
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.startsWith('[BossAgent')) return null;
+    return { text, pinnedJobId: splitTrailingPinned(text)?.id ?? null };
   }
   return null;
 }

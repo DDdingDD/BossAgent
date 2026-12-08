@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../api';
+import en from '../i18n/locales/en.json';
+import zhCN from '../i18n/locales/zh-CN.json';
 import {
   MAX_MESSAGE_CHARS,
   WRITE_ACTION_BY_PATH,
@@ -41,6 +43,19 @@ import {
   writePathAction,
 } from './write';
 import type { Ticket } from '../types';
+
+type LocaleTree = string | { [key: string]: LocaleTree };
+
+function localeText(locale: LocaleTree, key: string, options: Record<string, unknown> = {}): string {
+  let node: LocaleTree = locale;
+  for (const segment of key.split('.')) {
+    if (typeof node === 'string') return key;
+    node = node[segment];
+    if (node === undefined) return key;
+  }
+  if (typeof node !== 'string') return key;
+  return Object.entries(options).reduce((text, [name, value]) => text.replaceAll(`{{${name}}}`, String(value)), node);
+}
 
 function ticket(action: string, params: Record<string, unknown>, channel?: string): Ticket {
   return {
@@ -141,10 +156,10 @@ describe('attempt presentation helpers', () => {
   // 原因词汇来自 backend/src/messaging（execute.rs / mod.rs 的 trip_breaker 调用点）；词汇外回退显示原文
   it('maps breaker reasons from the backend vocabulary to label keys and falls back for anything else', () => {
     for (const reason of ['verify_page', 'page_identity_mismatch', 'account_mismatch']) {
-      expect(breakerReasonKey(reason)).toBe(`breaker.reason.${reason}`);
+      expect(breakerReasonKey(reason)).toBe(`breaker.reasonKind.${reason}`);
       expect(breakerReasonParam(reason)).toEqual({});
     }
-    expect(breakerReasonKey('publish_rejected:7')).toBe('breaker.reason.publish_rejected');
+    expect(breakerReasonKey('publish_rejected:7')).toBe('breaker.reasonKind.publish_rejected');
     expect(breakerReasonParam('publish_rejected:7')).toEqual({ code: '7' });
     expect(breakerReasonParam('publish_rejected:')).toEqual({});
     for (const unknown of [null, undefined, '', '上次会话触发（原因未记录）', 'publish_rejected:', 'verify_page ', 'Verify_Page']) {
@@ -155,10 +170,16 @@ describe('attempt presentation helpers', () => {
     expect(breakerEffectKey('page_write')).toBe('breaker.effect.page_write');
   });
 
-  it('localizes known breaker reasons and shows the raw text for anything else', () => {
-    const translate = (key: string, options?: Record<string, unknown>) => (options && Object.keys(options).length > 0 ? `${key} ${JSON.stringify(options)}` : key);
-    expect(breakerReasonText(translate, { reason: 'verify_page' })).toBe('breaker.reason.verify_page');
-    expect(breakerReasonText(translate, { reason: 'publish_rejected:7' })).toBe('breaker.reason.publish_rejected {"code":"7"}');
+  it('localizes known breaker reasons through real bilingual resources and shows raw text for anything else', () => {
+    for (const locale of [zhCN, en] as LocaleTree[]) {
+      for (const reason of ['verify_page', 'page_identity_mismatch', 'account_mismatch', 'publish_rejected:7']) {
+        const key = breakerReasonKey(reason)!;
+        expect(localeText(locale, key), key).not.toBe(key);
+      }
+    }
+    const translate = (key: string, options?: Record<string, unknown>) => localeText(zhCN as LocaleTree, key, options);
+    expect(breakerReasonText(translate, { reason: 'verify_page' })).toBe(zhCN.breaker.reasonKind.verify_page);
+    expect(breakerReasonText(translate, { reason: 'publish_rejected:7' })).toBe(zhCN.breaker.reasonKind.publish_rejected.replace('{{code}}', '7'));
     expect(breakerReasonText(translate, { reason: '上次会话触发（原因未记录）' })).toBe('上次会话触发（原因未记录）');
     expect(breakerReasonText(translate, { reason: null })).toBeNull();
     expect(breakerReasonText(translate, null)).toBeNull();

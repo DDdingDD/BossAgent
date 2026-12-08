@@ -24,7 +24,7 @@ use crate::agent::pi_proc::ENV_WHITELIST;
 use crate::config::Paths;
 use crate::env_detect::ToolReport;
 use crate::error::{AppError, ErrorCode};
-use crate::util::now_iso;
+use crate::util::{now_iso, sha256_hex};
 
 /// `ping` 响应超时（sidecar 已就绪时应毫秒级返回）。
 pub const TIMEOUT_PING: Duration = Duration::from_secs(10);
@@ -514,7 +514,7 @@ impl SidecarClient {
                         Ok(v) => v,
                         Err(e) => {
                             protocol_errors.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(error = %e, line, "sidecar 输出无法解析");
+                            log_protocol_error(&e, line);
                             continue;
                         }
                     };
@@ -760,6 +760,11 @@ impl SidecarClient {
     }
 }
 
+/// 协议错误只留定位信息：原始行可能携带 Cookie，绝不能进入应用日志或诊断包。
+fn log_protocol_error(error: &serde_json::Error, line: &str) {
+    tracing::warn!(error = %error, line_length = line.len(), line_sha256 = sha256_hex(line.as_bytes()), "sidecar 输出无法解析");
+}
+
 /// sidecar `error` → [`AppError`]（任务层映射，ARCH §9.2 / §9.6）：`COOKIE_EXPIRED` / `VERIFY_PAGE` / `LOGIN_TIMEOUT`
 /// 用各自的 409 码，其余按 `INTERNAL`（500）。`details.code` 保留 sidecar 原码，`details.task_code` 是任务终态
 /// `tasks.error_code`（见 [`task_error_code`]），`details.detail` 原样透传（sidecar 输出不可信，调用方按需取用）。
@@ -799,6 +804,43 @@ pub fn task_error_code(code: SidecarErrorCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn malformed_cookie_event_is_not_written_to_logs() {
+        let line = r#"{"type":"cookies","items":[{"name":"wt2","value":"SYNTHETIC-COOKIE-SECRET"}]}"#;
+        let error = serde_json::from_str::<SidecarEvent>(line).unwrap_err();
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(buffer.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || log_protocol_error(&error, line));
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(!logs.contains("SYNTHETIC-COOKIE-SECRET"), "{logs}");
+        assert!(!logs.contains("wt2"), "{logs}");
+        assert!(logs.contains("line_length="), "{logs}");
+        assert!(logs.contains(&sha256_hex(line.as_bytes())), "{logs}");
+    }
 
     #[test]
     fn sidecar_errors_map_to_api_codes_and_task_codes() {

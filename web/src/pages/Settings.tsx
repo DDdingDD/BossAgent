@@ -30,6 +30,7 @@ import { PageHeader } from '../components/PageHeader';
 import { StatusBadge } from '../components/StatusBadge';
 import { AttemptReviewList } from '../components/settings/AttemptReviewList';
 import { AuditLogViewer } from '../components/settings/AuditLogViewer';
+import { confirmationStateVersion } from '../components/settings/auditRefresh';
 import { BreakerPanel } from '../components/settings/BreakerPanel';
 import { LoginStateTable } from '../components/settings/LoginStateTable';
 import { NumberSettingField } from '../components/settings/NumberSettingField';
@@ -64,6 +65,7 @@ export function SettingsPage({ stream, settings, projects, projectId, tasks, onN
   const env = useEnvReport();
   // 任务流里最近进入终态的任务：登录 / 采集结束后各方向的登录态会变，表据此重取
   const terminalTaskId = tasks.task && isTerminal(tasks.task.status) ? tasks.task.id : null;
+  const confirmationVersion = confirmationStateVersion(stream.confirmations);
 
   // Pi 回到稳定态（provider 保存 → 重启）时让 ModelForm 重新拉取 provider / 模型列表
   const [statusVersion, setStatusVersion] = useState(0);
@@ -91,14 +93,14 @@ export function SettingsPage({ stream, settings, projects, projectId, tasks, onN
         </Section>
         <Appearance settings={settings} />
         <DesktopSection onMessage={onNotice} />
-        <Diagnostics status={status} onNotice={onNotice} confirmationCount={Object.keys(stream.confirmations).length} />
+        <Diagnostics status={status} onNotice={onNotice} confirmationVersion={confirmationVersion} />
         <DataAndBackup onNotice={onNotice} />
         {import.meta.env.DEV ? (
           <Section title={t('settings.sectionProbe')}>
             <PageProbePanel projectId={projectId} loginState={tasks.loginState} />
           </Section>
         ) : null}
-        <AuditLogViewer projects={projects} confirmationCount={Object.keys(stream.confirmations).length} />
+        <AuditLogViewer projects={projects} confirmationVersion={confirmationVersion} />
       </div>
     </div>
   );
@@ -430,7 +432,7 @@ function DesktopSection({ onMessage }: { onMessage: (message: string) => void })
 
 /* ---------- 诊断 ---------- */
 
-function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus; onNotice: (message: string) => void; confirmationCount: number }) {
+function Diagnostics({ status, onNotice, confirmationVersion }: { status: PiStatus; onNotice: (message: string) => void; confirmationVersion: string }) {
   const { t } = useTranslation();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [diagnostics, setDiagnostics] = useState<AgentDiagnostics | null>(null);
@@ -450,7 +452,7 @@ function Diagnostics({ status, onNotice, confirmationCount }: { status: PiStatus
 
   useEffect(() => {
     void load();
-  }, [load, confirmationCount]);
+  }, [load, confirmationVersion]);
 
   const restart = async () => {
     if (restarting) return;

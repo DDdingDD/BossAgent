@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createSidecarEnv } from './sidecar-env.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const isWindows = process.platform === 'win32';
@@ -16,8 +17,6 @@ const venv = join(root, '.venv-sidecar');
 const venvPython = join(venv, isWindows ? 'Scripts' : 'bin', isWindows ? 'python.exe' : 'python');
 const distDir = join(root, 'crawler', 'dist');
 const workerExe = join(distDir, 'worker', isWindows ? 'worker.exe' : 'worker');
-/** 与 Rust `agent::pi_proc::ENV_WHITELIST` 相同（`tasks::sidecar::sidecar_env` 用它过滤 sidecar 的环境）。 */
-const ENV_WHITELIST = ['PATH', 'SystemRoot', 'TEMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'];
 
 function fail(message) {
   console.error(`[build-sidecar] ${message}`);
@@ -38,21 +37,10 @@ function run(label, command, args, capture = false) {
   return `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
 }
 
-/** sidecar 的环境：只继承白名单键；Windows 下 PATH 换成只有 System32，证明冻结后的 worker.exe 不依赖本机 Python。 */
-function sidecarEnv() {
-  const env = {};
-  for (const key of ENV_WHITELIST) {
-    const actual = Object.keys(process.env).find((name) => name.toUpperCase() === key);
-    if (actual !== undefined) env[key] = process.env[actual];
-  }
-  if (isWindows) env.PATH = `${env.SystemRoot}\\System32`;
-  return env;
-}
-
 /** 协议冒烟：经真实 stdin / stdout 管道发一条 ping，收到应答后关闭 stdin（= Rust 要求退出），进程须以 0 退出。 */
 function protocolSmoke() {
   return new Promise((resolveSmoke, reject) => {
-    const child = spawn(workerExe, [], { env: sidecarEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(workerExe, [], { env: createSidecarEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     let answered = false;

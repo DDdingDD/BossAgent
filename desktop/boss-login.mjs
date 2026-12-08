@@ -197,6 +197,8 @@ export function createBossLogin({ BrowserWindow, session, backendUrl, runtimeTok
     const loginSession = session.fromPartition(`boss-login-${state.id}-${Date.now()}-${partitionSequence += 1}`);
     loginSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     loginSession.setPermissionCheckHandler(() => false);
+    // 登录页只用于扫码与 Cookie 提交；独立临时 session 不继承 defaultSession 的下载策略，必须单独全部取消。
+    loginSession.on('will-download', (event) => event.preventDefault());
     state.session = loginSession;
     state.window = new BrowserWindow({
       parent,

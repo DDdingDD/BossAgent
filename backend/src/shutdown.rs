@@ -21,35 +21,48 @@ use crate::state::AppState;
 /// Pi / sidecar 停完之后，等 HTTP 服务器排空在途请求的上限。
 pub const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 运行服务器直到关闭信号，然后执行有序收尾（见模块说明）。服务器在关闭信号之前就结束（监听出错、任务异常）时带原因返回。
+/// 运行服务器直到关闭信号，然后执行有序收尾（见模块说明）。服务器在关闭信号之前就结束（监听出错、任务异常）时，
+/// 也先执行同一套收尾，再带原原因返回。
 pub async fn run(listener: TcpListener, app: Router, state: AppState, pid_file: &PidFile) -> Result<()> {
-    let signal = {
-        let state = state.clone();
-        async move {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => tracing::info!("ctrl-c received"),
-                _ = wait_for_signal(&state) => tracing::info!("stop requested by API"),
-            }
-        }
-    };
     // 服务器在独立任务里运行：收到信号后它开始排空在途连接，与此同时本函数停 Pi / sidecar
-    let mut server = tokio::spawn(async {
+    let signal_state = state.clone();
+    let server = async move {
         axum::serve(listener, app)
-            .with_graceful_shutdown(signal)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => tracing::info!("ctrl-c received"),
+                    _ = wait_for_signal(&signal_state) => tracing::info!("stop requested by API"),
+                }
+            })
             .await
             .context("HTTP server error")
-    });
-    tokio::select! {
+    };
+    supervise(server, state, pid_file).await
+}
+
+async fn supervise<F>(server: F, state: AppState, pid_file: &PidFile) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let mut server = tokio::spawn(server);
+    let mut server_done = false;
+    let early_result = tokio::select! {
         result = &mut server => {
-            result.context("HTTP server 任务异常")??;
+            server_done = true;
+            Some(match result {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::Error::new(error).context("HTTP server 任务异常")),
+            })
         }
-        _ = wait_for_signal(&state) => {}
-    }
+        _ = wait_for_signal(&state) => None,
+    };
     finish(state, pid_file, async move {
-        let _ = server.await;
+        if !server_done {
+            let _ = server.await;
+        }
     })
     .await;
-    Ok(())
+    early_result.unwrap_or(Ok(()))
 }
 
 /// 等到关闭信号；调用前已经触发时立即返回。
@@ -98,5 +111,46 @@ where
     }
     if let Err(e) = state.audit.record("app.stop", None, None, None, "ok", serde_json::json!({})).await {
         tracing::warn!(error = %e, "audit stop record failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::*;
+    use crate::test_support::make_state;
+
+    async fn app_stop_count(state: &AppState) -> i64 {
+        state.db.with_conn_blocking(|conn| conn.query_row("SELECT COUNT(*) FROM audit_log WHERE action = 'app.stop'", [], |row| row.get(0))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_error_still_runs_cleanup_and_returns_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_state(dir.path(), Some("test-token"), Some(5173), 43131);
+        let pid_file = PidFile::acquire(dir.path()).unwrap();
+        let error = supervise(async { Err(anyhow!("synthetic server failure").context("HTTP server error")) }, state.clone(), &pid_file)
+            .await
+            .unwrap_err();
+
+        assert_eq!(format!("{error:#}"), "HTTP server error: synthetic server failure");
+        assert!(!dir.path().join("bossagent.pid").exists());
+        assert!(*state.shutdown.subscribe().borrow());
+        assert_eq!(app_stop_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn server_task_panic_still_runs_cleanup_and_returns_join_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_state(dir.path(), Some("test-token"), Some(5173), 43132);
+        let pid_file = PidFile::acquire(dir.path()).unwrap();
+        let error = supervise(async { panic!("synthetic server panic") }, state.clone(), &pid_file).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "HTTP server 任务异常");
+        assert!(format!("{error:#}").contains("synthetic server panic"), "{error:#}");
+        assert!(!dir.path().join("bossagent.pid").exists());
+        assert!(*state.shutdown.subscribe().borrow());
+        assert_eq!(app_stop_count(&state).await, 1);
     }
 }

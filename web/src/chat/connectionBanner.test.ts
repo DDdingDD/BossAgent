@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PiMessage } from '../types';
-import { classifyModelError, deriveFailure, FAILURE_HINT, FAILURE_TITLE, resendableText } from './connectionBanner';
+import { classifyModelError, deriveFailure, FAILURE_HINT, FAILURE_TITLE, resendablePrompt } from './connectionBanner';
 import { foldRetries } from './retryFolding';
 
 const user = (text: string): PiMessage => ({ role: 'user', content: text });
@@ -82,15 +82,21 @@ describe('deriveFailure', () => {
   });
 });
 
-describe('resendableText', () => {
-  it('returns the body of the last user message without the pinned line', () => {
-    const items = foldRetries([user('第一句'), ok('好'), user('帮我改简历\n\n[岗位 #12] 某公司 · 后端 · 上海 · 20K'), failed('503')]);
-    expect(resendableText(items)).toBe('帮我改简历');
+describe('resendablePrompt', () => {
+  it('returns the original full message and its original pinned job id', () => {
+    const text = '帮我改简历\n\n[岗位 #12] 某公司 · 后端 · 上海 · 20K';
+    const items = foldRetries([user('第一句'), ok('好'), user(text), failed('503')]);
+    expect(resendablePrompt(items)).toEqual({ text, pinnedJobId: 12 });
+  });
+
+  it('keeps an unpinned request unpinned and preserves the original text', () => {
+    const items = foldRetries([user('  第一句  '), failed('503')]);
+    expect(resendablePrompt(items)).toEqual({ text: '  第一句  ', pinnedJobId: null });
   });
 
   it('refuses UI-sent system prompts and returns null without a user message', () => {
-    expect(resendableText(foldRetries([user('[BossAgent 面试 · 提示] 请给出第 3 题的提示'), failed('503')]))).toBeNull();
-    expect(resendableText(foldRetries([ok('你好'), failed('503')]))).toBeNull();
-    expect(resendableText([])).toBeNull();
+    expect(resendablePrompt(foldRetries([user('[BossAgent 面试 · 提示] 请给出第 3 题的提示'), failed('503')]))).toBeNull();
+    expect(resendablePrompt(foldRetries([ok('你好'), failed('503')]))).toBeNull();
+    expect(resendablePrompt([])).toBeNull();
   });
 });
